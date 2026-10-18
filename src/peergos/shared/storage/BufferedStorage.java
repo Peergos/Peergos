@@ -1,5 +1,6 @@
 package peergos.shared.storage;
 
+import peergos.shared.routing.IdentityKeys;
 import peergos.shared.*;
 import peergos.shared.cbor.*;
 import peergos.shared.corenode.*;
@@ -39,6 +40,11 @@ public class BufferedStorage extends DelegatingStorage {
     private final Map<PublicKeyHash, CompletableFuture<TransactionId>> writeAheadTransactions = new HashMap<>();
     private final Map<Cid, WriteAhead> writtenAhead = new HashMap<>();
     private final ContentAddressedStorage target;
+
+    @Override
+    public IdentityKeys identityKeys() {
+        return target.identityKeys();
+    }
     private final Hasher hasher;
 
     public BufferedStorage(ContentAddressedStorage target, Hasher hasher) {
