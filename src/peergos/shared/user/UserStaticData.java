@@ -108,6 +108,14 @@ public class UserStaticData implements Cborable {
             return new EntryPoints(version, replaced, identity, boxer, previousIdentity);
         }
 
+        public EntryPoints withIdentity(Optional<SigningKeyPair> identity) {
+            return new EntryPoints(version, entries, identity, boxer, previousIdentity);
+        }
+
+        public EntryPoints withEntries(List<EntryPoint> entries) {
+            return new EntryPoints(version, entries, identity, boxer, previousIdentity);
+        }
+
         public EntryPoints addEntryPoint(EntryPoint entry) {
             List<EntryPoint> updated = Stream.concat(entries.stream(), Stream.of(entry)).collect(Collectors.toList());
             return new EntryPoints(version, updated, identity, boxer, previousIdentity);
