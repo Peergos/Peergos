@@ -10,6 +10,7 @@ import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.mutable.*;
 import peergos.shared.storage.*;
+import peergos.shared.routing.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
 import peergos.shared.util.*;
@@ -88,7 +89,7 @@ public class BufferAheadOfCommitTests {
         MutableTree tree = new MutableTreeImpl(mutableBuffer, blockBuffer, crypto.hasher, synchronizer);
         return new BufferedNetworkAccess(blockBuffer, mutableBuffer, BUFFER, toLocalApp, service.coreNode, service.account,
                 service.social, unbufferedMutable, service.bats, Optional.empty(), tree, synchronizer, service.controller,
-                service.usage, service.serverMessages, crypto.hasher, Arrays.asList("peergos"), false);
+                service.usage, service.serverMessages, IdentityRouting.DISABLED, crypto.hasher, Arrays.asList("peergos"), false);
     }
 
     private static class HeldUpload {
