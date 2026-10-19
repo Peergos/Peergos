@@ -232,7 +232,8 @@ public class UserContext {
                                                         NetworkAccess network,
                                                         Crypto crypto,
                                                         Consumer<String> progressCallback) {
-        return Futures.asyncExceptionally(() -> getWriterDataCbor(network, username),
+        LoginName name = LoginName.parse(username);
+        return Futures.asyncExceptionally(() -> getWriterDataCbor(network, name),
                 e ->  {
                     if (e.getMessage().contains("hash not present") || e.getMessage().contains("No pointer present for writer"))
                         return Futures.errored(new IllegalStateException("User has been deleted. Did you mean a different username?"));
@@ -244,12 +245,12 @@ public class UserContext {
             SecretGenerationAlgorithm algorithm = WriterData.fromCbor(pair.right).generationAlgorithm
                     .orElseThrow(() -> new IllegalStateException("No login algorithm specified in user data!"));
             progressCallback.accept("Generating keys");
-            return Futures.asyncExceptionally(() -> UserUtil.generateUser(username, password, crypto, algorithm)
+            return Futures.asyncExceptionally(() -> UserUtil.generateUser(name.username, password, crypto, algorithm)
                     .thenCompose(userWithRoot -> {
                         progressCallback.accept("Logging in");
-                        return login(username, userWithRoot, mfa, cacheMfaLoginData, forceProxy, pair, network, crypto, progressCallback, Optional.empty());
+                        return login(name, userWithRoot, mfa, cacheMfaLoginData, forceProxy, pair, network, crypto, progressCallback, Optional.empty());
                     }),
-                    t -> loginWithPreviousAlgorithm(username, password, algorithm, mfa, cacheMfaLoginData, forceProxy, pair,
+                    t -> loginWithPreviousAlgorithm(name, password, algorithm, mfa, cacheMfaLoginData, forceProxy, pair,
                             network, crypto, progressCallback, t));
                 }).thenCompose(ctx -> ctx.refreshOwnChain().thenApply(x -> ctx))
                 .thenCompose(ctx -> ctx.isPostQuantum() ? Futures.of(ctx) : ctx.ensurePostQuantum(password, mfa, progressCallback)
@@ -303,7 +304,7 @@ public class UserContext {
      *  its new login algorithm in the previous identity's data, which the replacement had already copied. Log in with
      *  that one, and give it to our identity, whose login algorithm then matches our login data again.
      */
-    private static CompletableFuture<UserContext> loginWithPreviousAlgorithm(String username,
+    private static CompletableFuture<UserContext> loginWithPreviousAlgorithm(LoginName name,
                                                                              String password,
                                                                              SecretGenerationAlgorithm tried,
                                                                              Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
@@ -317,7 +318,7 @@ public class UserContext {
         String message = Exceptions.getRootCause(failure).getMessage();
         if (message == null || ! message.contains("Incorrect"))
             return Futures.errored(failure);
-        return Futures.asyncExceptionally(() -> network.coreNode.getChain(username).thenCompose(chain -> {
+        return Futures.asyncExceptionally(() -> network.coreNode.getChain(name.username).thenCompose(chain -> {
                     if (chain.size() < 2)
                         return Futures.errored(failure);
                     PublicKeyHash previous = chain.get(chain.size() - 2).owner;
@@ -325,8 +326,8 @@ public class UserContext {
                         Optional<SecretGenerationAlgorithm> algorithm = WriterData.fromCbor(prev.right).generationAlgorithm;
                         if (algorithm.isEmpty() || sameAlgorithm(algorithm.get(), tried))
                             return Futures.errored(failure);
-                        return UserUtil.generateUser(username, password, crypto, algorithm.get())
-                                .thenCompose(userWithRoot -> login(username, userWithRoot, mfa, cacheMfaLoginData, forceProxy, pair,
+                        return UserUtil.generateUser(name.username, password, crypto, algorithm.get())
+                                .thenCompose(userWithRoot -> login(name, userWithRoot, mfa, cacheMfaLoginData, forceProxy, pair,
                                         network, crypto, progressCallback, Optional.empty()))
                                 .thenCompose(ctx -> ctx.takeAlgorithm(algorithm.get()).thenApply(x -> ctx));
                     });
@@ -375,8 +376,9 @@ public class UserContext {
                                                          Consumer<String> progressCallback,
                                                          Optional<RequestAuthoriser.Prepared> authKey) {
         progressCallback.accept("Logging in");
-        return getWriterDataCbor(network, username)
-                .thenCompose(pair -> login(username, userWithRoot, mfa, false, false, pair, network, crypto, progressCallback, authKey))
+        LoginName name = LoginName.parse(username);
+        return getWriterDataCbor(network, name)
+                .thenCompose(pair -> login(name, userWithRoot, mfa, false, false, pair, network, crypto, progressCallback, authKey))
                 .exceptionally(Futures::logAndThrow);
     }
 
@@ -466,7 +468,8 @@ public class UserContext {
                 });
     }
 
-    private static CompletableFuture<UserContext> login(String username,
+    /** The login data is asked for by the name as given, so a username@peerid reaches the server it names. */
+    private static CompletableFuture<UserContext> login(LoginName name,
                                                         UserWithRoot generatedCredentials,
                                                         Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
                                                         boolean cacheMfaLoginData,
@@ -484,7 +487,7 @@ public class UserContext {
             SecretSigningKey loginSecret = generatedCredentials.getUser().secretSigningKey;
             return (legacyAccount ?
                     Futures.of(userData.staticData.get().getData(loginRoot)) :
-                    getLoginData(username, loginPub, loginSecret, loginRoot, mfa, cacheMfaLoginData, forceProxy, network)
+                    getLoginData(name.toString(), loginPub, loginSecret, loginRoot, mfa, cacheMfaLoginData, forceProxy, network)
                             .thenApply(p -> p.right)).thenCompose(staticData -> {
 
                 // Use generated signer for legacy logins, or get from UserStaticData for newer logins
@@ -492,7 +495,7 @@ public class UserContext {
                         new SigningPrivateKeyAndPublicHash(userData.controller,
                                 legacyAccount ? loginSecret : identitySecret(staticData, userData.controller));
                 BoxingKeyPair boxer = staticData.boxer.orElse(generatedCredentials.getBoxingPair());
-                return login(username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback, authKey);
+                return login(name.username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback, authKey);
             });
         } catch (Throwable t) {
             throw new IllegalStateException("Incorrect password");
@@ -5776,6 +5779,16 @@ public class UserContext {
                                                                        PublicKeyHash writer) {
         return getWriterDataCbor(ipfs, mutable, owner, writer)
                 .thenApply(pair -> new CommittedWriterData(pair.left.updated, WriterData.fromCbor(pair.right), pair.left.sequence));
+    }
+
+    /** For a username@peerid, the identity is the one the named server gives the username. */
+    private static CompletableFuture<Pair<PointerUpdate, CborObject>> getWriterDataCbor(NetworkAccess network, LoginName name) {
+        if (name.server.isEmpty())
+            return getWriterDataCbor(network, name.username);
+        return network.identityRouting.lookup(name.username, name.server.get())
+                .thenCompose(owner -> getWriterDataCbor(network.dhtClient, network.mutable,
+                        owner.orElseThrow(() -> new IllegalStateException("No public-key for user " + name)),
+                        owner.get()));
     }
 
     public static CompletableFuture<Pair<PointerUpdate, CborObject>> getWriterDataCbor(NetworkAccess network, String username) {
