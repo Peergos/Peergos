@@ -78,8 +78,8 @@ public class S3ChampLookupTests {
         writer = new SigningPrivateKeyAndPublicHash(owner, keys.secretSigningKey);
         RamPki pki = new RamPki() {
             @Override
-            public List<Multihash> getStorageProviders(PublicKeyHash o) {
-                return List.of(ourId);
+            public CompletableFuture<List<Multihash>> getStorageProviders(PublicKeyHash o) {
+                return Futures.of(List.of(ourId));
             }
 
             @Override
