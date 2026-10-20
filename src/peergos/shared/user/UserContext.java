@@ -71,6 +71,9 @@ public class UserContext {
 
     @JsProperty
     public final String username;
+    /** What the session calls itself to the server: username@peerid if logged in by that name, else username. */
+    @JsProperty
+    public final String loginName;
     public final SigningPrivateKeyAndPublicHash signer;
     private final RequestAuthoriser authoriser;
     private final BoxingKeyPair boxer;
@@ -125,14 +128,34 @@ public class UserContext {
                        IncomingCapCache capCache,
                        SharedWithCache sharedWithCache,
                        Optional<BatWithId> mirrorBat) {
-        this(username, signer, boxer, rootKey, network, crypto, userData, entrie, transactions, capCache, sharedWithCache,
-                mirrorBat, signer == null ? null : new RequestAuthoriser(username, signer, network, crypto));
+        this(username, username, signer, boxer, rootKey, entryPoints, network, crypto, userData, entrie, transactions,
+                capCache, sharedWithCache, mirrorBat);
+    }
+
+    public UserContext(String username,
+                       String loginName,
+                       SigningPrivateKeyAndPublicHash signer,
+                       BoxingKeyPair boxer,
+                       SymmetricKey rootKey,
+                       Optional<UserStaticData.EntryPoints> entryPoints,
+                       NetworkAccess network,
+                       Crypto crypto,
+                       CommittedWriterData userData,
+                       TrieNode entrie,
+                       TransactionService transactions,
+                       IncomingCapCache capCache,
+                       SharedWithCache sharedWithCache,
+                       Optional<BatWithId> mirrorBat) {
+        this(username, loginName, signer, boxer, rootKey, entryPoints, network, crypto, userData, entrie, transactions,
+                capCache, sharedWithCache, mirrorBat, signer == null ? null : new RequestAuthoriser(username, signer, network, crypto));
     }
 
     private UserContext(String username,
+                        String loginName,
                         SigningPrivateKeyAndPublicHash signer,
                         BoxingKeyPair boxer,
                         SymmetricKey rootKey,
+                        Optional<UserStaticData.EntryPoints> entryPoints,
                         NetworkAccess network,
                         Crypto crypto,
                         CommittedWriterData userData,
@@ -143,6 +166,7 @@ public class UserContext {
                         Optional<BatWithId> mirrorBat,
                         RequestAuthoriser authoriser) {
         this.username = username;
+        this.loginName = loginName;
         this.signer = signer;
         this.authoriser = authoriser;
         this.boxer = boxer;
@@ -316,7 +340,7 @@ public class UserContext {
                                                                 Crypto crypto,
                                                                 Consumer<String> progressCallback) {
         progressCallback.accept("Logging in");
-        return getWriterDataCbor(network, username)
+        return getWriterDataCbor(network, LoginName.parse(username))
                 .thenCompose(pair -> {
                     WriterData userData = WriterData.fromCbor(pair.right);
                     boolean legacyAccount = userData.staticData.isPresent();
@@ -411,25 +435,28 @@ public class UserContext {
                         new SigningPrivateKeyAndPublicHash(userData.controller,
                                 legacyAccount ? loginSecret : identitySecret(staticData, userData.controller));
                 BoxingKeyPair boxer = staticData.boxer.orElse(generatedCredentials.getBoxingPair());
-                return login(name.username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback, authKey);
+                return login(name.toString(), userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback, authKey);
             });
         } catch (Throwable t) {
             throw new IllegalStateException("Incorrect password");
         }
     }
 
-    private static CompletableFuture<UserContext> login(String username,
+    private static CompletableFuture<UserContext> login(String loginName,
                                                         WriterData userData,
                                                         UserStaticData.EntryPoints staticData,
                                                         SigningPrivateKeyAndPublicHash signer,
                                                         BoxingKeyPair boxer,
                                                         SymmetricKey login,
                                                         Pair<PointerUpdate, CborObject> pair,
-                                                        NetworkAccess network,
+                                                        NetworkAccess anyName,
                                                         Crypto crypto,
                                                         Consumer<String> progressCallback,
                                                         Optional<RequestAuthoriser.Prepared> authKey) {
         try {
+            LoginName name = LoginName.parse(loginName);
+            String username = name.username;
+            NetworkAccess network = name.server.isPresent() ? anyName.withLoginName(name, signer.publicKeyHash) : anyName;
             // registered first, so the mirror bat costs no identity signature, which for an SLH-DSA identity is slow
             RequestAuthoriser authoriser = new RequestAuthoriser(username, signer, network, crypto);
             authKey.ifPresent(authoriser::usePrepared);
@@ -442,11 +469,14 @@ public class UserContext {
                                                         .thenCompose(capCache -> SharedWithCache.initOrBuild(root, username, network, crypto)
                                                                 .thenCompose(sharedWith -> {
                                                                     UserContext result = new UserContext(username,
+                                                                            name.toString(),
                                                                             signer,
                                                                             boxer,
                                                                             login,
                                                                             userData.staticData.isPresent() ? Optional.empty() : Optional.of(staticData),
-                                                                            network.withCorenode(tofuCorenode),
+                                                                            network.withCorenode(name.server.isPresent() ?
+                                                                                    new NamedLogin.Core(tofuCorenode, new NamedLogin(name), signer.publicKeyHash) :
+                                                                                    tofuCorenode),
                                                                             crypto,
                                                                             new CommittedWriterData(pair.left.updated, userData, pair.left.sequence),
                                                                             root,
