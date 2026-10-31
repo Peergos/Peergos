@@ -5143,8 +5143,8 @@ public class UserContext {
                             .fromPair(originalCap.wBaseKey.get(), newSigner);
                     CryptreeNode newRoot = file.getPointer().fileAccess
                             .withWriterLink(originalCap.rBaseKey, signerLink)
-                            .withParentLink(file.getParentKey(), newParentLink);
-                    FileWrapper.MovedSubtree moved = new FileWrapper.MovedSubtree(parentCap);
+                            .withParentLink(originalCap.rBaseKey, newParentLink);
+                    FileWrapper.MovedSubtree moved = new FileWrapper.MovedSubtree();
                     return IpfsTransaction.call(owner, tid -> network.uploadChunk(p.left, c, newRoot, owner,
                                             originalCap.getMapKey(), newSigner, tid)
                                     .thenCompose(v -> FileWrapper.copyAllChunks(false, originalCap, newSigner,
@@ -5187,7 +5187,7 @@ public class UserContext {
                                     RelativeCapability toParent = child.getParentCapability(cap.rBaseKey)
                                             .orElseThrow(() -> new IllegalStateException("Nested writing space with no parent link!"))
                                             .withWritingKey(Optional.of(newParent.publicKeyHash));
-                                    CryptreeNode updated = child.withParentLink(child.getParentKey(cap.rBaseKey), toParent);
+                                    CryptreeNode updated = child.withParentLink(cap.rBaseKey, toParent);
                                     return network.uploadChunk(withChild, c, updated, owner, cap.getMapKey(), childSigner, tid)
                                             .thenCompose(v2 -> ownsKey(owner, v2.get(newParent).props.get(), childSigner.publicKeyHash)
                                                     // an interrupted earlier attempt at the same move may have added it
