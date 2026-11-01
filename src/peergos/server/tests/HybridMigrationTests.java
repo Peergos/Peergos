@@ -1087,7 +1087,7 @@ public class HybridMigrationTests {
 
     private static WriterData withSuccessor(WriterData wd, Optional<PublicKeyHash> next) {
         return new WriterData(wd.controller, wd.generationAlgorithm, wd.publicData, wd.followRequestReceiver, wd.ownedKeys,
-                wd.namedOwnedKeys, wd.staticData, wd.tree, wd.secretLinks, next);
+                wd.namedOwnedKeys, wd.staticData, wd.tree, wd.secretLinks, next, wd.friendLinks);
     }
 
     /** A cap under a writer whose space has moved twice is followed to where the space now is */
