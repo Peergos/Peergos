@@ -24,7 +24,10 @@ public enum SigningDomain {
     LOGIN("login"),
     IDENTITY_LINK("identity-link"),
     FOLLOW_REQUEST_REMOVAL("follow-request-removal"),
-    AUTH_KEY("auth-key");
+    AUTH_KEY("auth-key"),
+    ROUTING_RECORD("routing-record"),
+    RECOVERY_COPY("recovery-copy"),
+    RECOVERY_REQUEST("recovery-request");
 
     public final String label;
 
