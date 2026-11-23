@@ -3539,9 +3539,9 @@ public class FileWrapper {
         RelativeCapability newParentLink = new RelativeCapability(Optional.empty(),
                 target.getLocation().getMapKey(), target.writableFilePointer().bat, target.getParentKey(), Optional.empty());
         CryptreeNode newRoot = renamed ?
-                root.fileAccess.withParentLinkAndProperties(root.getParentKey(), newParentLink, root.getProperties().withName(newName)) :
-                root.fileAccess.withParentLink(root.getParentKey(), newParentLink);
-        MovedSubtree moved = new MovedSubtree(parent.pointer.capability);
+                root.fileAccess.withParentLinkAndProperties(root.capability.rBaseKey, newParentLink, root.getProperties().withName(newName)) :
+                root.fileAccess.withParentLink(root.capability.rBaseKey, newParentLink);
+        MovedSubtree moved = new MovedSubtree();
         return IpfsTransaction.call(owner, tid -> target.getPath(net).thenCompose(newPath -> v.withWriter(owner, from.publicKeyHash, net)
                 .thenCompose(v1 -> v1.withWriter(owner, to.publicKeyHash, net))
                 .thenCompose(v1 -> net.uploadChunkOverwriting(v1, c, newRoot, owner, rootCap.getMapKey(), to, tid))
