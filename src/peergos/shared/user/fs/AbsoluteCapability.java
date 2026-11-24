@@ -113,6 +113,10 @@ public class AbsoluteCapability implements Cborable {
         return new AbsoluteCapability(owner, writer, mapKey, bat, rBaseKey, wBaseKey);
     }
 
+    public AbsoluteCapability withWriter(PublicKeyHash writer) {
+        return new AbsoluteCapability(owner, writer, mapKey, bat, rBaseKey, wBaseKey);
+    }
+
     public boolean isNull() {
         PublicKeyHash nullUser = PublicKeyHash.NULL;
         return nullUser.equals(owner) &&

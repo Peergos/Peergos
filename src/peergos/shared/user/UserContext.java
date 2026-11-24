@@ -463,8 +463,9 @@ public class UserContext {
         });
     }
 
-    /** The file a social post refers to. Its cap names a writer, which stops resolving once the file's owner moves
-     *  to hybrid writers, but the file is still at its path.
+    /** The file a social post refers to. Its cap still resolves once the file's writing space has moved to a hybrid
+     *  writer, through the successor the old writer names, but not once the file has moved elsewhere, where its path
+     *  may still find it.
      */
     @JsMethod
     public CompletableFuture<Optional<FileWrapper>> getFile(peergos.shared.display.FileRef ref) {
@@ -744,10 +745,11 @@ public class UserContext {
                         .thenCompose(root -> linkInPlaceOf(root.get(), oldRoot, newRoot, rootParentWriter))
                         .thenCompose(rootLink -> {
                             WriterData was = oldVersion.props.get();
-                            // the first link written creates a new champ
+                            // the first link written creates a new champ. Caps to anything else in the space miss
+                            // here, and are looked for under the successor
                             WriterData withoutTree = new WriterData(was.controller, was.generationAlgorithm, was.publicData,
                                     was.followRequestReceiver, was.ownedKeys, was.namedOwnedKeys, was.staticData,
-                                    Optional.empty(), was.secretLinks);
+                                    Optional.empty(), was.secretLinks, Optional.of(newRoot.writer));
                             return c.commit(owner, oldSigner, withoutTree, oldVersion, tid)
                                     .thenApply(in::mergeAndOverwriteWith)
                                     .thenCompose(v -> rootLink.commit(v, c, oldRoot, oldSigner, network, tid))
