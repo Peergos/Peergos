@@ -48,6 +48,8 @@ public class App implements StoreAppData, UseChosenFolder {
     private final Map<String, FolderGrant> sessionGrants = new HashMap<>();
     private final Set<String> staleGrants = new HashSet<>();
     private final Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> signers = new HashMap<>();
+    // the writer a grant's cap names, to the one its folder was found under once that writer's space had moved
+    private final Map<PublicKeyHash, PublicKeyHash> movedWriters = new HashMap<>();
     private AppGrants persistedGrants = null;
 
     private App(UserContext ctx, String username, Path appDataDirectory) {
@@ -352,32 +354,46 @@ public class App implements StoreAppData, UseChosenFolder {
     private CompletableFuture<Optional<FileWrapper>> resolveGrantRoot(FolderGrant g, boolean forWrite) {
         if (forWrite && ! g.write)
             return Futures.errored(new IllegalStateException("Grant " + g.id + " is read only"));
-        AbsoluteCapability cap = forWrite ? g.target.cap : g.target.cap.readOnly();
-        CompletableFuture<Optional<SigningPrivateKeyAndPublicHash>> signer = forWrite ?
-                signerFor(g) :
-                Futures.of(Optional.empty());
-        return signer.thenCompose(s -> {
-            if (forWrite && s.isEmpty())
-                throw new IllegalStateException("No signing key for grant " + g.id);
-            return ctx.network.synchronizer.readOnlyValue(cap.owner, cap.writer)
-                    .thenCompose(v -> ctx.network.getFile(v, cap, s, username))
-                    .exceptionally(t -> Optional.empty())
-                    .thenApply(opt -> {
-                        Optional<FileWrapper> dir = opt.filter(FileWrapper::isDirectory);
-                        if (dir.isPresent())
-                            staleGrants.remove(g.id);
-                        else
-                            staleGrants.add(g.id);
-                        return dir;
-                    });
-        });
+        AbsoluteCapability granted = forWrite ? g.target.cap : g.target.cap.readOnly();
+        // with no signer for the cap's writer, the folder's writing space may have moved to another, which a read
+        // finds. One that finds no folder, gone or unreadable, makes the grant stale, as the read below does
+        CompletableFuture<Optional<AbsoluteCapability>> current = ! forWrite ?
+                Futures.of(Optional.of(granted)) :
+                movedWriters.containsKey(granted.writer) ?
+                        Futures.of(Optional.of(granted.withWriter(movedWriters.get(granted.writer)))) :
+                        signerFor(g, granted.writer).thenCompose(s -> s.isPresent() ?
+                                Futures.of(Optional.of(granted)) :
+                                ctx.network.getFile(granted.readOnly(), username)
+                                        .thenApply(dir -> dir.map(d -> {
+                                            movedWriters.put(granted.writer, d.writer());
+                                            return granted.withWriter(d.writer());
+                                        })));
+        return current.thenCompose(found -> found.isEmpty() ?
+                        Futures.of(Optional.<FileWrapper>empty()) :
+                        (forWrite ?
+                                signerFor(g, found.get().writer) :
+                                Futures.of(Optional.<SigningPrivateKeyAndPublicHash>empty())).thenCompose(s -> {
+                            if (forWrite && s.isEmpty())
+                                throw new IllegalStateException("No signing key for grant " + g.id);
+                            AbsoluteCapability cap = found.get();
+                            return ctx.network.synchronizer.readOnlyValue(cap.owner, cap.writer)
+                                    .thenCompose(v -> ctx.network.getFile(v, cap, s, username))
+                                    .exceptionally(t -> Optional.empty());
+                        }))
+                .thenApply(opt -> {
+                    Optional<FileWrapper> dir = opt.filter(FileWrapper::isDirectory);
+                    if (dir.isPresent())
+                        staleGrants.remove(g.id);
+                    else
+                        staleGrants.add(g.id);
+                    return dir;
+                });
     }
 
     /** The signing key of the grant's writing space. Walking the path hint is only a way to find that key; the
      *  folder written to is still the one the capability names.
      */
-    private CompletableFuture<Optional<SigningPrivateKeyAndPublicHash>> signerFor(FolderGrant g) {
-        PublicKeyHash writer = g.target.cap.writer;
+    private CompletableFuture<Optional<SigningPrivateKeyAndPublicHash>> signerFor(FolderGrant g, PublicKeyHash writer) {
         SigningPrivateKeyAndPublicHash cached = signers.get(writer);
         if (cached != null)
             return Futures.of(Optional.of(cached));
