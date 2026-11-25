@@ -726,20 +726,22 @@ public class PeergosSyncClashTests {
         Path remoteRoot = PathUtil.get(context.username, "sync");
         PeergosSyncFS remote = syncedFolder(context, remoteRoot);
         remote.mkdirs(PathUtil.get("album"));
-        Path base = Files.createTempDirectory("peergos-sync");
-        Files.createDirectories(base.resolve("album"));
-        LocalFileSystem local = new LocalFileSystem(base, crypto.hasher);
-        SyncState state = new JdbcTreeState(":memory:");
-        DirectorySync.syncDir(local, remote, true, true, null, null, state, 32, 5,
-                Files.createTempDirectory("peergos-sync"), crypto, () -> false, DirectorySync::log);
-        byte[] ours = new byte[6 * 1024 * 1024], theirs = new byte[7 * 1024 * 1024];
-        random.nextBytes(ours);
-        random.nextBytes(theirs);
-        Files.write(base.resolve("album/song.mp3"), ours);
-        List<String> log = Collections.synchronizedList(new ArrayList<>());
+        Path tmp = Files.createTempDirectory("peergos-sync");
         try {
+            Path base = Files.createDirectories(tmp.resolve("local"));
+            Files.createDirectories(base.resolve("album"));
+            LocalFileSystem local = new LocalFileSystem(base, crypto.hasher);
+            SyncState state = new JdbcTreeState(":memory:");
             DirectorySync.syncDir(local, remote, true, true, null, null, state, 32, 5,
-                    Files.createTempDirectory("peergos-sync"), crypto, () -> false, m -> {
+                    Files.createDirectories(tmp.resolve("state1")), crypto, () -> false, DirectorySync::log);
+            byte[] ours = new byte[6 * 1024 * 1024], theirs = new byte[7 * 1024 * 1024];
+            random.nextBytes(ours);
+            random.nextBytes(theirs);
+            Files.write(base.resolve("album/song.mp3"), ours);
+            List<String> log = Collections.synchronizedList(new ArrayList<>());
+            // the clash leaves the file to the next pass
+            Assert.assertFalse(DirectorySync.syncDir(local, remote, true, true, null, null, state, 32, 5,
+                    Files.createDirectories(tmp.resolve("state2")), crypto, () -> false, m -> {
                         DirectorySync.log(m);
                         log.add(m);
                         // put there after the scan, before this one is
@@ -747,18 +749,26 @@ public class PeergosSyncClashTests {
                             remote.uploadSubtree(java.util.stream.Stream.of(new FileWrapper.FolderUploadProperties(List.of("album"),
                                     List.of(new FileWrapper.FileUploadProperties("song.mp3", () -> AsyncReader.build(theirs),
                                             0, theirs.length, Optional.empty(), Optional.empty(), false, false, x -> {})))));
+                    }));
+            Assert.assertTrue(log.stream().noneMatch(m -> m.startsWith("Uploaded ") && m.contains("album/song.mp3")));
+            Assert.assertArrayEquals(theirs, read(remote, "album/song.mp3"));
+            log.clear();
+            DirectorySync.syncDir(local, remote, true, true, null, null, state, 32, 5,
+                    Files.createDirectories(tmp.resolve("state3")), crypto, () -> false, m -> {
+                        DirectorySync.log(m);
+                        log.add(m);
                     });
-        } catch (Exception e) {
-            // the clash fails the pass
-        }
-        Assert.assertTrue(log.stream().noneMatch(m -> m.startsWith("Uploaded ") && m.contains("album/song.mp3")));
-        Assert.assertArrayEquals(theirs, read(remote, "album/song.mp3"));
-        DirectorySync.syncDir(local, remote, true, true, null, null, state, 32, 5,
-                Files.createTempDirectory("peergos-sync"), crypto, () -> false, DirectorySync::log);
-        for (String path : List.of("album/song.mp3", "album/song[conflict-0].mp3")) {
-            byte[] expected = path.contains("conflict") ? ours : theirs;
-            Assert.assertArrayEquals(path, expected, Files.readAllBytes(base.resolve(path)));
-            Assert.assertArrayEquals(path, expected, read(remote, path));
+            // the copy kept from the pass it lost is given up, saying why
+            Assert.assertTrue(log.toString(),
+                    log.contains("Sync: abandoning an interrupted upload of album/song.mp3, as a file of that name is there now"));
+            Assert.assertEquals(List.of(), state.getInProgressCopies());
+            for (String path : List.of("album/song.mp3", "album/song[conflict-0].mp3")) {
+                byte[] expected = path.contains("conflict") ? ours : theirs;
+                Assert.assertArrayEquals(path, expected, Files.readAllBytes(base.resolve(path)));
+                Assert.assertArrayEquals(path, expected, read(remote, path));
+            }
+        } finally {
+            UserTests.deleteFiles(tmp.toFile());
         }
     }
 

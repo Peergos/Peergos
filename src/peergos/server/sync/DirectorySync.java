@@ -280,10 +280,11 @@ public class DirectorySync {
         if (links.size() != localDirs.size())
             throw new IllegalArgumentException("Mismatched number of local dirs and links");
 
-        boolean errored = false;
+        boolean errored = false, incomplete = false;
         while (true) {
             LOG.accept("Syncing " + links.size() + " pairs of directories: " + IntStream.range(0, links.size()).mapToObj(i -> Arrays.asList(localDirs.get(i), linkPaths.get(i))).collect(Collectors.toList()));
             errored = false;
+            incomplete = false;
             // a cancel that stopped the previous pass must not abort this one before it
             // syncs anything; a pause is held by its own flag, so this cannot resume one
             status.resume();
@@ -328,13 +329,19 @@ public class DirectorySync {
                         errored = true;
                     } else {
                         SyncFilesystem local = localBuilder.apply(localDirs.get(i));
-                        syncDir(local, remote, syncLocalDeletes.get(i), syncRemoteDeletes.get(i),
+                        boolean complete = syncDir(local, remote, syncLocalDeletes.get(i), syncRemoteDeletes.get(i),
                                 owner, network, syncedState, maxDownloadParallelism, minFreeSpacePercent, peergosDir,
                                 crypto, status::isCancelled, perPairLog);
                         long t1 = System.currentTimeMillis();
                         perPairLog.accept("Dir sync took " + (t1 - t0) / 1000 + "s");
                         pairStatus.setError(null);
-                        pairStatus.setStatus(SyncStatus.SYNCED);
+                        if (complete)
+                            pairStatus.setStatus(SyncStatus.SYNCED);
+                        else {
+                            perPairLog.accept("This folder changed elsewhere meanwhile; trying again shortly");
+                            pairStatus.setStatus(SyncStatus.PENDING);
+                            incomplete = true;
+                        }
                     }
                 } catch (Exception e) {
                     if (status.isPaused() || status.isCancelled()) {
@@ -384,7 +391,7 @@ public class DirectorySync {
         }
         // the caller decides what to do about a folder that did not sync, so say whether
         // this pass left one behind
-        return ! errored && everyLinkOpened;
+        return ! errored && ! incomplete && everyLinkOpened;
     }
 
     public static boolean init(Args args) {
@@ -445,19 +452,20 @@ public class DirectorySync {
         return Futures.of(new MultiFactorAuthResponse(totp.credentialId, Either.a(code)));
     }
 
-    public static void syncDir(SyncFilesystem localFS,
-                               SyncFilesystem remoteFS,
-                               boolean syncLocalDeletes,
-                               boolean syncRemoteDeletes,
-                               PublicKeyHash owner,
-                               NetworkAccess network,
-                               SyncState syncedVersions,
-                               int maxParallelism,
-                               int minPercentFreeSpace,
-                               Path peergosDir,
-                               Crypto crypto,
-                               Supplier<Boolean> isCancelled,
-                               Consumer<String> LOG) throws IOException {
+    /** @return false if files that changed elsewhere meanwhile are left for the next pass. A stop throws. */
+    public static boolean syncDir(SyncFilesystem localFS,
+                                  SyncFilesystem remoteFS,
+                                  boolean syncLocalDeletes,
+                                  boolean syncRemoteDeletes,
+                                  PublicKeyHash owner,
+                                  NetworkAccess network,
+                                  SyncState syncedVersions,
+                                  int maxParallelism,
+                                  int minPercentFreeSpace,
+                                  Path peergosDir,
+                                  Crypto crypto,
+                                  Supplier<Boolean> isCancelled,
+                                  Consumer<String> LOG) throws IOException {
         // first complete any failed in progress copy ops
         List<CopyOp> ops = syncedVersions.getInProgressCopies();
         if (! ops.isEmpty())
@@ -471,6 +479,8 @@ public class DirectorySync {
             try {
                 // the scan that follows can't tell a copy finished here from a change made on that side
                 syncedVersions.add(copy(srcFs, targetFs, sameTarget, true, syncedVersions, isCancelled, LOG));
+            } catch (LostWriteRaceException e) {
+                LOG.accept("Sync: abandoning an interrupted upload of " + first.sourceState.relPath + ", as " + e.getMessage());
             } catch (ConcurrentChangeException e) {
                 LOG.accept("Sync: abandoning an interrupted " + (first.isLocalTarget ? "download" : "upload") + " of " +
                         first.sourceState.relPath + ", as it has changed since");
@@ -490,6 +500,9 @@ public class DirectorySync {
         // anything left was written by a copy that has been forgotten, such as when the sync state is reset
         localFS.discardCopies();
         remoteFS.discardCopies();
+        // Files skipped because someone else wrote first. The next pass syncs them, so it must scan Drive: a refused
+        // commit is counted as ours, so the version saved at the end would hide the other change.
+        Set<String> skipped = new HashSet<>();
         if (! syncedVersions.hasCompletedSync()) {
             // Do an incremental sync of only files to make progress quicker
             // We don't need to prehash entire dirs here,
@@ -541,6 +554,10 @@ public class DirectorySync {
                                     remoteFS.resolve(file.relPath), new FileState(file.relPath, file.modifiedTime, file.size, hashTree, chunkSize), null,
                                     0, file.size, ResumeUploadProps.random(crypto));
                             syncedVersions.add(copyFileDiffAndTruncate(localFS, remoteFS, List.of(op), syncedVersions, isCancelled, m -> LOG.accept(m + " " + progress)));
+                            progress.doneFile();
+                        } catch (LostWriteRaceException e) {
+                            LOG.accept("Sync: skipped " + file.relPath + " for now: " + e.getMessage());
+                            skipped.add(file.relPath);
                             progress.doneFile();
                         } catch (IOException e) {
                             throw new RuntimeException(e);
@@ -665,6 +682,25 @@ public class DirectorySync {
                         syncedVersions.removeRemoteDelete(path);
                 } else if (! IGNORED_FILENAMES.contains(PathUtil.getUntrimmed(path).getFileName().toString()))
                     allChangedPaths.add(path);
+            }
+            // What the first sync skipped is still recorded as a copy, which the next pass resumes. Nor is a skipped file
+            // the local half of a move: one in Drive with its contents would be taken for it moved there. And a synced
+            // file gone from here with a skipped one's contents may have been moved to it, so its delete waits too, or
+            // Drive would be without the contents until the next pass.
+            allChangedPaths.removeAll(skipped);
+            Set<RootHash> skippedContents = new HashSet<>();
+            for (String path : skipped) {
+                FileState local = localState.byPath(path);
+                if (local != null)
+                    skippedContents.add(local.hashTree.rootHash);
+                localState.remove(path);
+            }
+            for (String path : new ArrayList<>(allChangedPaths)) {
+                FileState remote = remoteState.byPath(path);
+                if (localState.byPath(path) == null && syncedVersions.byPath(path) != null && remote != null &&
+                        skippedContents.contains(remote.hashTree.rootHash)) {
+                    allChangedPaths.remove(path);
+                }
             }
             Set<String> doneFiles = Collections.synchronizedSet(new HashSet<>());
             // what was synced before this pass changed it, as a moved file's new path can't be one of these
@@ -822,9 +858,16 @@ public class DirectorySync {
                                     }
                                 }));
                     }
-                    remoteFS.uploadSubtree(folders.values().stream());
-                    for (String relPath : smallFiles) {
-                        syncedVersions.add(localState.byPath(relPath));
+                    try {
+                        remoteFS.uploadSubtree(folders.values().stream());
+                        for (String relPath : smallFiles) {
+                            syncedVersions.add(localState.byPath(relPath));
+                        }
+                    } catch (RuntimeException e) {
+                        if (! PeergosSyncFS.lostWriteRace(e))
+                            throw e;
+                        LOG.accept("Sync: skipped uploading " + smallFiles.size() + " small files for now, as their folders changed elsewhere meanwhile");
+                        skipped.addAll(smallFiles);
                     }
                 }
                 if (isCancelled.get())
@@ -889,6 +932,10 @@ public class DirectorySync {
                         } catch (UnrepresentableNameException e) {
                             // this file alone is left; it is reported every pass until it is renamed
                             LOG.accept("Sync Local: skipped " + relativePath + ": " + e.getMessage());
+                        } catch (LostWriteRaceException e) {
+                            LOG.accept("Sync: skipped " + e.relPath + " for now: " + e.getMessage());
+                            skipped.add(e.relPath);
+                            progress.doneFile();
                         }
                     }
                     if (failed.get())
@@ -929,7 +976,13 @@ public class DirectorySync {
             Set<String> kept = new HashSet<>();
             for (String file : syncedVersions.allFilePaths())
                 kept.addAll(ancestors(file));
+            // neither side's scan says what a folder holding a skipped file should be, so leave it to the next pass
+            Set<String> holdingSkipped = new HashSet<>();
+            for (String file : skipped)
+                holdingSkipped.addAll(ancestors(file));
             for (String dirPath : allDirs) {
+                if (holdingSkipped.contains(dirPath))
+                    continue;
                 boolean hasLocal = localState.hasDir(dirPath);
                 boolean hasRemote = remoteState.hasDir(dirPath);
                 boolean hasSynced = syncedVersions.hasDir(dirPath);
@@ -967,9 +1020,11 @@ public class DirectorySync {
                 }
             }
 
-            syncedVersions.setSnapshot(remoteFS.getRoot(),
-                    versionToSave(owner, network, initialVersion, remoteVersion, ourCommits));
+            if (skipped.isEmpty())
+                syncedVersions.setSnapshot(remoteFS.getRoot(),
+                        versionToSave(owner, network, initialVersion, remoteVersion, ourCommits));
             syncedVersions.setCompletedSync(true);
+            return skipped.isEmpty();
         } finally {
             if (network != null)
                 network.synchronizer.setCommitObserver((w, s) -> {});
@@ -1548,7 +1603,9 @@ public class DirectorySync {
 
     /** Runs copies, which are already recorded as started, and records them as done, or as given up on once someone
      *  else has changed their source or target, which the next sync sees as a change, or once the target can't hold
-     *  the name, which the pass skips: left recorded, the copy would be resumed, and fail, at the start of every pass
+     *  the name, which the pass skips: left recorded, the copy would be resumed, and fail, at the start of every pass.
+     *  A new file that lost a race stays recorded, sent in part or not at all: the next pass resumes it, or gives it up
+     *  if a file has its name by then.
      */
     private static FileState copy(SyncFilesystem srcFs,
                                   SyncFilesystem targetFs,
@@ -1562,6 +1619,8 @@ public class DirectorySync {
             syncDb.finishCopies(ops);
             return res;
         } catch (ConcurrentChangeException | UnrepresentableNameException e) {
+            if (e instanceof LostWriteRaceException && ! resuming && ops.get(0).targetState == null)
+                throw e;
             for (CopyOp op : ops)
                 targetFs.discardCopy(op);
             syncDb.finishCopies(ops);
