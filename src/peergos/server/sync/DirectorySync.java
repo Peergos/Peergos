@@ -739,7 +739,7 @@ public class DirectorySync {
                 }
             }
             if (isCancelled.get())
-                return;
+                throw new RuntimeException("Sync cancelled");
 
             // do deletes in bulk, before uploads, which may need a deleted file's path for a folder
             if (! localDeletes.isEmpty()) {
@@ -828,7 +828,7 @@ public class DirectorySync {
                     }
                 }
                 if (isCancelled.get())
-                    return;
+                    throw new RuntimeException("Sync cancelled");
             }
 
             List<ForkJoinTask<?>> downloads = new ArrayList<>();
@@ -913,7 +913,7 @@ public class DirectorySync {
             if (failure instanceof Error)
                 throw (Error) failure;
             if (isCancelled.get())
-                return;
+                throw new RuntimeException("Sync cancelled");
             // every copy is complete, and none is under way to need the folder they were written in
             localFS.discardCopies();
             remoteFS.discardCopies();
