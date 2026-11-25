@@ -742,7 +742,8 @@ public class UserContext {
                                             .thenApply(v0::mergeAndOverwriteWith)
                                             .thenCompose(v -> network.uploadChunk(v, c, rewritten, owner, oldCap.getMapKey(), newSigner, tid))
                                             .thenCompose(v -> from.isPresent() ?
-                                                    pointHolderAt(from.get(), newCap, space.getFileProperties(), v, c) :
+                                                    pointHolderAt(from.get(), newCap, space.getFileProperties(), v, c)
+                                                            .thenCompose(v2 -> nameRetired(parent, oldSigner, newSigner.publicKeyHash, v2, c, tid)) :
                                                     Futures.of(v))
                                             // while we hold the old signer, which is what can disown them
                                             .thenCompose(v -> reparentNestedWritingSpaces(nested, owner, oldSigner, newSigner, tid, v, c))
@@ -851,6 +852,23 @@ public class UserContext {
             return Futures.errored(t);
         LOG.warning("Leaving the writing space of " + writer + " where it is, as what was read of it isn't valid");
         return Futures.of(left);
+    }
+
+    /** Record, in the data of the writer that owns them both, which writer a nested space left behind when it moved.
+     *  Taking the space's writer away, as a revoke of write access does, then takes that one away too: those the
+     *  space was shared with hold its key, and with it could go on writing what old caps to the space lead to.
+     */
+    private CompletableFuture<Snapshot> nameRetired(SigningPrivateKeyAndPublicHash parent,
+                                                    SigningPrivateKeyAndPublicHash retired,
+                                                    PublicKeyHash movedTo,
+                                                    Snapshot in,
+                                                    Committer c,
+                                                    TransactionId tid) {
+        PublicKeyHash owner = signer.publicKeyHash;
+        CommittedWriterData current = in.get(parent);
+        return OwnerProof.build(retired, parent.publicKeyHash)
+                .thenCompose(proof -> c.commit(owner, parent, current.props.get().addNamedKey(WriterData.retiredName(movedTo), proof), current, tid))
+                .thenApply(in::mergeAndOverwriteWith);
     }
 
     /** Replace an old writer's champ with links, under its old keys, to where its space's root, and the given

@@ -181,11 +181,31 @@ public class WriterData implements Cborable {
                                                         ContentAddressedStorage ipfs,
                                                         Hasher hasher) {
 
+        // with it goes the writer its writing space left behind when it moved to it, whose key those the space was
+        // shared with also hold, and any name recording this key as such a writer, which would keep it owned
+        String retiredName = retiredName(ownedKey);
+        Optional<OwnerProof> retired = Optional.ofNullable(namedOwnedKeys.get(retiredName));
+        Map<String, OwnerProof> named = new TreeMap<>(namedOwnedKeys);
+        named.remove(retiredName);
+        named.entrySet().removeIf(e -> e.getKey().startsWith(RETIRED) && e.getValue().ownedKey.equals(ownedKey));
         return getOwnedKeyChamp(owner, ipfs, hasher)
                 .thenCompose(champ -> IpfsTransaction.call(owner,
                         tid -> champ.remove(owner, signer, ownedKey, tid), ipfs)
                         .thenApply(newRoot -> new WriterData(controller, generationAlgorithm, publicData, followRequestReceiver,
-                                Optional.of(newRoot), namedOwnedKeys, staticData, tree, secretLinks, successor)));
+                                Optional.of(newRoot), named, staticData, tree, secretLinks, successor)))
+                .thenCompose(wd -> retired.isPresent() ?
+                        wd.removeOwnedKey(owner, signer, retired.get().ownedKey, ipfs, hasher) :
+                        Futures.of(wd));
+    }
+
+    private static final String RETIRED = "retired-";
+
+    /** The name, among the named keys of the writer that owns a writing space, of the writer the space left behind
+     *  when it moved to the given one. It is written with that owner's key, which those the space alone is shared
+     *  with don't hold, unlike the successor the writer left behind names itself.
+     */
+    public static String retiredName(PublicKeyHash movedTo) {
+        return RETIRED + movedTo;
     }
 
     public CompletableFuture<Boolean> ownsKey(PublicKeyHash identityKey,

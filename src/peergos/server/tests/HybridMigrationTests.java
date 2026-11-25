@@ -1177,13 +1177,15 @@ public class HybridMigrationTests {
 
     /** Whether the server takes a commit to a writer signed with its key */
     private static boolean writes(PublicKeyHash owner, SigningPrivateKeyAndPublicHash key) {
+        return writes(owner, key, wd -> wd.withAlgorithm(SecretGenerationAlgorithm.getDefault(crypto.random)));
+    }
+
+    private static boolean writes(PublicKeyHash owner, SigningPrivateKeyAndPublicHash key, Function<WriterData, WriterData> change) {
         try {
             NetworkAccess device = device();
             device.synchronizer.applyComplexUpdate(owner, key, (s, c) -> IpfsTransaction.call(owner, tid -> {
                 CommittedWriterData current = s.get(key);
-                WriterData changed = current.props.orElseGet(() -> writerData(owner, owner))
-                        .withAlgorithm(SecretGenerationAlgorithm.getDefault(crypto.random));
-                return c.commit(owner, key, changed, current, tid);
+                return c.commit(owner, key, change.apply(current.props.orElseGet(() -> writerData(owner, owner))), current, tid);
             }, device.dhtClient)).join();
             return true;
         } catch (Exception refused) {
@@ -1369,5 +1371,145 @@ public class HybridMigrationTests {
         Assert.assertTrue(writes(id, friendsKey));
         after.unShareWriteAccess(inner, friend.username).join();
         Assert.assertTrue("A write with the revoked key was accepted", comesToBeRefused(id, friendsKey));
+    }
+
+    /** An account that has moved, with the key that a friend holds to the writer its shared folder left behind */
+    private static class MovedAccount {
+        final SmallAccount old = new SmallAccount();
+        final PublicKeyHash id = old.owner.signer.publicKeyHash, oldHome = writer(old.owner, old.home), newHome, newTeam;
+        final SigningPrivateKeyAndPublicHash retiredKey =
+                login(old.friend.username, old.friendPassword).getByPath(old.team).join().get().signingPair();
+        final UserContext owner;
+
+        MovedAccount() {
+            Assert.assertEquals(old.oldTeam, retiredKey.publicKeyHash);
+            old.assertMigrated();
+            owner = login(old.owner.username, old.password);
+            newHome = writer(owner, old.home);
+            newTeam = writer(owner, old.team);
+            Assert.assertEquals(Optional.of(newTeam), writerData(id, old.oldTeam).successor);
+            // both where the owner can take them away, and the home's writer says which the folder left behind
+            Assert.assertTrue(owned(id, newHome).containsAll(Arrays.asList(old.oldTeam, newTeam)));
+            Assert.assertTrue(owned(id, oldHome).isEmpty());
+            Assert.assertEquals(old.oldTeam, writerData(id, newHome).namedOwnedKeys.get(WriterData.retiredName(newTeam)).ownedKey);
+            Assert.assertTrue(writes(id, retiredKey));
+        }
+    }
+
+    /** Someone a folder was shared with for writing holds the key of the writer it had before it moved, which stays
+     *  to lead old caps to it. Revoking their access takes that writer away with the one the folder moved to, so
+     *  they can write neither it nor the successor it names, and the owner and the other sharees carry on
+     */
+    @Test
+    public void revokingAWriteShareTakesAwayTheRetiredWriter() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String otherPassword = generatePassword();
+        UserContext other = login(generateUsername(random), otherPassword);
+        MovedAccount moved = new MovedAccount();
+        SmallAccount old = moved.old;
+        friendBetweenGroups(Arrays.asList(moved.owner), Arrays.asList(other));
+        moved.owner.shareWriteAccessWith(old.team, Collections.singleton(other.username)).join();
+
+        login(old.owner.username, old.password).unShareWriteAccess(old.team, old.friend.username).join();
+        UserContext revoked = login(old.owner.username, old.password);
+        Assert.assertNotEquals(moved.newTeam, writer(revoked, old.team));
+        Assert.assertTrue("A write to the retired writer with the revoked key was accepted", comesToBeRefused(moved.id, moved.retiredKey));
+        Assert.assertFalse("The revoked key renamed the retired writer's successor",
+                writes(moved.id, moved.retiredKey, wd -> withSuccessor(wd, Optional.of(moved.id))));
+        Set<PublicKeyHash> left = owned(moved.id, moved.newHome);
+        Assert.assertFalse(left.contains(old.oldTeam) || left.contains(moved.newTeam));
+        Assert.assertTrue(writerData(moved.id, moved.newHome).namedOwnedKeys.isEmpty());
+        old.assertAllReadable(revoked);
+        UserContext otherNow = login(other.username, otherPassword);
+        Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")), read(otherNow, old.team.resolve("t.bin")));
+        byte[] written = upload(otherNow, old.team, "from-other.bin", 700);
+        Assert.assertArrayEquals(written, read(login(old.owner.username, old.password), old.team.resolve("from-other.bin")));
+        Assert.assertTrue(login(old.friend.username, old.friendPassword).getByPath(old.team).join().isEmpty());
+    }
+
+    /** The successor a writer names is written with its own key, which those it is shared with hold, so it doesn't
+     *  decide what a revoke takes away. One who clears it before being revoked loses the retired writer all the
+     *  same, and one who points another writer's at the revoked folder doesn't have the owner take that writer away
+     */
+    @Test
+    public void aSuccessorDoesntDecideWhatARevokeTakesAway() {
+        MovedAccount moved = new MovedAccount();
+        SmallAccount old = moved.old;
+        // a folder shared by a session with hybrid writers off: an Ed25519 writer under the hybrid home
+        SigningKeyPair.HYBRID_WRITERS = false;
+        Path legacy = old.home.resolve("legacy");
+        mkdir(moved.owner, old.home, "legacy");
+        moved.owner.shareWriteAccessWith(legacy, Collections.singleton(old.friend.username)).join();
+        SigningPrivateKeyAndPublicHash legacyKey = login(old.friend.username, old.friendPassword).getByPath(legacy).join().get().signingPair();
+        Assert.assertTrue(legacyKey.publicKeyHash.isIdentity());
+        Assert.assertTrue(writes(moved.id, legacyKey, wd -> withSuccessor(wd, Optional.of(moved.newTeam))));
+        Assert.assertTrue(writes(moved.id, moved.retiredKey, wd -> withSuccessor(wd, Optional.empty())));
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        login(old.owner.username, old.password).unShareWriteAccess(old.team, old.friend.username).join();
+        Assert.assertTrue("The revoked key still writes the retired writer", comesToBeRefused(moved.id, moved.retiredKey));
+        UserContext after = login(old.owner.username, old.password);
+        Assert.assertTrue(owned(moved.id, writer(after, old.home)).contains(legacyKey.publicKeyHash));
+        Assert.assertTrue(writes(moved.id, legacyKey));
+        byte[] written = upload(after, legacy, "still-ours.bin", 600);
+        Assert.assertArrayEquals(written, read(login(old.friend.username, old.friendPassword), legacy.resolve("still-ours.bin")));
+    }
+
+    /** Moving a moved folder into another writing space, keeping who it is shared with, takes its retired writer
+     *  away: nothing holds the key that could put it under its new owner
+     */
+    @Test
+    public void movingAMovedFolderTakesAwayItsRetiredWriter() {
+        MovedAccount moved = new MovedAccount();
+        SmallAccount old = moved.old;
+        Path target = old.home.resolve("target");
+        mkdir(moved.owner, old.home, "target");
+        moved.owner.shareWriteAccessWith(target, Collections.singleton(old.friend.username)).join();
+        UserContext owner = login(old.owner.username, old.password);
+        owner.getByPath(old.team).join().get().moveTo(owner.getByPath(target).join().get(),
+                owner.getByPath(old.home).join().get(), old.team, "team", owner, () -> Futures.of(true)).join();
+
+        Assert.assertTrue("The retired writer of a folder moved elsewhere is still written", comesToBeRefused(moved.id, moved.retiredKey));
+        UserContext after = login(old.owner.username, old.password);
+        Assert.assertTrue(writerData(moved.id, writer(after, old.home)).namedOwnedKeys.isEmpty());
+        Path there = target.resolve("team").resolve("t.bin");
+        Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")), read(after, there));
+        Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")), read(login(old.friend.username, old.friendPassword), there));
+    }
+
+    /** So does deleting it */
+    @Test
+    public void deletingAMovedFolderTakesAwayItsRetiredWriter() {
+        MovedAccount moved = new MovedAccount();
+        SmallAccount old = moved.old;
+        UserContext owner = login(old.owner.username, old.password);
+        owner.getByPath(old.team).join().get().remove(owner.getByPath(old.home).join().get(), old.team, owner).join();
+
+        Assert.assertTrue("The retired writer of a deleted folder is still written", comesToBeRefused(moved.id, moved.retiredKey));
+        UserContext after = login(old.owner.username, old.password);
+        Assert.assertTrue(after.getByPath(old.team).join().isEmpty());
+        Set<PublicKeyHash> left = owned(moved.id, writer(after, old.home));
+        Assert.assertFalse(left.contains(old.oldTeam) || left.contains(moved.newTeam));
+        Assert.assertTrue(writerData(moved.id, writer(after, old.home)).namedOwnedKeys.isEmpty());
+    }
+
+    /** Taking away a retired writer on its own, as clearing unreachable writers does, takes away the name that
+     *  records it, which would keep it owned
+     */
+    @Test
+    public void takingAwayARetiredWriterAloneTakesAwayItsName() {
+        MovedAccount moved = new MovedAccount();
+        UserContext owner = login(moved.old.owner.username, moved.old.password);
+        SigningPrivateKeyAndPublicHash home = owner.getUserRoot().join().signingPair();
+        Assert.assertEquals(moved.newHome, home.publicKeyHash);
+        owner.network.synchronizer.applyComplexUpdate(moved.id, home, (s, c) -> IpfsTransaction.call(moved.id,
+                tid -> s.get(home).props.get().removeOwnedKey(moved.id, home, moved.old.oldTeam, owner.network.dhtClient, crypto.hasher)
+                        .thenCompose(wd -> c.commit(moved.id, home, wd, s.get(home), tid)), owner.network.dhtClient)).join();
+
+        Assert.assertTrue(writerData(moved.id, moved.newHome).namedOwnedKeys.isEmpty());
+        Set<PublicKeyHash> left = owned(moved.id, moved.newHome);
+        Assert.assertFalse(left.contains(moved.old.oldTeam));
+        Assert.assertTrue(left.contains(moved.newTeam));
+        Assert.assertTrue("A write to the retired writer was accepted", comesToBeRefused(moved.id, moved.retiredKey));
     }
 }
