@@ -230,6 +230,8 @@ public class PeergosSyncFS implements SyncFilesystem {
         f.truncate(size, context.network, context.crypto).join();
     }
 
+    /** Only makes a new file, written from its start: a file already at p is refused with a FileExistsException, since
+     *  copy() is what writes over an existing file */
     @Override
     public Optional<LocalDateTime> setBytes(Path p,
                                             long fileOffset,
@@ -262,43 +264,29 @@ public class PeergosSyncFS implements SyncFilesystem {
         // progress names the path within the synced folder, not just the leaf: several
         // subfolders can hold the same filename, and the log has to say which one
         String relPath = p.toString();
-        if (existing.isEmpty() && fileOffset == 0) {
-            Optional<FileWrapper> parentOpt = context.getByPath(root.resolve(p).getParent()).join();
-            if (parentOpt.isEmpty()) {
-                mkdirs(p.getParent());
-                parentOpt = context.getByPath(root.resolve(p).getParent()).join();
-            }
-            FileWrapper parent = parentOpt.get();
-            if (uploadedAndMoved(parent, props))
-                throw new java.io.FileNotFoundException("An upload of " + relPath + " has completed, and the file been moved since");
-            if (readHash.isPresent() && changedChunks.isPresent() && hash.isPresent())
-                parent.uploadFileWithReadHash(filename, data, size, hash.get(), readHash.get(), changedChunks.get(), modificationTime, thumbnail,
-                        props, context.network, context.crypto, isCancelled,
-                        SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
-            else
-                parent.uploadFileWithHash(filename, data, size, hash, modificationTime, thumbnail,
-                        Optional.of(props),
-                        context.network, context.crypto, isCancelled,
-                        SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
-        } else {
-            FileWrapper f = existing.get();
-            if (f.isDirty()) {
-                FileWrapper ff = f;
-                context.network.synchronizer.applyComplexUpdate(f.owner(), f.signingPair(), (v, c) -> ff.clean(v, c, context.network, context.crypto)
-                        .thenApply(r -> r.right)).join();
-                f = context.getByPath(root.resolve(p)).join().get();
-            }
-
-            long end = fileOffset + size;
-            ProgressConsumer<Long> reporter = SyncFilesystem.perMiB("Uploaded", size, relPath, progress);
-            f.overwriteSectionJS(data, (int) (fileOffset >>> 32), (int) fileOffset, (int) (end >>> 32), (int) end, modificationTime, context.network, context.crypto, x -> {
-                // this path carries no cancel check of its own, so a resumed upload would
-                // otherwise run to the end after a pause
-                if (isCancelled.get())
-                    throw new IllegalStateException("Upload cancelled!");
-                reporter.accept(x);
-            }).join();
+        // a copy over a file is written by overwrite, so one here now was put here since the scan, by someone else, and
+        // writing over it would lose it, or leave its end after ours if it is longer
+        if (existing.isPresent())
+            throw new FileExistsException(relPath);
+        if (fileOffset != 0)
+            throw new IllegalStateException("A new file is written from its start, not from " + fileOffset + ": " + relPath);
+        Optional<FileWrapper> parentOpt = context.getByPath(root.resolve(p).getParent()).join();
+        if (parentOpt.isEmpty()) {
+            mkdirs(p.getParent());
+            parentOpt = context.getByPath(root.resolve(p).getParent()).join();
         }
+        FileWrapper parent = parentOpt.get();
+        if (uploadedAndMoved(parent, props))
+            throw new java.io.FileNotFoundException("An upload of " + relPath + " has completed, and the file been moved since");
+        if (readHash.isPresent() && changedChunks.isPresent() && hash.isPresent())
+            parent.uploadFileWithReadHash(filename, data, size, hash.get(), readHash.get(), changedChunks.get(), modificationTime, thumbnail,
+                    props, context.network, context.crypto, isCancelled,
+                    SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
+        else
+            parent.uploadFileWithHash(filename, data, size, hash, modificationTime, thumbnail,
+                    Optional.of(props),
+                    context.network, context.crypto, isCancelled,
+                    SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
         return modificationTime;
     }
 

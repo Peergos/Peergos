@@ -352,8 +352,8 @@ public class PeergosSyncClashTests {
                 java.time.Instant.ofEpochSecond(source.modificationTime / 1000), java.time.ZoneOffset.UTC);
         for (CopyOp op : ops)
             try (AsyncReader in = local.getBytes(op.source, op.diffStart)) {
-                remote.setBytes(op.target, op.diffStart, in, op.diffEnd - op.diffStart, Optional.of(hash), Optional.of(modified),
-                        Optional.empty(), op.props, () -> false, x -> {});
+                context.getByPath(remoteRoot.resolve(rel)).join().get().overwriteSectionJS(in, (int) (op.diffStart >>> 32),
+                        (int) op.diffStart, (int) (op.diffEnd >>> 32), (int) op.diffEnd, Optional.of(modified), context.network, crypto, x -> {}).join();
             }
         if (editedSince) {
             shorter = new byte[300];
@@ -716,5 +716,59 @@ public class PeergosSyncClashTests {
                 contents.add(new String(Files.readAllBytes(p)));
         }
         Assert.assertEquals(Set.of("remote e", "local ed"), contents);
+    }
+
+    /** A new file here, where a file of the same name was put in Peergos since the scan, was written over that one, and
+     *  left its end in place where it was longer */
+    @Test
+    public void newFileDoesNotOverwriteOneOfTheSameNamePutThereMeanwhile() throws Exception {
+        UserContext context = signIn("sn" + Math.abs(random.nextInt() % 1_000_000));
+        Path remoteRoot = PathUtil.get(context.username, "sync");
+        PeergosSyncFS remote = syncedFolder(context, remoteRoot);
+        remote.mkdirs(PathUtil.get("album"));
+        Path base = Files.createTempDirectory("peergos-sync");
+        Files.createDirectories(base.resolve("album"));
+        LocalFileSystem local = new LocalFileSystem(base, crypto.hasher);
+        SyncState state = new JdbcTreeState(":memory:");
+        DirectorySync.syncDir(local, remote, true, true, null, null, state, 32, 5,
+                Files.createTempDirectory("peergos-sync"), crypto, () -> false, DirectorySync::log);
+        byte[] ours = new byte[6 * 1024 * 1024], theirs = new byte[7 * 1024 * 1024];
+        random.nextBytes(ours);
+        random.nextBytes(theirs);
+        Files.write(base.resolve("album/song.mp3"), ours);
+        List<String> log = Collections.synchronizedList(new ArrayList<>());
+        try {
+            DirectorySync.syncDir(local, remote, true, true, null, null, state, 32, 5,
+                    Files.createTempDirectory("peergos-sync"), crypto, () -> false, m -> {
+                        DirectorySync.log(m);
+                        log.add(m);
+                        // put there after the scan, before this one is
+                        if (m.startsWith("Sync Remote: Copying album/song.mp3"))
+                            remote.uploadSubtree(java.util.stream.Stream.of(new FileWrapper.FolderUploadProperties(List.of("album"),
+                                    List.of(new FileWrapper.FileUploadProperties("song.mp3", () -> AsyncReader.build(theirs),
+                                            0, theirs.length, Optional.empty(), Optional.empty(), false, false, x -> {})))));
+                    });
+        } catch (Exception e) {
+            // the clash fails the pass
+        }
+        Assert.assertTrue(log.stream().noneMatch(m -> m.startsWith("Uploaded ") && m.contains("album/song.mp3")));
+        Assert.assertArrayEquals(theirs, read(remote, "album/song.mp3"));
+        DirectorySync.syncDir(local, remote, true, true, null, null, state, 32, 5,
+                Files.createTempDirectory("peergos-sync"), crypto, () -> false, DirectorySync::log);
+        for (String path : List.of("album/song.mp3", "album/song[conflict-0].mp3")) {
+            byte[] expected = path.contains("conflict") ? ours : theirs;
+            Assert.assertArrayEquals(path, expected, Files.readAllBytes(base.resolve(path)));
+            Assert.assertArrayEquals(path, expected, read(remote, path));
+        }
+    }
+
+    private static byte[] read(PeergosSyncFS fs, String path) throws java.io.IOException {
+        Path p = PathUtil.get(path);
+        byte[] res = new byte[(int) fs.size(p)];
+        try (AsyncReader in = fs.getBytes(p, 0)) {
+            for (int read = 0; read < res.length; )
+                read += in.readIntoArray(res, read, res.length - read).join();
+        }
+        return res;
     }
 }
