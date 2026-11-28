@@ -297,6 +297,8 @@ public class PeergosSyncLocalEditTests {
                     DirectorySync.log(m);
                 });
         Assert.assertTrue(log.toString(), log.stream().noneMatch(m -> m.contains("abandoning")));
+        String firstUpload = log.stream().filter(m -> m.startsWith("Uploaded ")).findFirst().orElseThrow();
+        Assert.assertFalse("the resume carries on from the chunks written: " + firstUpload, firstUpload.startsWith("Uploaded 1 /"));
         s.assertRemoteHashHonest();
         s.settle(current[0]);
     }

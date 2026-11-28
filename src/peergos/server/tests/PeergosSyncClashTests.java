@@ -601,7 +601,8 @@ public class PeergosSyncClashTests {
                 context.network.synchronizer.getValue(folder.owner(), folder.writer()).join().get(folder.writer()), cap).join().isPresent();
         Assert.assertTrue(present.apply(first) && present.apply(second));
 
-        byte[] changed = new byte[data.length];
+        // an edit that keeps the length is resumed, so only a change of length gives the upload up
+        byte[] changed = new byte[data.length + 1];
         random.nextBytes(changed);
         Files.write(base.resolve("big"), changed);
         Files.setLastModifiedTime(base.resolve("big"), java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 5_000));

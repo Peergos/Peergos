@@ -309,8 +309,11 @@ public class PeergosSyncFS implements SyncFilesystem {
         CopyOp first = ops.get(0);
         boolean sourceUnchanged = SyncFilesystem.unchanged(srcFs, first.source, first.sourceState);
         if (first.targetState == null) {
-            // a new file is only seen once its upload is complete, and an upload resumes from the props it started with
-            if (resuming && ! (sourceUnchanged && SyncFilesystem.asScanned(this, first.target, null, synced)))
+            // a new file is only seen once its upload is complete, and an upload resumes from the props it started with.
+            // The chunks it wrote keep the hashes they were scanned with, and the rest are hashed as they are read now,
+            // so an edit since only stops it if the file is no longer the length it is uploading.
+            if (resuming && ! (srcFs.exists(first.source) && srcFs.size(first.source) == first.sourceState.size &&
+                    SyncFilesystem.asScanned(this, first.target, null, synced)))
                 throw new ConcurrentChangeException(first.sourceState.relPath + " has changed since it was uploaded in part");
             if (ops.size() != 1)
                 throw new IllegalStateException("A new file is copied whole, in one range");
