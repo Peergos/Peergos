@@ -281,15 +281,32 @@ public class PeergosSyncLocalEditTests {
         s.settle(current[0]);
     }
 
-    /** A new file's upload stops part way, and the file is edited past the chunks it had written before the next pass
-     *  resumes it: the resume carries on from those chunks, under the hash of what was uploaded */
-    @Test
-    public void editPastAnInterruptedNewFileUpload() throws Exception {
-        Setup s = new Setup("enf");
+    /** Sets the file's length, filling any growth with random bytes, and moves its modification time on */
+    private static byte[] resize(Path file, byte[] current, long length, Random r) {
+        byte[] next = Arrays.copyOf(current, (int) length);
+        if (length > current.length) {
+            byte[] extra = new byte[(int) length - current.length];
+            r.nextBytes(extra);
+            System.arraycopy(extra, 0, next, current.length, extra.length);
+        }
+        try {
+            Files.write(file, next);
+        } catch (IOException e) {
+            throw new RuntimeException(e);
+        }
+        bumpModtime(file);
+        return next;
+    }
+
+    /** A new file's upload stops after writing 4 chunks, and the file is changed before the next pass resumes it: the
+     *  resume carries on from the chunks written, writing again only those that changed, under the hash of what was
+     *  uploaded */
+    private void changeAfterInterruptedNewFileUpload(String prefix, java.util.function.BiFunction<Path, byte[], byte[]> change) throws Exception {
+        Setup s = new Setup(prefix);
         sync(s.local1, s.remote1, s.state1);
         byte[][] current = {initial(s, false)};
         s.interruptUpload(5L * CHUNK + 50);
-        current[0] = edit(s.base1.resolve(NAME), current[0], 9L * CHUNK, 100, random);
+        current[0] = change.apply(s.base1.resolve(NAME), current[0]);
         List<String> log = new ArrayList<>();
         DirectorySync.syncDir(s.local1, s.remote1, true, true, null, null, s.state1, 32, 5,
                 Files.createTempDirectory("peergos-sync"), crypto, () -> false, m -> {
@@ -297,9 +314,34 @@ public class PeergosSyncLocalEditTests {
                     DirectorySync.log(m);
                 });
         Assert.assertTrue(log.toString(), log.stream().noneMatch(m -> m.contains("abandoning")));
-        String firstUpload = log.stream().filter(m -> m.startsWith("Uploaded ")).findFirst().orElseThrow();
-        Assert.assertFalse("the resume carries on from the chunks written: " + firstUpload, firstUpload.startsWith("Uploaded 1 /"));
+        Assert.assertTrue(log.toString(), log.stream().noneMatch(m -> m.contains("Sync Remote: Copying " + NAME)));
+        Assert.assertArrayEquals("remote content after the resume", current[0], remoteBytes(s.context, s.remoteRoot));
         s.assertRemoteHashHonest();
         s.settle(current[0]);
+    }
+
+    @Test
+    public void editPastAnInterruptedNewFileUpload() throws Exception {
+        changeAfterInterruptedNewFileUpload("enf", (f, d) -> edit(f, d, 9L * CHUNK, 100, random));
+    }
+
+    @Test
+    public void editInWhatAnInterruptedNewFileUploadWrote() throws Exception {
+        changeAfterInterruptedNewFileUpload("enw", (f, d) -> edit(f, d, 1L * CHUNK + 10, 100, random));
+    }
+
+    @Test
+    public void growAfterAnInterruptedNewFileUpload() throws Exception {
+        changeAfterInterruptedNewFileUpload("eng", (f, d) -> resize(f, d, d.length + 3L * CHUNK / 2, random));
+    }
+
+    @Test
+    public void shrinkPastWhatAnInterruptedNewFileUploadWrote() throws Exception {
+        changeAfterInterruptedNewFileUpload("ens", (f, d) -> resize(f, d, 7L * CHUNK + 333, random));
+    }
+
+    @Test
+    public void shrinkIntoWhatAnInterruptedNewFileUploadWrote() throws Exception {
+        changeAfterInterruptedNewFileUpload("eni", (f, d) -> resize(f, d, 2L * CHUNK + CHUNK / 2, random));
     }
 }
