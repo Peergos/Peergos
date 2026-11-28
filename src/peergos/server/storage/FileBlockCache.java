@@ -30,9 +30,15 @@ public class FileBlockCache implements BlockCache {
     private AtomicLong totalSize = new AtomicLong(0);
     private AtomicBoolean needToCommitSize = new AtomicBoolean(true);
     private final SecureRandom rnd = new SecureRandom();
+    private final boolean evictable;
 
     public FileBlockCache(Path root, long maxSizeBytes) {
+        this(root, maxSizeBytes, true);
+    }
+
+    public FileBlockCache(Path root, long maxSizeBytes, boolean evictable) {
         this.root = root;
+        this.evictable = evictable;
         this.maxSizeBytes = getOrSetMaxSize(maxSizeBytes);
         File rootDir = root.toFile();
         if (!rootDir.exists()) {
@@ -69,7 +75,8 @@ public class FileBlockCache implements BlockCache {
             LOG.info("Finished listing file block cache in " + (t1 - t0) / 1000 + "s, total size " + totalSize.get() / 1024 / 1024 + " MiB");
         }
         // the configured limit, not the requested one — getOrSetMaxSize may have overridden it
-        ForkJoinPool.commonPool().submit(() -> ensureWithinSizeLimit(this.maxSizeBytes));
+        if (evictable)
+            ForkJoinPool.commonPool().submit(() -> ensureWithinSizeLimit(this.maxSizeBytes));
         Thread sizeCommitter = new Thread(this::sizeCommitter, "FileBlockCache size");
         sizeCommitter.setDaemon(true);
         sizeCommitter.start();
@@ -92,6 +99,10 @@ public class FileBlockCache implements BlockCache {
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    public long getTotalSize() {
+        return totalSize.get();
     }
 
     @Override
@@ -198,7 +209,7 @@ public class FileBlockCache implements BlockCache {
             Files.write(tmp, data, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
             Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
             totalSize.addAndGet(data.length);
-            if (lastSizeCheckTime < System.currentTimeMillis() - 30_000) {
+            if (evictable && lastSizeCheckTime < System.currentTimeMillis() - 30_000) {
                 lastSizeCheckTime = System.currentTimeMillis();
                 ForkJoinPool.commonPool().submit(() -> ensureWithinSizeLimit(maxSizeBytes));
             }
@@ -207,7 +218,7 @@ public class FileBlockCache implements BlockCache {
         } catch (IOException e) {
             String msg = e.getMessage();
             // handle running out of inodes by clearing cache
-            if (msg != null && msg.toLowerCase(Locale.ROOT).contains("space")) {
+            if (evictable && msg != null && msg.toLowerCase(Locale.ROOT).contains("space")) {
                 LOG.info("Clearing block cache after running out of space/inodes...");
                 clear();
                 return Futures.of(false);
@@ -297,7 +308,7 @@ public class FileBlockCache implements BlockCache {
     private AtomicBoolean cleaning = new AtomicBoolean(false);
 
     public void ensureWithinSizeLimit(long maxSize) {
-        if (totalSize.get() <= maxSize || cleaning.get())
+        if (! evictable || totalSize.get() <= maxSize || cleaning.get())
             return;
         if (! cleaning.compareAndSet(false, true))
             return;

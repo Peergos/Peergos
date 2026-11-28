@@ -703,8 +703,11 @@ public class Main extends Builder {
                     BatCave batCave = new HttpBatCave(poster, poster);
                     HttpInstanceAdmin admin = new LocalVersionInstanceAdmin(poster);
 
-                    FileBlockCache blockCache = new FileBlockCache(a.getPeergosDir().resolve(Paths.get("blocks", "cache")),
+                    FileBlockCache lruCache = new FileBlockCache(a.getPeergosDir().resolve(Paths.get("blocks", "cache")),
                             10*1024*1024*1024L);
+                    Path offlineDir = a.getPeergosDir().resolve(Paths.get("blocks", "offline"));
+                    PinnedBlockCache blockCache = new PinnedBlockCache(lruCache,
+                            new FileBlockCache(offlineDir.resolve("blocks"), Long.MAX_VALUE, false));
                     ContentAddressedStorage locallyCachedStorage = new UnauthedCachingStorage(s3, blockCache, crypto.hasher);
                     DirectOnlyStorage withoutS3 = new DirectOnlyStorage(locallyCachedStorage);
 
@@ -714,6 +717,8 @@ public class Main extends Builder {
                     // stay in use until it really answers again.
                     OnlineState online = new OnlineState(() -> remote.ids().thenApply(x -> true).exceptionally(t -> false));
                     OfflinePointerCache pointerCache = new OfflinePointerCache(httpMutable, new JdbcPointerCache(rawPointers, locallyCachedStorage), online);
+                    OfflinePinner offlinePinner = new OfflinePinner(blockCache, offlineDir, locallyCachedStorage, pointerCache, crypto.hasher);
+                    offlinePinner.start(5 * 60_000L);
 
                     SqlSupplier commands = Builder.getSqlCommands(a);
                     OfflineCorenode offlineCorenode = new OfflineCorenode(core, new JdbcPkiCache(Builder.getDBConnector(a, "pki-cache-sql-file", dbConnector), commands), online);
@@ -748,7 +753,7 @@ public class Main extends Builder {
                     UserService server = new UserService(withoutS3, offlineBats, crypto, offlineCorenode, offlineAccounts,
                             httpSocial, pointerCache, admin, httpUsage, serverMessager, null, Optional.of(sync),
                             Optional.of(new UserService.LocalAppProperties(peergosDir, getAppServerUrl(a))),
-                            Optional.of(new MountConfigHandler(mountProps)));
+                            Optional.of(new MountConfigHandler(mountProps)), Optional.of(offlinePinner));
 
                     InetSocketAddress localAPIAddress = new InetSocketAddress("localhost", port);
                     List<String> appSubdomains = Arrays.asList("markup-viewer,calendar,address-book,code-editor,pdf".split(","));
