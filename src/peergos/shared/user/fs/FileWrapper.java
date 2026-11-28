@@ -950,6 +950,42 @@ public class FileWrapper {
                                                              Crypto crypto,
                                                              Supplier<Boolean> isCancelled,
                                                              ProgressConsumer<Long> monitor) {
+        return uploadFileWithHash(filename, fileData, length, hash, Optional.empty(), modificationTime, thumbnail, props,
+                network, crypto, isCancelled, monitor);
+    }
+
+    /** A resumable upload whose hash is only known once it has read all of the file, as that of what it read: the
+     *  file is uploaded under hash, and given readHash before it is linked here, so it is never seen with a hash
+     *  that isn't that of its contents.
+     */
+    public CompletableFuture<FileWrapper> uploadFileWithReadHash(String filename,
+                                                                 AsyncReader fileData,
+                                                                 long length,
+                                                                 HashTree hash,
+                                                                 Supplier<CompletableFuture<HashTree>> readHash,
+                                                                 Optional<LocalDateTime> modificationTime,
+                                                                 Optional<Thumbnail> thumbnail,
+                                                                 ResumeUploadProps props,
+                                                                 NetworkAccess network,
+                                                                 Crypto crypto,
+                                                                 Supplier<Boolean> isCancelled,
+                                                                 ProgressConsumer<Long> monitor) {
+        return uploadFileWithHash(filename, fileData, length, Optional.of(hash), Optional.of(readHash), modificationTime,
+                thumbnail, Optional.of(props), network, crypto, isCancelled, monitor);
+    }
+
+    private CompletableFuture<FileWrapper> uploadFileWithHash(String filename,
+                                                              AsyncReader fileData,
+                                                              long length,
+                                                              Optional<HashTree> hash,
+                                                              Optional<Supplier<CompletableFuture<HashTree>>> readHash,
+                                                              Optional<LocalDateTime> modificationTime,
+                                                              Optional<Thumbnail> thumbnail,
+                                                              Optional<ResumeUploadProps> props,
+                                                              NetworkAccess network,
+                                                              Crypto crypto,
+                                                              Supplier<Boolean> isCancelled,
+                                                              ProgressConsumer<Long> monitor) {
         if (! isWritable())
             throw new IllegalStateException("Folder not writable!");
         if (! isDirectory())
@@ -965,7 +1001,9 @@ public class FileWrapper {
                                                 hash,
                                                 signingPair(), new Location(owner(), writer(), props.get().firstChunkMapKey),
                                                 props.map(p -> p.firstChunkBat), length, props.get().baseKey, props.get().dataKey,
-                                                props.get().writeKey, props.get().streamSecret), resetData, isCancelled, monitor, current, committer, network, crypto))) :
+                                                props.get().writeKey, props.get().streamSecret), resetData, isCancelled, monitor, current, committer, network, crypto)
+                                                .thenCompose(p -> readHash.isEmpty() ? Futures.of(p) :
+                                                        relabel(p, committer, uploadCap(props.get()), hash, readHash.get(), network, crypto)))) :
                                 uploadFileSection(current, committer, filename, fileData, thumbnail, false, 0, length, hash,
                                         modificationTime, Optional.empty(), Optional.empty(), Optional.empty(),
                                         false, false, false,
@@ -976,6 +1014,26 @@ public class FileWrapper {
                                                 Futures.of(p.left) :
                                                 latest.addChildPointer(p.left, committer, p.right.get(), network, crypto))))
                 .thenCompose(finalBase -> getUpdated(finalBase, network));
+    }
+
+    private WritableAbsoluteCapability uploadCap(ResumeUploadProps props) {
+        return new WritableAbsoluteCapability(owner(), writer(), props.firstChunkMapKey, Optional.of(props.firstChunkBat),
+                props.baseKey, props.writeKey);
+    }
+
+    private CompletableFuture<Pair<Snapshot, Optional<NamedRelativeCapability>>> relabel(Pair<Snapshot, Optional<NamedRelativeCapability>> uploaded,
+                                                                                         Committer committer,
+                                                                                         WritableAbsoluteCapability cap,
+                                                                                         Optional<HashTree> hash,
+                                                                                         Supplier<CompletableFuture<HashTree>> readHash,
+                                                                                         NetworkAccess network,
+                                                                                         Crypto crypto) {
+        return readHash.get().thenCompose(read -> hash.isPresent() && hash.get().rootHash.equals(read.rootHash) ?
+                Futures.of(uploaded) :
+                network.getFile(uploaded.left, cap, getChildsEntryWriter(), ownername)
+                        .thenCompose(f -> f.get().getHashUpdates(read, network, crypto.hasher))
+                        .thenCompose(updates -> bulkSetSameNameProperties(uploaded.left, committer, owner(), updates, network))
+                        .thenApply(s -> new Pair<>(s, uploaded.right)));
     }
 
     public CompletableFuture<FileWrapper> uploadOrReplaceFile(String filename,

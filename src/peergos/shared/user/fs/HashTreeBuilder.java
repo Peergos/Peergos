@@ -31,6 +31,13 @@ public class HashTreeBuilder {
                 chunkHashes[i] = Arrays.copyOfRange(level1.get().chunkHashes, i * 32, (i + 1) * 32);
     }
 
+    /** Fill in the hashes not yet set from those of a tree of a file of the same size */
+    public void keep(HashTree stored) {
+        for (int i = 0; i < chunkHashes.length; i++)
+            if (chunkHashes[i] == null && i / 1024 < stored.level1.size() && i % 1024 < stored.level1.get(i / 1024).nChunks())
+                chunkHashes[i] = Arrays.copyOfRange(stored.level1.get(i / 1024).chunkHashes, (i % 1024) * 32, (i % 1024 + 1) * 32);
+    }
+
     public CompletableFuture<Boolean> setChunk(int chunkIndex, byte[] chunk, Hasher h) {
         return HashTree.chunkHash(chunk, chunkIndex, chunkSize, chunkHashes.length == 1, h)
                 .thenApply(hash -> {
