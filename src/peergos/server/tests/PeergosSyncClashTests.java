@@ -601,16 +601,13 @@ public class PeergosSyncClashTests {
                 context.network.synchronizer.getValue(folder.owner(), folder.writer()).join().get(folder.writer()), cap).join().isPresent();
         Assert.assertTrue(present.apply(first) && present.apply(second));
 
-        // an edit that keeps the length is resumed, so only a change of length gives the upload up
-        byte[] changed = new byte[data.length + 1];
-        random.nextBytes(changed);
-        Files.write(base.resolve("big"), changed);
-        Files.setLastModifiedTime(base.resolve("big"), java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 5_000));
+        // an edit is resumed, so only the file going gives the upload up
+        Files.delete(base.resolve("big"));
         DirectorySync.syncDir(local, remote, true, true, null, null, state, 32, 5,
                 Files.createTempDirectory("peergos-sync"), crypto, () -> false, DirectorySync::log);
         Assert.assertFalse(present.apply(first));
         Assert.assertFalse(present.apply(second));
-        Assert.assertEquals(changed.length, context.getByPath(remoteRoot.resolve("big")).join().get().getSize());
+        Assert.assertTrue(context.getByPath(remoteRoot.resolve("big")).join().isEmpty());
     }
 
     /** An upload into a folder that had been replaced in Peergos by a file found the file at the folder's path, and

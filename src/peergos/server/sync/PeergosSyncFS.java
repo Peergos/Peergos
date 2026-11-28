@@ -33,6 +33,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -240,7 +241,8 @@ public class PeergosSyncFS implements SyncFilesystem {
                                             ResumeUploadProps props,
                                             Supplier<Boolean> isCancelled,
                                             Consumer<String> progress) throws IOException {
-        return write(p, fileOffset, data, size, hash, Optional.empty(), modificationTime, thumbnail, props, isCancelled, progress);
+        return write(p, fileOffset, data, size, hash, Optional.empty(), Optional.empty(), modificationTime, thumbnail, props,
+                isCancelled, progress);
     }
 
     private Optional<LocalDateTime> write(Path p,
@@ -249,6 +251,7 @@ public class PeergosSyncFS implements SyncFilesystem {
                                           long size,
                                           Optional<HashTree> hash,
                                           Optional<Supplier<CompletableFuture<HashTree>>> readHash,
+                                          Optional<Function<Long, CompletableFuture<List<Long>>>> changedChunks,
                                           Optional<LocalDateTime> modificationTime,
                                           Optional<Thumbnail> thumbnail,
                                           ResumeUploadProps props,
@@ -268,8 +271,8 @@ public class PeergosSyncFS implements SyncFilesystem {
             FileWrapper parent = parentOpt.get();
             if (uploadedAndMoved(parent, props))
                 throw new java.io.FileNotFoundException("An upload of " + relPath + " has completed, and the file been moved since");
-            if (readHash.isPresent() && hash.isPresent())
-                parent.uploadFileWithReadHash(filename, data, size, hash.get(), readHash.get(), modificationTime, thumbnail,
+            if (readHash.isPresent() && changedChunks.isPresent() && hash.isPresent())
+                parent.uploadFileWithReadHash(filename, data, size, hash.get(), readHash.get(), changedChunks.get(), modificationTime, thumbnail,
                         props, context.network, context.crypto, isCancelled,
                         SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
             else
@@ -309,15 +312,13 @@ public class PeergosSyncFS implements SyncFilesystem {
         CopyOp first = ops.get(0);
         boolean sourceUnchanged = SyncFilesystem.unchanged(srcFs, first.source, first.sourceState);
         if (first.targetState == null) {
-            // a new file is only seen once its upload is complete, and an upload resumes from the props it started with.
-            // The chunks it wrote keep the hashes they were scanned with, and the rest are hashed as they are read now,
-            // so an edit since only stops it if the file is no longer the length it is uploading.
-            if (resuming && ! (srcFs.exists(first.source) && srcFs.size(first.source) == first.sourceState.size &&
-                    SyncFilesystem.asScanned(this, first.target, null, synced)))
+            // a new file is only seen once its upload is complete, and an upload resumes from the props it started with,
+            // writing again first those of the chunks it wrote that the file has changed in since
+            if (resuming && ! (srcFs.exists(first.source) && SyncFilesystem.asScanned(this, first.target, null, synced)))
                 throw new ConcurrentChangeException(first.sourceState.relPath + " has changed since it was uploaded in part");
             if (ops.size() != 1)
                 throw new IllegalStateException("A new file is copied whole, in one range");
-            return upload(srcFs, first, isCancelled, progress);
+            return upload(srcFs, first, resuming, isCancelled, progress);
         }
         // a copy over a file writes into it, in one change
         if (! resuming)
@@ -341,29 +342,60 @@ public class PeergosSyncFS implements SyncFilesystem {
                 ResumeUploadProps.random(context.crypto))), false, isCancelled, progress);
     }
 
-    /** Uploads op's source as a new file, under the hash of what it read, which is what it returns */
+    /** Uploads op's source as a new file, as it is now if resuming, under the hash of what it read, which is what it
+     *  returns */
     private FileState upload(SyncFilesystem srcFs,
                              CopyOp op,
+                             boolean resuming,
                              Supplier<Boolean> isCancelled,
                              Consumer<String> progress) throws IOException {
         if (isCancelled.get())
             throw new RuntimeException("Sync cancelled before copying " + op.target);
-        DirectorySync.log("COPY from " + op.source + " to " + op.target + " range=[" + op.diffStart +", " + op.diffEnd+"]");
         FileState source = op.sourceState;
-        HashTreeBuilder sent = new HashTreeBuilder(source.size, source.chunkSize);
+        long size = resuming ? srcFs.size(op.source) : source.size;
+        long modtime = resuming ? srcFs.getLastModified(op.source) : source.modificationTime;
+        int chunkSize = source.chunkSize;
+        DirectorySync.log("COPY from " + op.source + " to " + op.target + " range=[0, " + size + "]");
+        HashTreeBuilder sent = new HashTreeBuilder(size, chunkSize);
+        // a chunk that was uploaded and hasn't changed since isn't read again, and keeps the hash it was uploaded with
         Supplier<CompletableFuture<HashTree>> readHash = () -> SentHashReader.sentHash(sent, source.hashTree, context.crypto.hasher);
+        Function<Long, CompletableFuture<List<Long>>> changedChunks = written ->
+                changedChunks(srcFs, op.source, source.hashTree, Math.min(written, FileWrapper.getNumberOfChunks(size, chunkSize)), size, chunkSize);
         Optional<LocalDateTime> res;
-        AsyncReader from = op.diffStart == op.diffEnd ? AsyncReader.build(new byte[0]) : srcFs.getBytes(op.source, op.diffStart);
-        try (AsyncReader fin = new SentHashReader(from, op.diffStart, sent, source.size, source.chunkSize, context.crypto.hasher)) {
+        AsyncReader from = size == 0 ? AsyncReader.build(new byte[0]) : srcFs.getBytes(op.source, 0);
+        try (AsyncReader fin = new SentHashReader(from, 0, sent, size, chunkSize, context.crypto.hasher)) {
             Optional<Thumbnail> thumbnail = srcFs.getThumbnail(op.source);
-            LocalDateTime modified = LocalDateTime.ofInstant(Instant.ofEpochMilli(source.modificationTime), ZoneOffset.UTC);
-            res = write(op.target, op.diffStart, fin, op.diffEnd - op.diffStart, Optional.of(source.hashTree),
-                    Optional.of(readHash), Optional.of(modified), thumbnail, op.props, isCancelled, progress);
+            LocalDateTime modified = LocalDateTime.ofInstant(Instant.ofEpochMilli(modtime), ZoneOffset.UTC);
+            res = write(op.target, 0, fin, size, Optional.of(source.hashTree), Optional.of(readHash), Optional.of(changedChunks),
+                    Optional.of(modified), thumbnail, op.props, isCancelled, progress);
         }
         if (isCancelled.get())
             throw new RuntimeException("Sync cancelled before copying " + op.target);
         HashTree hash = readHash.get().join();
-        return new FileState(source.relPath, source.modificationTime, source.size, hash, source.chunkSize).withModtime(res);
+        return new FileState(source.relPath, modtime, size, hash, chunkSize).withModtime(res);
+    }
+
+    /** Which of the first n chunks of source, now size long, no longer have the hashes in uploaded */
+    private CompletableFuture<List<Long>> changedChunks(SyncFilesystem srcFs, Path source, HashTree uploaded, long n, long size, int chunkSize) {
+        boolean onlyChunk = FileWrapper.getNumberOfChunks(size, chunkSize) == 1;
+        List<Long> changed = new ArrayList<>();
+        try (AsyncReader in = srcFs.getBytes(source, 0)) {
+            for (long i = 0; i < n; i++) {
+                byte[] chunk = new byte[(int) Math.min(chunkSize, size - i * chunkSize)];
+                int read = in.readIntoArray(chunk, 0, chunk.length).join();
+                if (read != chunk.length)
+                    throw new java.io.EOFException(source + " ended part way through chunk " + i);
+                byte[] now = HashTree.chunkHash(chunk, i, chunkSize, onlyChunk, context.crypto.hasher).join();
+                int list = (int) (i / 1024), at = (int) (i % 1024);
+                boolean same = list < uploaded.level1.size() && at < uploaded.level1.get(list).nChunks() &&
+                        Arrays.equals(now, Arrays.copyOfRange(uploaded.level1.get(list).chunkHashes, at * 32, (at + 1) * 32));
+                if (! same)
+                    changed.add(i);
+            }
+        } catch (IOException e) {
+            return Futures.errored(e);
+        }
+        return Futures.of(changed);
     }
 
     @Override

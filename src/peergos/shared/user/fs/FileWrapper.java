@@ -793,7 +793,7 @@ public class FileWrapper {
         return txnHash
                 .thenCompose(hash -> findFirstAbsentChunkIndex(txn.streamSecret(), txn.getFirstLocation(), txn.firstBat, totalChunks, s, network, crypto)
                         .thenCompose(startChunkIndex -> {
-                            monitor.accept(startChunkIndex * props.chunkSize);
+                            monitor.accept(Math.min(startChunkIndex * props.chunkSize, txn.size()));
                             FileUploader uploader = new FileUploader(txn.targetFilename(), data, startChunkIndex*(long)props.chunkSize,
                                     txn.size(), txn.baseKey, txn.dataKey, getLocation(), getPointer().capability.bat, getParentKey(),
                                     monitor, props, hash, txn.getFirstLocation().getMapKey(), txn.firstBat, isCancelled);
@@ -950,19 +950,22 @@ public class FileWrapper {
                                                              Crypto crypto,
                                                              Supplier<Boolean> isCancelled,
                                                              ProgressConsumer<Long> monitor) {
-        return uploadFileWithHash(filename, fileData, length, hash, Optional.empty(), modificationTime, thumbnail, props,
-                network, crypto, isCancelled, monitor);
+        return uploadFileWithHash(filename, fileData, length, hash, Optional.empty(), Optional.empty(), modificationTime,
+                thumbnail, props, network, crypto, isCancelled, monitor);
     }
 
     /** A resumable upload whose hash is only known once it has read all of the file, as that of what it read: the
      *  file is uploaded under hash, and given readHash before it is linked here, so it is never seen with a hash
-     *  that isn't that of its contents.
+     *  that isn't that of its contents. The file may have changed, and changed length, since a stopped upload with
+     *  props wrote its first chunks: changedChunks gives which of the first n it has written no longer hold what the
+     *  file does, which are written again first, and any past the file's end go.
      */
     public CompletableFuture<FileWrapper> uploadFileWithReadHash(String filename,
                                                                  AsyncReader fileData,
                                                                  long length,
                                                                  HashTree hash,
                                                                  Supplier<CompletableFuture<HashTree>> readHash,
+                                                                 Function<Long, CompletableFuture<List<Long>>> changedChunks,
                                                                  Optional<LocalDateTime> modificationTime,
                                                                  Optional<Thumbnail> thumbnail,
                                                                  ResumeUploadProps props,
@@ -970,8 +973,8 @@ public class FileWrapper {
                                                                  Crypto crypto,
                                                                  Supplier<Boolean> isCancelled,
                                                                  ProgressConsumer<Long> monitor) {
-        return uploadFileWithHash(filename, fileData, length, Optional.of(hash), Optional.of(readHash), modificationTime,
-                thumbnail, Optional.of(props), network, crypto, isCancelled, monitor);
+        return uploadFileWithHash(filename, fileData, length, Optional.of(hash), Optional.of(readHash), Optional.of(changedChunks),
+                modificationTime, thumbnail, Optional.of(props), network, crypto, isCancelled, monitor);
     }
 
     private CompletableFuture<FileWrapper> uploadFileWithHash(String filename,
@@ -979,6 +982,7 @@ public class FileWrapper {
                                                               long length,
                                                               Optional<HashTree> hash,
                                                               Optional<Supplier<CompletableFuture<HashTree>>> readHash,
+                                                              Optional<Function<Long, CompletableFuture<List<Long>>>> changedChunks,
                                                               Optional<LocalDateTime> modificationTime,
                                                               Optional<Thumbnail> thumbnail,
                                                               Optional<ResumeUploadProps> props,
@@ -994,16 +998,21 @@ public class FileWrapper {
         return network.synchronizer.applyComplexUpdate(owner(), signingPair(), (current, committer) ->
                         (props.isPresent() ?
                                 calculateMimeType(fileData, length, filename)
-                                        .thenCompose(mimeType -> fileData.reset().thenCompose(resetData -> resumeUpload(new FileUploadTransaction(System.currentTimeMillis(),
+                                        .thenCompose(mimeType -> fileData.reset().thenCompose(resetData -> (changedChunks.isEmpty() ?
+                                                Futures.of(current) :
+                                                repairUploaded(current, committer, props.get(), length, resetData, changedChunks.get(),
+                                                        modificationTime, network, crypto))
+                                                .thenCompose(repaired -> resumeUpload(new FileUploadTransaction(System.currentTimeMillis(),
                                                 filename, filename, new FileProperties(filename,
                                                 false, false, mimeType, length, modificationTime.orElseGet(() -> LocalDateTime.now(ZoneOffset.UTC)),
                                                 modificationTime.orElseGet(() -> LocalDateTime.now(ZoneOffset.UTC)), false, thumbnail, props.map(p -> p.streamSecret), hash.map(t -> t.branch(0))),
                                                 hash,
                                                 signingPair(), new Location(owner(), writer(), props.get().firstChunkMapKey),
                                                 props.map(p -> p.firstChunkBat), length, props.get().baseKey, props.get().dataKey,
-                                                props.get().writeKey, props.get().streamSecret), resetData, isCancelled, monitor, current, committer, network, crypto)
+                                                props.get().writeKey, props.get().streamSecret), resetData, isCancelled, monitor, repaired, committer, network, crypto))
                                                 .thenCompose(p -> readHash.isEmpty() ? Futures.of(p) :
-                                                        relabel(p, committer, uploadCap(props.get()), hash, readHash.get(), network, crypto)))) :
+                                                        relabel(p, committer, uploadCap(props.get()), hash, length, modificationTime,
+                                                                readHash.get(), network, crypto)))) :
                                 uploadFileSection(current, committer, filename, fileData, thumbnail, false, 0, length, hash,
                                         modificationTime, Optional.empty(), Optional.empty(), Optional.empty(),
                                         false, false, false,
@@ -1021,19 +1030,68 @@ public class FileWrapper {
                 props.baseKey, props.writeKey);
     }
 
+    /** Gives an upload, which may have resumed from chunks written when the file was another length, the file's
+     *  length and modified time, and the hash of what it read, before it is linked */
     private CompletableFuture<Pair<Snapshot, Optional<NamedRelativeCapability>>> relabel(Pair<Snapshot, Optional<NamedRelativeCapability>> uploaded,
                                                                                          Committer committer,
                                                                                          WritableAbsoluteCapability cap,
                                                                                          Optional<HashTree> hash,
+                                                                                         long length,
+                                                                                         Optional<LocalDateTime> modified,
                                                                                          Supplier<CompletableFuture<HashTree>> readHash,
                                                                                          NetworkAccess network,
                                                                                          Crypto crypto) {
-        return readHash.get().thenCompose(read -> hash.isPresent() && hash.get().rootHash.equals(read.rootHash) ?
-                Futures.of(uploaded) :
-                network.getFile(uploaded.left, cap, getChildsEntryWriter(), ownername)
-                        .thenCompose(f -> f.get().getHashUpdates(read, network, crypto.hasher))
-                        .thenCompose(updates -> bulkSetSameNameProperties(uploaded.left, committer, owner(), updates, network))
-                        .thenApply(s -> new Pair<>(s, uploaded.right)));
+        return readHash.get().thenCompose(read -> network.getFile(uploaded.left, cap, getChildsEntryWriter(), ownername).thenCompose(f -> {
+            FileProperties props = f.get().getFileProperties();
+            FileProperties wanted = props.withSize(length).withModified(modified.orElse(props.modified));
+            boolean propsRight = props.size == length && props.modified.equals(wanted.modified);
+            if (propsRight && hash.isPresent() && hash.get().rootHash.equals(read.rootHash))
+                return Futures.of(uploaded);
+            // the size goes first, as it decides which chunks hold the hash
+            CompletableFuture<Snapshot> sized = propsRight ? Futures.of(uploaded.left) :
+                    f.get().pointer.fileAccess.updateProperties(uploaded.left, committer, cap, f.get().entryWriter, wanted, network);
+            return sized.thenCompose(s -> network.getFile(s, cap, getChildsEntryWriter(), ownername)
+                            .thenCompose(g -> g.get().getHashUpdates(read, network, crypto.hasher))
+                            .thenCompose(updates -> bulkSetSameNameProperties(s, committer, owner(), updates, network)))
+                    .thenApply(s -> new Pair<>(s, uploaded.right));
+        }));
+    }
+
+    /** Makes the chunks a stopped upload with props wrote hold what fileData, now length long, does, so the upload can
+     *  carry on from them: they are made a whole file, those changedChunks gives are written again, and any past its
+     *  end go.
+     */
+    private CompletableFuture<Snapshot> repairUploaded(Snapshot s,
+                                                       Committer committer,
+                                                       ResumeUploadProps props,
+                                                       long length,
+                                                       AsyncReader fileData,
+                                                       Function<Long, CompletableFuture<List<Long>>> changedChunks,
+                                                       Optional<LocalDateTime> modified,
+                                                       NetworkAccess network,
+                                                       Crypto crypto) {
+        WritableAbsoluteCapability cap = uploadCap(props);
+        return network.getFile(s, cap, getChildsEntryWriter(), ownername).thenCompose(uploaded -> {
+            if (uploaded.isEmpty())
+                return Futures.of(s);
+            FileWrapper f = uploaded.get();
+            FileProperties fp = f.getFileProperties();
+            return findFirstAbsentChunkIndex(props.streamSecret, new Location(owner(), writer(), props.firstChunkMapKey),
+                    Optional.of(props.firstChunkBat), fp.chunkCount(), s, network, crypto).thenCompose(written -> {
+                long present = Math.min(fp.size, written * fp.chunkSize);
+                CompletableFuture<Snapshot> whole = present == fp.size ? Futures.of(s) :
+                        f.pointer.fileAccess.updateProperties(s, committer, cap, f.entryWriter, fp.withSize(present), network);
+                return whole.thenCompose(v -> changedChunks.apply(written).thenCompose(changed -> Futures.reduceAll(changed, v,
+                                (w, i) -> f.getUpdated(w, network).thenCompose(us -> {
+                                    long start = i * fp.chunkSize;
+                                    long end = Math.min(start + fp.chunkSize, length);
+                                    return fileData.seek(start).thenCompose(in -> us.overwriteSection(w, committer, in, start, end,
+                                            // the resume counts these, with the rest it carries on from
+                                            modified, false, network, crypto, x -> {}));
+                                }), (a, b) -> b)))
+                        .thenCompose(v -> f.getUpdated(v, network).thenCompose(us -> us.truncate(v, committer, length, false, network, crypto)));
+            });
+        });
     }
 
     public CompletableFuture<FileWrapper> uploadOrReplaceFile(String filename,
