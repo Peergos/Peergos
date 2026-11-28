@@ -117,14 +117,15 @@ public interface SyncFilesystem {
      *  in Peergos is, in one change. Fails with a ConcurrentChangeException, having written nothing more, once the
      *  source or the target is no longer as the ops expect, after which discardCopy throws away what it wrote.
      *
-     * @return The actual modification time the filesystem returns after write
+     * @return The state of the source now at the target, which a resumed copy may have read again, with the
+     *         modification time the target has
      */
-    Optional<LocalDateTime> copy(SyncFilesystem srcFs,
-                                 List<CopyOp> ops,
-                                 boolean resuming,
-                                 SyncState synced,
-                                 Supplier<Boolean> isCancelled,
-                                 Consumer<String> progress) throws IOException;
+    FileState copy(SyncFilesystem srcFs,
+                   List<CopyOp> ops,
+                   boolean resuming,
+                   SyncState synced,
+                   Supplier<Boolean> isCancelled,
+                   Consumer<String> progress) throws IOException;
 
     /** Throws away what op has written so far, wherever it wrote it */
     void discardCopy(CopyOp op);

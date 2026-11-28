@@ -465,7 +465,8 @@ public class DirectorySync {
             SyncFilesystem srcFs = first.isLocalTarget ? remoteFS : localFS;
             SyncFilesystem targetFs = first.isLocalTarget ? localFS : remoteFS;
             try {
-                copy(srcFs, targetFs, sameTarget, true, syncedVersions, isCancelled, LOG);
+                // the scan that follows can't tell a copy finished here from a change made on that side
+                syncedVersions.add(copy(srcFs, targetFs, sameTarget, true, syncedVersions, isCancelled, LOG));
             } catch (ConcurrentChangeException e) {
                 LOG.accept("Sync: abandoning an interrupted " + (first.isLocalTarget ? "download" : "upload") + " of " +
                         first.sourceState.relPath + ", as it has changed since");
@@ -1553,22 +1554,23 @@ public class DirectorySync {
                                                                   Consumer<String> progress) throws IOException {
         // first write the operation to the db
         syncDb.startCopies(ops);
-        return copy(srcFs, targetFs, ops, false, syncDb, isCancelled, progress);
+        FileState written = copy(srcFs, targetFs, ops, false, syncDb, isCancelled, progress);
+        return Optional.of(LocalDateTime.ofInstant(Instant.ofEpochMilli(written.modificationTime), ZoneOffset.UTC));
     }
 
     /** Runs copies, which are already recorded as started, and records them as done, or as given up on once someone
      *  else has changed their source or target, which the next sync sees as a change, or once the target can't hold
      *  the name, which the pass skips: left recorded, the copy would be resumed, and fail, at the start of every pass
      */
-    private static Optional<LocalDateTime> copy(SyncFilesystem srcFs,
-                                                SyncFilesystem targetFs,
-                                                List<CopyOp> ops,
-                                                boolean resuming,
-                                                SyncState syncDb,
-                                                Supplier<Boolean> isCancelled,
-                                                Consumer<String> progress) throws IOException {
+    private static FileState copy(SyncFilesystem srcFs,
+                                  SyncFilesystem targetFs,
+                                  List<CopyOp> ops,
+                                  boolean resuming,
+                                  SyncState syncDb,
+                                  Supplier<Boolean> isCancelled,
+                                  Consumer<String> progress) throws IOException {
         try {
-            Optional<LocalDateTime> res = targetFs.copy(srcFs, ops, resuming, syncDb, isCancelled, progress);
+            FileState res = targetFs.copy(srcFs, ops, resuming, syncDb, isCancelled, progress);
             syncDb.finishCopies(ops);
             return res;
         } catch (ConcurrentChangeException | UnrepresentableNameException e) {

@@ -36,18 +36,18 @@ public abstract class StagedFileSystem implements SyncFilesystem {
     }
 
     @Override
-    public Optional<LocalDateTime> copy(SyncFilesystem srcFs,
-                                        List<CopyOp> ops,
-                                        boolean resuming,
-                                        SyncState synced,
-                                        Supplier<Boolean> isCancelled,
-                                        Consumer<String> progress) throws IOException {
+    public FileState copy(SyncFilesystem srcFs,
+                          List<CopyOp> ops,
+                          boolean resuming,
+                          SyncState synced,
+                          Supplier<Boolean> isCancelled,
+                          Consumer<String> progress) throws IOException {
         CopyOp first = ops.get(0);
         List<Pair<Long, Long>> ranges = ops.stream().map(op -> new Pair<>(op.diffStart, op.diffEnd)).collect(Collectors.toList());
         if (resuming && completingCopy(first.target)) {
             // all of the copy is here, and part of it already in the target, which only finishing makes whole
             completeCopy(first.target, ranges, first.sourceState.size);
-            return Optional.empty();
+            return first.sourceState.withModtime(getLastModified(first.target));
         }
         // a source changed since would be copied with the range and hash of what it was, and a target changed since is
         // someone else's edit, so leave both to the sync
@@ -72,6 +72,6 @@ public abstract class StagedFileSystem implements SyncFilesystem {
         if (! SyncFilesystem.asScanned(srcFs, first.source, first.sourceState, synced))
             throw new ConcurrentChangeException(first.source + " changed while it was being copied");
         completeCopy(first.target, ranges, first.sourceState.size);
-        return res;
+        return first.sourceState.withModtime(res);
     }
 }

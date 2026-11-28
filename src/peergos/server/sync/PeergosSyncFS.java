@@ -280,12 +280,12 @@ public class PeergosSyncFS implements SyncFilesystem {
     }
 
     @Override
-    public Optional<LocalDateTime> copy(SyncFilesystem srcFs,
-                                        List<CopyOp> ops,
-                                        boolean resuming,
-                                        SyncState synced,
-                                        Supplier<Boolean> isCancelled,
-                                        Consumer<String> progress) throws IOException {
+    public FileState copy(SyncFilesystem srcFs,
+                          List<CopyOp> ops,
+                          boolean resuming,
+                          SyncState synced,
+                          Supplier<Boolean> isCancelled,
+                          Consumer<String> progress) throws IOException {
         CopyOp first = ops.get(0);
         boolean sourceUnchanged = SyncFilesystem.unchanged(srcFs, first.source, first.sourceState);
         if (first.targetState == null) {
@@ -297,17 +297,17 @@ public class PeergosSyncFS implements SyncFilesystem {
                 Optional<LocalDateTime> mod = SyncFilesystem.copyRange(srcFs, this, op.target, op, isCancelled, progress);
                 res = res.isEmpty() ? mod : mod.isEmpty() ? res : res.map(t -> mod.get().isAfter(t) ? mod.get() : t);
             }
-            return res;
+            return first.sourceState.withModtime(res);
         }
         // a copy over a file writes into it, in one change
         if (! resuming)
-            return overwrite(srcFs, ops, true, isCancelled, progress);
+            return first.sourceState.withModtime(overwrite(srcFs, ops, true, isCancelled, progress));
         Optional<FileWrapper> target = context.getByPath(root.resolve(first.target)).join();
         if (target.isEmpty() || target.get().isDirectory())
             throw new ConcurrentChangeException(first.target + " is no longer a file");
         // what has been written into it is the start of this copy, not the state it expects
         if (sourceUnchanged)
-            return overwrite(srcFs, ops, false, isCancelled, progress);
+            return first.sourceState.withModtime(overwrite(srcFs, ops, false, isCancelled, progress));
         if (! srcFs.exists(first.source))
             throw new ConcurrentChangeException(first.source + " has gone since it was uploaded in part");
         // what has been written is a mix of two versions that neither side made, so put all of the source as it is now
@@ -317,8 +317,8 @@ public class PeergosSyncFS implements SyncFilesystem {
         int chunkSize = first.sourceState.chunkSize;
         HashTree hash = srcFs.hashFile(first.source, Optional.empty(), first.sourceState.relPath, synced, size, chunkSize);
         FileState now = new FileState(first.sourceState.relPath, srcFs.getLastModified(first.source), size, hash, chunkSize);
-        return overwrite(srcFs, List.of(new CopyOp(false, first.source, first.target, now, first.targetState, 0, size,
-                ResumeUploadProps.random(context.crypto))), false, isCancelled, progress);
+        return now.withModtime(overwrite(srcFs, List.of(new CopyOp(false, first.source, first.target, now, first.targetState, 0, size,
+                ResumeUploadProps.random(context.crypto))), false, isCancelled, progress));
     }
 
     @Override
