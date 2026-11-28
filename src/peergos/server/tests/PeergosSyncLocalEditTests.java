@@ -280,4 +280,24 @@ public class PeergosSyncLocalEditTests {
         Assert.assertEquals("local1 conflicts", List.of(), conflicts(s.base1));
         s.settle(current[0]);
     }
+
+    /** A new file's upload stops part way, and the file is edited past the chunks it had written before the next pass
+     *  resumes it: the resume carries on from those chunks, under the hash of what was uploaded */
+    @Test
+    public void editPastAnInterruptedNewFileUpload() throws Exception {
+        Setup s = new Setup("enf");
+        sync(s.local1, s.remote1, s.state1);
+        byte[][] current = {initial(s, false)};
+        s.interruptUpload(5L * CHUNK + 50);
+        current[0] = edit(s.base1.resolve(NAME), current[0], 9L * CHUNK, 100, random);
+        List<String> log = new ArrayList<>();
+        DirectorySync.syncDir(s.local1, s.remote1, true, true, null, null, s.state1, 32, 5,
+                Files.createTempDirectory("peergos-sync"), crypto, () -> false, m -> {
+                    log.add(m);
+                    DirectorySync.log(m);
+                });
+        Assert.assertTrue(log.toString(), log.stream().noneMatch(m -> m.contains("abandoning")));
+        s.assertRemoteHashHonest();
+        s.settle(current[0]);
+    }
 }
