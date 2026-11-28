@@ -465,7 +465,8 @@ public class DirectorySync {
             SyncFilesystem srcFs = first.isLocalTarget ? remoteFS : localFS;
             SyncFilesystem targetFs = first.isLocalTarget ? localFS : remoteFS;
             try {
-                copy(srcFs, targetFs, sameTarget, true, syncedVersions, isCancelled, LOG);
+                // the scan that follows can't tell a copy finished here from a change made on that side
+                syncedVersions.add(copy(srcFs, targetFs, sameTarget, true, syncedVersions, isCancelled, LOG));
             } catch (ConcurrentChangeException e) {
                 LOG.accept("Sync: abandoning an interrupted " + (first.isLocalTarget ? "download" : "upload") + " of " +
                         first.sourceState.relPath + ", as it has changed since");
@@ -535,8 +536,7 @@ public class DirectorySync {
                             CopyOp op = new CopyOp(false, localFS.resolve(file.relPath),
                                     remoteFS.resolve(file.relPath), new FileState(file.relPath, file.modifiedTime, file.size, hashTree, chunkSize), null,
                                     0, file.size, ResumeUploadProps.random(crypto));
-                            copyFileDiffAndTruncate(localFS, remoteFS, List.of(op), syncedVersions, isCancelled, m -> LOG.accept(m + " " + progress));
-                            syncedVersions.add(new FileState(file.relPath, file.modifiedTime, file.size, hashTree, chunkSize));
+                            syncedVersions.add(copyFileDiffAndTruncate(localFS, remoteFS, List.of(op), syncedVersions, isCancelled, m -> LOG.accept(m + " " + progress)));
                             progress.doneFile();
                         } catch (IOException e) {
                             throw new RuntimeException(e);
@@ -1102,8 +1102,7 @@ public class DirectorySync {
                     List<CopyOp> ops = diffs.stream()
                             .map(d -> new CopyOp(true, remoteFs.resolve(remote.relPath), localFs.resolve(remote.relPath), remote, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                             .collect(Collectors.toList());
-                    Optional<LocalDateTime> actualModTime = copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog);
-                    syncedVersions.add(remote.withModtime(actualModTime));
+                    syncedVersions.add(copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog));
                     progress.doneFile();
                 }
             } else if (remote == null) { // locally added or renamed
@@ -1140,8 +1139,7 @@ public class DirectorySync {
                     List<CopyOp> ops = diffs.stream()
                             .map(d -> new CopyOp(false, localFs.resolve(local.relPath), remoteFs.resolve(local.relPath), local, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                             .collect(Collectors.toList());
-                    Optional<LocalDateTime> actualModTime = copyFileDiffAndTruncate(localFs, remoteFs, ops, syncedVersions, isCancelled, transferLog);
-                    syncedVersions.add(local.withModtime(actualModTime));
+                    syncedVersions.add(copyFileDiffAndTruncate(localFs, remoteFs, ops, syncedVersions, isCancelled, transferLog));
                     progress.doneFile();
                 }
             } else {
@@ -1171,15 +1169,13 @@ public class DirectorySync {
                     List<CopyOp> ops = diffs.stream()
                             .map(d -> new CopyOp(true, remoteFs.resolve(remote.relPath), localFs.resolve(remote.relPath), remote, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                             .collect(Collectors.toList());
-                    Optional<LocalDateTime> actualModTime = copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog);
-                    syncedVersions.add(remote.withModtime(actualModTime));
+                    syncedVersions.add(copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog));
 
                     List<Pair<Long, Long>> diffs2 = local.diffRanges(null);
                     List<CopyOp> ops2 = diffs2.stream()
                             .map(d -> new CopyOp(false, localFs.resolve(renamed.relPath), remoteFs.resolve(renamed.relPath), renamed, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                             .collect(Collectors.toList());
-                    Optional<LocalDateTime> actualModTime2 = copyFileDiffAndTruncate(localFs, remoteFs, ops2, syncedVersions, isCancelled, transferLog);
-                    syncedVersions.add(renamed.withModtime(actualModTime2));
+                    syncedVersions.add(copyFileDiffAndTruncate(localFs, remoteFs, ops2, syncedVersions, isCancelled, transferLog));
                     progress.doneFile();
                 }
             }
@@ -1241,16 +1237,14 @@ public class DirectorySync {
                         List<CopyOp> ops = diffs.stream()
                                 .map(d -> new CopyOp(true, remoteFs.resolve(remote.relPath), localFs.resolve(remote.relPath), remote, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                                 .collect(Collectors.toList());
-                        Optional<LocalDateTime> actualModTime = copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog);
-                        syncedVersions.add(remote.withModtime(actualModTime));
+                        syncedVersions.add(copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog));
                         progress.doneFile();
 
                         List<Pair<Long, Long>> diffs2 = local.diffRanges(null);
                         List<CopyOp> ops2 = diffs2.stream()
                                 .map(d -> new CopyOp(false, localFs.resolve(renamed.relPath), remoteFs.resolve(renamed.relPath), renamed, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                                 .collect(Collectors.toList());
-                        Optional<LocalDateTime> actualModTime2 = copyFileDiffAndTruncate(localFs, remoteFs, ops2, syncedVersions, isCancelled, transferLog);
-                        syncedVersions.add(renamed.withModtime(actualModTime2));
+                        syncedVersions.add(copyFileDiffAndTruncate(localFs, remoteFs, ops2, syncedVersions, isCancelled, transferLog));
                         syncedVersions.removeRemoteDelete(remote.relPath);
                         progress.doneFile();
                     } else {
@@ -1262,8 +1256,7 @@ public class DirectorySync {
                         List<CopyOp> ops = diffs.stream()
                                 .map(d -> new CopyOp(true, remoteFs.resolve(remote.relPath), localFs.resolve(remote.relPath), remote, local, d.left, d.right, ResumeUploadProps.random(crypto)))
                                 .collect(Collectors.toList());
-                        Optional<LocalDateTime> actualModTime = copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog);
-                        syncedVersions.add(remote.withModtime(actualModTime));
+                        syncedVersions.add(copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog));
                         progress.doneFile();
                     }
                 }
@@ -1324,16 +1317,14 @@ public class DirectorySync {
                         List<CopyOp> ops = diffs.stream()
                                 .map(d -> new CopyOp(true, remoteFs.resolve(remote.relPath), localFs.resolve(remote.relPath), remote, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                                 .collect(Collectors.toList());
-                        Optional<LocalDateTime> actualModTime = copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog);
-                        syncedVersions.add(remote.withModtime(actualModTime));
+                        syncedVersions.add(copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog));
                         progress.doneFile();
 
                         List<Pair<Long, Long>> diffs2 = local.diffRanges(null);
                         List<CopyOp> ops2 = diffs2.stream()
                                 .map(d -> new CopyOp(false, localFs.resolve(renamed.relPath), remoteFs.resolve(renamed.relPath), renamed, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                                 .collect(Collectors.toList());
-                        Optional<LocalDateTime> actualModTime2 = copyFileDiffAndTruncate(localFs, remoteFs, ops2, syncedVersions, isCancelled, transferLog);
-                        syncedVersions.add(renamed.withModtime(actualModTime2));
+                        syncedVersions.add(copyFileDiffAndTruncate(localFs, remoteFs, ops2, syncedVersions, isCancelled, transferLog));
                         syncedVersions.removeLocalDelete(local.relPath);
                         progress.doneFile();
                     } else {
@@ -1342,8 +1333,7 @@ public class DirectorySync {
                         List<CopyOp> ops = diffs.stream()
                                 .map(d -> new CopyOp(false, localFs.resolve(local.relPath), remoteFs.resolve(local.relPath), local, remote, d.left, d.right, ResumeUploadProps.random(crypto)))
                                 .collect(Collectors.toList());
-                        Optional<LocalDateTime> actualModTime = copyFileDiffAndTruncate(localFs, remoteFs, ops, syncedVersions, isCancelled, transferLog);
-                        syncedVersions.add(local.withModtime(actualModTime));
+                        syncedVersions.add(copyFileDiffAndTruncate(localFs, remoteFs, ops, syncedVersions, isCancelled, transferLog));
                         progress.doneFile();
                     }
                 }
@@ -1362,8 +1352,7 @@ public class DirectorySync {
                     List<CopyOp> ops = diffs.stream()
                             .map(d -> new CopyOp(true, remoteFs.resolve(remote.relPath), localFs.resolve(remote.relPath), remote, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                             .collect(Collectors.toList());
-                    Optional<LocalDateTime> actualModTime = copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog);
-                    syncedVersions.add(remote.withModtime(actualModTime));
+                    syncedVersions.add(copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog));
                     progress.doneFile();
                     if (! syncLocalDeletes && syncedVersions.hasLocalDelete(remote.relPath))
                         syncedVersions.removeLocalDelete(remote.relPath);
@@ -1377,8 +1366,7 @@ public class DirectorySync {
                     List<CopyOp> ops = diffs.stream()
                             .map(d -> new CopyOp(false, localFs.resolve(local.relPath), remoteFs.resolve(local.relPath), local, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                             .collect(Collectors.toList());
-                    Optional<LocalDateTime> actualModTime = copyFileDiffAndTruncate(localFs, remoteFs, ops, syncedVersions, isCancelled, transferLog);
-                    syncedVersions.add(local.withModtime(actualModTime));
+                    syncedVersions.add(copyFileDiffAndTruncate(localFs, remoteFs, ops, syncedVersions, isCancelled, transferLog));
                     progress.doneFile();
                     if (! syncRemoteDeletes && syncedVersions.hasRemoteDelete(local.relPath))
                         syncedVersions.removeRemoteDelete(local.relPath);
@@ -1397,8 +1385,7 @@ public class DirectorySync {
                     List<CopyOp> ops = diffs.stream()
                             .map(d -> new CopyOp(false, localFs.resolve(local.relPath), remoteFs.resolve(local.relPath), local, remote, d.left, d.right, ResumeUploadProps.random(crypto)))
                             .collect(Collectors.toList());
-                    Optional<LocalDateTime> actualModTime = copyFileDiffAndTruncate(localFs, remoteFs, ops, syncedVersions, isCancelled, transferLog);
-                    syncedVersions.add(local.withModtime(actualModTime));
+                    syncedVersions.add(copyFileDiffAndTruncate(localFs, remoteFs, ops, syncedVersions, isCancelled, transferLog));
                     progress.doneFile();
                 } else {
                     LOG.accept("Sync Remote: Concurrent change: " + local.relPath + " renaming local version" + " " + progress);
@@ -1407,16 +1394,14 @@ public class DirectorySync {
                     List<CopyOp> ops = diffs.stream()
                             .map(d -> new CopyOp(true, remoteFs.resolve(remote.relPath), localFs.resolve(remote.relPath), remote, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                             .collect(Collectors.toList());
-                    Optional<LocalDateTime> actualModTime = copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog);
-                    syncedVersions.add(remote.withModtime(actualModTime));
+                    syncedVersions.add(copyFileDiffAndTruncate(remoteFs, localFs, ops, syncedVersions, isCancelled, transferLog));
                     progress.doneFile();
 
                     List<Pair<Long, Long>> diffs2 = local.diffRanges(null);
                     List<CopyOp> ops2 = diffs2.stream()
                             .map(d -> new CopyOp(false, localFs.resolve(renamed.relPath), remoteFs.resolve(renamed.relPath), renamed, null, d.left, d.right, ResumeUploadProps.random(crypto)))
                             .collect(Collectors.toList());
-                    Optional<LocalDateTime> actualModTime2 = copyFileDiffAndTruncate(localFs, remoteFs, ops2, syncedVersions, isCancelled, transferLog);
-                    syncedVersions.add(renamed.withModtime(actualModTime2));
+                    syncedVersions.add(copyFileDiffAndTruncate(localFs, remoteFs, ops2, syncedVersions, isCancelled, transferLog));
                     progress.doneFile();
                 }
             }
@@ -1545,12 +1530,13 @@ public class DirectorySync {
         return new FileState(dirRel + newName, newModified, s.size, s.hashTree, s.chunkSize);
     }
 
-    public static Optional<LocalDateTime> copyFileDiffAndTruncate(SyncFilesystem srcFs,
-                                                                  SyncFilesystem targetFs,
-                                                                  List<CopyOp> ops,
-                                                                  SyncState syncDb,
-                                                                  Supplier<Boolean> isCancelled,
-                                                                  Consumer<String> progress) throws IOException {
+    /** @return the state of the source now at the target, which is what it read, with the target's modification time */
+    public static FileState copyFileDiffAndTruncate(SyncFilesystem srcFs,
+                                                    SyncFilesystem targetFs,
+                                                    List<CopyOp> ops,
+                                                    SyncState syncDb,
+                                                    Supplier<Boolean> isCancelled,
+                                                    Consumer<String> progress) throws IOException {
         // first write the operation to the db
         syncDb.startCopies(ops);
         return copy(srcFs, targetFs, ops, false, syncDb, isCancelled, progress);
@@ -1560,15 +1546,15 @@ public class DirectorySync {
      *  else has changed their source or target, which the next sync sees as a change, or once the target can't hold
      *  the name, which the pass skips: left recorded, the copy would be resumed, and fail, at the start of every pass
      */
-    private static Optional<LocalDateTime> copy(SyncFilesystem srcFs,
-                                                SyncFilesystem targetFs,
-                                                List<CopyOp> ops,
-                                                boolean resuming,
-                                                SyncState syncDb,
-                                                Supplier<Boolean> isCancelled,
-                                                Consumer<String> progress) throws IOException {
+    private static FileState copy(SyncFilesystem srcFs,
+                                  SyncFilesystem targetFs,
+                                  List<CopyOp> ops,
+                                  boolean resuming,
+                                  SyncState syncDb,
+                                  Supplier<Boolean> isCancelled,
+                                  Consumer<String> progress) throws IOException {
         try {
-            Optional<LocalDateTime> res = targetFs.copy(srcFs, ops, resuming, syncDb, isCancelled, progress);
+            FileState res = targetFs.copy(srcFs, ops, resuming, syncDb, isCancelled, progress);
             syncDb.finishCopies(ops);
             return res;
         } catch (ConcurrentChangeException | UnrepresentableNameException e) {

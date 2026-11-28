@@ -2714,7 +2714,7 @@ public class CloudFilesProvider {
             throw new UnsupportedOperationException();
         }
         @Override public AsyncReader getBytes(Path p, long off) { throw new UnsupportedOperationException(); }
-        @Override public Optional<LocalDateTime> copy(peergos.server.sync.SyncFilesystem src,
+        @Override public peergos.server.sync.FileState copy(peergos.server.sync.SyncFilesystem src,
                 java.util.List<peergos.server.sync.CopyOp> ops, boolean resuming, peergos.server.sync.SyncState s,
                 java.util.function.Supplier<Boolean> c, java.util.function.Consumer<String> pr) {
             throw new UnsupportedOperationException();
