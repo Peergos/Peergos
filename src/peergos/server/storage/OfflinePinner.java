@@ -20,8 +20,10 @@ import java.util.stream.*;
 
 /** Keeps every block needed to resolve a set of champ mappings available locally.
  *
- *  All it is told is a writer and the champ keys (with the bat for each value) to keep in that writer's space.
- *  It never sees a key that decrypts anything, so it can't tell which files or directories these are.
+ *  Each pin is named by the writer and champ key of the file or folder the user chose, and lists the champ keys
+ *  (with the bat for each value) it needs in each writer's space. Pins can overlap, e.g. in a shared ancestor, so
+ *  each writer keeps the union of them. It never sees a key that decrypts anything, so it can't tell which files
+ *  or directories these are.
  *  Whenever the writer's root moves, it resolves the pointer, WriterData, champ path, value block and the
  *  value's fragments again, and drops any block no longer needed by any mapping.
  */
@@ -35,7 +37,10 @@ public class OfflinePinner {
     private final MutablePointers pointers;
     private final Hasher hasher;
     private final Path stateFile;
-    private final Map<PublicKeyHash, WriterPins> pins = new LinkedHashMap<>();
+    /** What the user chose to keep, keyed by the chosen file or folder's own writer and champ key */
+    private final Map<String, Pin> pins = new LinkedHashMap<>();
+    /** The union of every pin's mappings in each writer, and the blocks resolved from it */
+    private final Map<PublicKeyHash, WriterPins> writers = new LinkedHashMap<>();
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "OfflinePinner");
         t.setDaemon(true);
@@ -52,7 +57,10 @@ public class OfflinePinner {
         this.pointers = pointers;
         this.hasher = hasher;
         this.stateFile = stateDir.resolve(STATE_FILENAME);
-        load();
+        synchronized (this) {
+            load();
+            updateWriters();
+        }
     }
 
     public void start(long refreshPeriodMillis) {
@@ -60,39 +68,74 @@ public class OfflinePinner {
         worker.scheduleWithFixedDelay(this::refreshAll, 0, refreshPeriodMillis, TimeUnit.MILLISECONDS);
     }
 
-    public synchronized void add(PublicKeyHash owner, PublicKeyHash writer, List<ChunkMirrorCap> caps) {
-        WriterPins existing = pins.get(writer);
-        if (existing != null && ! existing.owner.equals(owner))
-            throw new IllegalStateException("Writer " + writer + " is already pinned under a different owner");
-        WriterPins p = existing != null ? existing : new WriterPins(owner, writer, new LinkedHashMap<>(), Optional.empty(), new HashSet<>());
-        for (ChunkMirrorCap cap : caps)
-            p.caps.put(new ByteArrayWrapper(cap.mapKey), cap);
-        p.changed();
-        pins.put(writer, p);
-        persist();
-        worker.submit(() -> refresh(p));
+    /** Replaces any existing pin for the same root */
+    public synchronized void add(PublicKeyHash rootWriter, byte[] rootMapKey, List<Group> groups) {
+        Map<PublicKeyHash, PublicKeyHash> owners = new HashMap<>();
+        writers.values().forEach(w -> owners.put(w.writer, w.owner));
+        pins.values().forEach(p -> p.groups.forEach(g -> owners.put(g.writer, g.owner)));
+        for (Group g : groups) {
+            PublicKeyHash existing = owners.putIfAbsent(g.writer, g.owner);
+            if (existing != null && ! existing.equals(g.owner))
+                throw new IllegalStateException("Writer " + g.writer + " is already pinned under a different owner");
+        }
+        pins.put(pinKey(rootWriter, rootMapKey), new Pin(rootWriter, rootMapKey, groups));
+        updateWriters();
     }
 
-    public synchronized boolean remove(PublicKeyHash writer, List<byte[]> mapKeys) {
-        WriterPins p = pins.get(writer);
-        if (p == null)
+    public synchronized boolean remove(PublicKeyHash rootWriter, byte[] rootMapKey) {
+        if (pins.remove(pinKey(rootWriter, rootMapKey)) == null)
             return false;
-        for (byte[] mapKey : mapKeys)
-            p.caps.remove(new ByteArrayWrapper(mapKey));
-        p.changed();
-        if (p.caps.isEmpty()) {
-            pins.remove(writer);
-            persist();
-            release(p.blocks);
-        } else {
-            persist();
-            worker.submit(() -> refresh(p));
-        }
+        updateWriters();
         return true;
     }
 
+    public synchronized boolean isPinned(PublicKeyHash rootWriter, byte[] rootMapKey) {
+        return pins.containsKey(pinKey(rootWriter, rootMapKey));
+    }
+
+    private static String pinKey(PublicKeyHash writer, byte[] mapKey) {
+        return writer + "/" + ArrayOps.bytesToHex(mapKey);
+    }
+
+    /** Brings each writer's mappings in line with the union of all pins, queueing a refresh where they changed */
+    private void updateWriters() {
+        Map<PublicKeyHash, Pair<PublicKeyHash, Map<ByteArrayWrapper, ChunkMirrorCap>>> wanted = new LinkedHashMap<>();
+        for (Pin pin : pins.values())
+            for (Group g : pin.groups) {
+                Map<ByteArrayWrapper, ChunkMirrorCap> caps = wanted.computeIfAbsent(g.writer,
+                        w -> new Pair<>(g.owner, new LinkedHashMap<>())).right;
+                for (ChunkMirrorCap cap : g.caps)
+                    caps.put(new ByteArrayWrapper(cap.mapKey), cap);
+            }
+
+        Set<Cid> released = new HashSet<>();
+        for (WriterPins w : new ArrayList<>(writers.values()))
+            if (! wanted.containsKey(w.writer)) {
+                writers.remove(w.writer);
+                released.addAll(w.blocks);
+            }
+        List<WriterPins> toRefresh = new ArrayList<>();
+        for (Map.Entry<PublicKeyHash, Pair<PublicKeyHash, Map<ByteArrayWrapper, ChunkMirrorCap>>> e : wanted.entrySet()) {
+            WriterPins existing = writers.get(e.getKey());
+            Map<ByteArrayWrapper, ChunkMirrorCap> caps = e.getValue().right;
+            if (existing != null && existing.caps.keySet().equals(caps.keySet()))
+                continue;
+            WriterPins w = existing != null ? existing :
+                    new WriterPins(e.getValue().left, e.getKey(), new LinkedHashMap<>(), Optional.empty(), new HashSet<>());
+            w.caps.clear();
+            w.caps.putAll(caps);
+            w.changed();
+            writers.put(w.writer, w);
+            toRefresh.add(w);
+        }
+        persist();
+        release(released);
+        for (WriterPins w : toRefresh)
+            worker.submit(() -> refresh(w));
+    }
+
     public synchronized Map<String, Object> status() {
-        List<Map<String, Object>> writers = pins.values().stream()
+        List<Map<String, Object>> writerStatus = writers.values().stream()
                 .map(p -> {
                     Map<String, Object> w = new LinkedHashMap<>();
                     w.put("owner", p.owner.toString());
@@ -104,7 +147,8 @@ public class OfflinePinner {
                 })
                 .collect(Collectors.toList());
         Map<String, Object> res = new LinkedHashMap<>();
-        res.put("writers", writers);
+        res.put("pins", pins.size());
+        res.put("writers", writerStatus);
         res.put("size", cache.pinned.getTotalSize());
         return res;
     }
@@ -112,7 +156,7 @@ public class OfflinePinner {
     private void refreshAll() {
         List<WriterPins> all;
         synchronized (this) {
-            all = new ArrayList<>(pins.values());
+            all = new ArrayList<>(writers.values());
         }
         for (WriterPins p : all)
             refresh(p);
@@ -124,7 +168,7 @@ public class OfflinePinner {
         long generation;
         Optional<Cid> resolvedRoot;
         synchronized (this) {
-            if (pins.get(p.writer) != p)
+            if (writers.get(p.writer) != p)
                 return;
             caps = new ArrayList<>(p.caps.values());
             generation = p.generation;
@@ -137,7 +181,7 @@ public class OfflinePinner {
                 return;
             Set<Cid> needed = resolve(p.owner, p.writer, caps, root);
             synchronized (this) {
-                if (pins.get(p.writer) != p) {
+                if (writers.get(p.writer) != p) {
                     release(needed); // removed while we were resolving
                     return;
                 }
@@ -240,7 +284,7 @@ public class OfflinePinner {
     private void release(Set<Cid> candidates) {
         if (candidates.isEmpty())
             return;
-        Set<Cid> stillNeeded = pins.values().stream()
+        Set<Cid> stillNeeded = writers.values().stream()
                 .flatMap(p -> p.blocks.stream())
                 .collect(Collectors.toSet());
         for (Cid c : candidates)
@@ -251,7 +295,7 @@ public class OfflinePinner {
     /** Blocks left behind by a crash between pinning a new set and recording it */
     private synchronized void sweepOrphans() {
         try {
-            Set<Cid> needed = pins.values().stream()
+            Set<Cid> needed = writers.values().stream()
                     .flatMap(p -> p.blocks.stream())
                     .collect(Collectors.toSet());
             List<Cid> orphans = new ArrayList<>();
@@ -275,7 +319,10 @@ public class OfflinePinner {
         try {
             CborObject.CborMap m = (CborObject.CborMap) CborObject.fromByteArray(Files.readAllBytes(stateFile));
             for (WriterPins p : m.getList("w", WriterPins::fromCbor))
-                pins.put(p.writer, p);
+                writers.put(p.writer, p);
+            if (m.containsKey("p"))
+                for (Pin p : m.getList("p", Pin::fromCbor))
+                    pins.put(pinKey(p.rootWriter, p.rootMapKey), p);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -284,12 +331,66 @@ public class OfflinePinner {
     private void persist() {
         try {
             SortedMap<String, Cborable> state = new TreeMap<>();
-            state.put("w", new CborObject.CborList(new ArrayList<>(pins.values())));
+            state.put("w", new CborObject.CborList(new ArrayList<>(writers.values())));
+            state.put("p", new CborObject.CborList(new ArrayList<>(pins.values())));
             Path tmp = stateFile.resolveSibling(STATE_FILENAME + ".tmp");
             Files.write(tmp, CborObject.CborMap.build(state).toByteArray());
             Files.move(tmp, stateFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        }
+    }
+
+    public static class Group implements Cborable {
+        public final PublicKeyHash owner, writer;
+        public final List<ChunkMirrorCap> caps;
+
+        public Group(PublicKeyHash owner, PublicKeyHash writer, List<ChunkMirrorCap> caps) {
+            this.owner = owner;
+            this.writer = writer;
+            this.caps = caps;
+        }
+
+        @Override
+        public CborObject toCbor() {
+            SortedMap<String, Cborable> state = new TreeMap<>();
+            state.put("o", owner);
+            state.put("w", writer);
+            state.put("c", new CborObject.CborList(caps));
+            return CborObject.CborMap.build(state);
+        }
+
+        static Group fromCbor(Cborable cbor) {
+            CborObject.CborMap m = (CborObject.CborMap) cbor;
+            return new Group(m.getObject("o", PublicKeyHash::fromCbor), m.getObject("w", PublicKeyHash::fromCbor),
+                    m.getList("c", ChunkMirrorCap::fromCbor));
+        }
+    }
+
+    private static class Pin implements Cborable {
+        final PublicKeyHash rootWriter;
+        final byte[] rootMapKey;
+        final List<Group> groups;
+
+        Pin(PublicKeyHash rootWriter, byte[] rootMapKey, List<Group> groups) {
+            this.rootWriter = rootWriter;
+            this.rootMapKey = rootMapKey;
+            this.groups = groups;
+        }
+
+        @Override
+        public CborObject toCbor() {
+            SortedMap<String, Cborable> state = new TreeMap<>();
+            state.put("w", rootWriter);
+            state.put("m", new CborObject.CborByteArray(rootMapKey));
+            state.put("g", new CborObject.CborList(groups));
+            return CborObject.CborMap.build(state);
+        }
+
+        static Pin fromCbor(Cborable cbor) {
+            CborObject.CborMap m = (CborObject.CborMap) cbor;
+            return new Pin(m.getObject("w", PublicKeyHash::fromCbor), m.getByteArray("m"),
+                    m.getList("g", Group::fromCbor));
         }
     }
 

@@ -3,6 +3,7 @@ package peergos.shared.user.fs;
 import jsinterop.annotations.*;
 import peergos.shared.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.io.ipfs.bases.*;
 import peergos.shared.storage.*;
 import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
@@ -40,6 +41,15 @@ public class OfflineCaps {
             this.mapKey = cap.getMapKey();
             this.bat = cap.bat;
         }
+    }
+
+    /** The writer and champ key that name the pin for this file or folder */
+    public static String rootWriter(FileWrapper target) {
+        return target.getPointer().capability.writer.toString();
+    }
+
+    public static String rootMapKey(FileWrapper target) {
+        return Multibase.encode(Multibase.Base.Base58BTC, target.getPointer().capability.getMapKey());
     }
 
     public static CompletableFuture<List<OfflineCaps>> collect(FileWrapper target, NetworkAccess network) {
