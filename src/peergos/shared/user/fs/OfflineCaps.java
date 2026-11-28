@@ -52,19 +52,30 @@ public class OfflineCaps {
         return Multibase.encode(Multibase.Base.Base58BTC, target.getPointer().capability.getMapKey());
     }
 
-    public static CompletableFuture<List<OfflineCaps>> collect(FileWrapper target, NetworkAccess network) {
+    /**
+     * @param parentPath the path of the directory holding target, e.g. /alice/photos
+     */
+    public static CompletableFuture<List<OfflineCaps>> collect(FileWrapper target, String parentPath, UserContext context) {
+        NetworkAccess network = context.network;
         Map<String, Chunk> res = new LinkedHashMap<>();
         return addSubtree(target, res, network)
-                .thenCompose(x -> addAncestors(target, res, network))
+                .thenCompose(x -> addAncestors(parentPath, res, context))
                 .thenCompose(x -> group(res.values(), network.hasher));
     }
 
-    private static CompletableFuture<Boolean> addAncestors(FileWrapper f, Map<String, Chunk> res, NetworkAccess network) {
-        return f.retrieveParent(network)
-                .thenCompose(parent -> parent.isEmpty() ?
-                        Futures.of(true) :
-                        addChunks(parent.get(), res, network)
-                                .thenCompose(added -> added ? addAncestors(parent.get(), res, network) : Futures.of(true)));
+    /** By path from the user's root rather than by parent links: a parent link only carries the parent's
+     *  parent key, which can't read the base block that locates a directory's further chunks. */
+    private static CompletableFuture<Boolean> addAncestors(String parentPath, Map<String, Chunk> res, UserContext context) {
+        List<String> names = Arrays.stream(parentPath.split("/"))
+                .filter(n -> ! n.isEmpty())
+                .collect(Collectors.toList());
+        List<String> prefixes = IntStream.range(1, names.size() + 1)
+                .mapToObj(i -> "/" + String.join("/", names.subList(0, i)))
+                .collect(Collectors.toList());
+        return Futures.reduceAll(prefixes, true,
+                (b, path) -> context.getByPath(path)
+                        .thenCompose(dir -> dir.isPresent() ? addChunks(dir.get(), res, context.network) : Futures.of(true)),
+                (a, b) -> a && b);
     }
 
     private static CompletableFuture<Boolean> addSubtree(FileWrapper f, Map<String, Chunk> res, NetworkAccess network) {
