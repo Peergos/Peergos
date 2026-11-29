@@ -82,6 +82,12 @@ public class MetadataCachingStorage extends DelegatingDeletableStorage {
     }
 
     @Override
+    public CompletableFuture<Set<Cid>> getMissing(PublicKeyHash owner, Collection<Cid> blocks) {
+        List<Cid> unrecorded = metadata.unrecorded(blocks.stream().distinct().toList());
+        return unrecorded.isEmpty() ? Futures.of(Collections.emptySet()) : target.getMissing(owner, unrecorded);
+    }
+
+    @Override
     public CompletableFuture<List<Cid>> getLinks(PublicKeyHash owner, Cid block, List<Multihash> peerids) {
         if (block.isRaw())
             return Futures.of(Collections.emptyList());

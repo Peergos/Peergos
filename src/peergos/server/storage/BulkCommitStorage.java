@@ -240,17 +240,11 @@ public class BulkCommitStorage extends DelegatingStorage {
             }
         }
 
-        return Futures.combineAllInOrder(external.stream()
-                        .map(c -> target.getSize(owner, c)
-                                .thenApply(size -> new Pair<>(c, size.isPresent())))
-                        .collect(Collectors.toList()))
-                .thenApply(results -> {
-                    Optional<Cid> missing = results.stream()
-                            .filter(p -> ! p.right)
-                            .map(p -> p.left)
-                            .findFirst();
-                    if (missing.isPresent())
-                        throw new IllegalStateException("Bulk commit references a block we don't have: " + missing.get());
+        // in bulk: a move between writing spaces links every block it moves, which one at a time outlasts a gateway
+        return unfiltered.getMissing(owner, external)
+                .thenApply(missing -> {
+                    if (! missing.isEmpty())
+                        throw new IllegalStateException("Bulk commit references a block we don't have: " + missing.iterator().next());
                     return cborInCall;
                 });
     }

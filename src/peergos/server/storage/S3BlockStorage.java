@@ -1524,6 +1524,39 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
                 .thenApply(m -> Optional.of(m.size));
     }
 
+    private static final int MISSING_CHECK_PARALLELISM = 30;
+
+    @Override
+    public CompletableFuture<Set<Cid>> getMissing(PublicKeyHash owner, Collection<Cid> blocks) {
+        List<Cid> unrecorded = blockMetadata.unrecorded(blocks.stream().distinct().toList());
+        Set<Cid> missing = ConcurrentHashMap.newKeySet();
+        AtomicReference<Throwable> firstError = new AtomicReference<>();
+        Semaphore parallelism = new Semaphore(MISSING_CHECK_PARALLELISM);
+        List<Thread> threads = unrecorded.stream().map(c -> Thread.ofVirtual().start(() -> {
+            try {
+                parallelism.acquire();
+                try {
+                    if (getSize(owner, c).join().isEmpty())
+                        missing.add(c);
+                } finally {
+                    parallelism.release();
+                }
+            } catch (Throwable t) {
+                Throwable cause = t instanceof CompletionException && t.getCause() != null ? t.getCause() : t;
+                if (cause instanceof BlockAbsentException)
+                    missing.add(c);
+                else
+                    firstError.compareAndSet(null, cause);
+            }
+        })).toList();
+        for (Thread t : threads) {
+            try { t.join(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+        if (firstError.get() != null)
+            return Futures.errored(firstError.get());
+        return Futures.of(missing);
+    }
+
     /** @param anyOwnersRow whether a row recorded under any owner will do for the size */
     private CompletableFuture<Optional<Integer>> getSizeOnly(PublicKeyHash owner, Multihash hash, boolean anyOwnersRow) {
         Optional<BlockMetadata> meta = anyOwnersRow ? blockMetadata.get((Cid) hash) : Optional.empty();
