@@ -13,7 +13,8 @@ import java.util.concurrent.CompletableFuture;
  *  read is labelled with the hash of what was sent rather than of what was scanned.
  */
 public class SentHashReader implements AsyncReader {
-    private final AsyncReader in;
+    // a reader's seek and reset may return a new reader rather than moving the one they're called on, as Android's do
+    private AsyncReader in;
     private final HashTreeBuilder hashes;
     private final long size;
     private final int chunkSize;
@@ -85,13 +86,21 @@ public class SentHashReader implements AsyncReader {
     @Override
     public synchronized CompletableFuture<AsyncReader> seek(long offset) {
         moveTo(offset);
-        return in.seek(offset).thenApply(x -> this);
+        return in.seek(offset).thenApply(this::replace);
     }
 
     @Override
     public synchronized CompletableFuture<AsyncReader> reset() {
         moveTo(0);
-        return in.reset().thenApply(x -> this);
+        return in.reset().thenApply(this::replace);
+    }
+
+    private synchronized AsyncReader replace(AsyncReader moved) {
+        if (moved != in) {
+            in.close();
+            in = moved;
+        }
+        return this;
     }
 
     @Override
