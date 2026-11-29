@@ -95,6 +95,7 @@ public class UserService {
     private final Optional<LocalAppProperties> localAppProps;
     public final LocalApiAuth localAuth = new LocalApiAuth();
     private final Optional<peergos.server.net.MountConfigHandler> mountHandler;
+    private final Optional<OfflinePinner> offlinePinner;
     private HttpServer localhostServer;
 
     public UserService(ContentAddressedStorage storage,
@@ -111,6 +112,25 @@ public class UserService {
                        Optional<SyncProperties> syncProps,
                        Optional<LocalAppProperties> localAppProps,
                        Optional<peergos.server.net.MountConfigHandler> mountHandler) {
+        this(storage, bats, crypto, coreNode, account, social, mutable, controller, usage, serverMessages, gc,
+                syncProps, localAppProps, mountHandler, Optional.empty());
+    }
+
+    public UserService(ContentAddressedStorage storage,
+                       BatCave bats,
+                       Crypto crypto,
+                       CoreNode coreNode,
+                       Account account,
+                       SocialNetwork social,
+                       MutablePointers mutable,
+                       InstanceAdmin controller,
+                       SpaceUsage usage,
+                       ServerMessager serverMessages,
+                       GarbageCollector gc,
+                       Optional<SyncProperties> syncProps,
+                       Optional<LocalAppProperties> localAppProps,
+                       Optional<peergos.server.net.MountConfigHandler> mountHandler,
+                       Optional<OfflinePinner> offlinePinner) {
         this.storage = storage;
         this.bats = bats;
         this.crypto = crypto;
@@ -126,6 +146,7 @@ public class UserService {
         this.syncProps = syncProps;
         this.localAppProps = localAppProps;
         this.mountHandler = mountHandler;
+        this.offlinePinner = offlinePinner;
     }
 
     public static class TlsProperties {
@@ -313,6 +334,9 @@ public class UserService {
                 addHandler(localhostServer, null, "/" + Constants.SYNC,
                         new LocalOnlyHandler(sync, port, localAuth), basicAuth, local, host, nodeIds, false);
             });
+            offlinePinner.ifPresent(pinner -> addHandler(localhostServer, null, "/" + Constants.OFFLINE,
+                    new LocalOnlyHandler(new OfflinePinHandler(pinner), port, localAuth),
+                    basicAuth, local, host, nodeIds, false));
             mountHandler.ifPresent(mount -> {
                 mount.start();
                 addHandler(localhostServer, null, "/" + Constants.MOUNT,

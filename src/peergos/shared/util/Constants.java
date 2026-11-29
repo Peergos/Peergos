@@ -23,6 +23,7 @@ public class Constants {
     public static final String ANDROID_FILE_REFLECTOR = PEERGOS_API_PREFIX + "reflector/";
     public static final String STOP = PEERGOS_API_PREFIX + "stop/";
     public static final String CONFIG = PEERGOS_API_PREFIX + "config/";
+    public static final String OFFLINE = PEERGOS_API_PREFIX + "offline/";
     public static final String SYNC = PEERGOS_API_PREFIX + "sync/";
     public static final String MOUNT = PEERGOS_API_PREFIX + "mount/";
     public static final String WEBAUTHN = PEERGOS_API_PREFIX + "webauthn/";

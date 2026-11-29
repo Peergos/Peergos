@@ -170,6 +170,7 @@ public class FragmentedPaddedCipherText implements Cborable {
                 return Futures.of(new CipherText(nonce, ArrayOps.concat(header.get(), inlinedCipherText.get())).decrypt(from, fromCbor, monitor));
             return Futures.of(new CipherText(nonce, inlinedCipherText.get()).decrypt(from, fromCbor, monitor));
         }
+        OfflineCaps.recordFragments(owner, cipherTextFragments);
         return network.dhtClient.downloadFragments(owner, cipherTextFragments, bats, h, monitor, 1.0)
                 .thenApply(frags -> frags.stream()
                         .map(f -> new FragmentWithHash(new Fragment(Bat.removeRawBlockBatPrefix(f.fragment.data)), f.hash))
