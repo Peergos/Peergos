@@ -3,6 +3,7 @@ package peergos.server.storage;
 import peergos.server.util.Logging;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.hamt.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.mutable.*;
 import peergos.shared.storage.*;
@@ -85,7 +86,7 @@ public class OfflinePinner {
             if (existing != null && ! existing.equals(g.owner))
                 throw new IllegalStateException("Writer " + g.writer + " is already pinned under a different owner");
         }
-        pins.put(pinKey(rootWriter, rootMapKey), new Pin(rootWriter, rootMapKey, groups, readFragments));
+        pins.put(pinKey(rootWriter, rootMapKey), new Pin(rootWriter, rootMapKey, groups, readFragments, false));
         updateWriters();
     }
 
@@ -201,9 +202,13 @@ public class OfflinePinner {
         Set<Cid> read;
         long generation;
         Optional<Cid> resolvedRoot;
+        List<Pin> rooted;
         synchronized (this) {
             if (writers.get(p.writer) != p)
                 return;
+            rooted = pins.values().stream()
+                    .filter(pin -> ! pin.isLogin() && pin.rootWriter.equals(p.writer))
+                    .collect(Collectors.toList());
             caps = new ArrayList<>(p.caps.values());
             readOnly = new HashSet<>(p.readOnly);
             read = readFragments;
@@ -213,9 +218,13 @@ public class OfflinePinner {
         try {
             PointerUpdate pointer = pointers.getPointerTarget(p.owner, p.writer, storage).join();
             Optional<Cid> root = pointer.updated.toOptional().map(m -> (Cid) m);
-            if (resolvedRoot.isPresent() && resolvedRoot.equals(root))
+            // offline, a writer whose pointer was never cached looks empty too
+            if (root.isEmpty() || resolvedRoot.equals(root))
                 return;
-            Set<Cid> needed = resolve(p.owner, p.writer, caps, readOnly, read, root);
+            Set<ByteArrayWrapper> present = new HashSet<>(), absent = new HashSet<>();
+            Set<Cid> needed = resolve(p.owner, p.writer, caps, readOnly, read, root.get(),
+                    rooted.stream().map(pin -> new ByteArrayWrapper(pin.rootMapKey)).collect(Collectors.toSet()),
+                    present, absent);
             synchronized (this) {
                 if (writers.get(p.writer) != p) {
                     release(needed); // removed while we were resolving
@@ -233,11 +242,35 @@ public class OfflinePinner {
                 persist();
                 previous.removeAll(needed);
                 release(previous);
+                dropDeleted(rooted, present, absent);
             }
             LOG.info("Pinned " + needed.size() + " blocks for " + caps.size() + " mappings in writer " + p.writer);
         } catch (Throwable t) {
             LOG.info("Couldn't refresh offline pins for writer " + p.writer + ": " + t.getMessage());
         }
+    }
+
+    /** A pin whose root was found, and is now absent from a later root, was deleted. One never found yet is
+     *  kept: a pointer cached from before it was created would also say it's absent. */
+    private void dropDeleted(List<Pin> rooted, Set<ByteArrayWrapper> present, Set<ByteArrayWrapper> absent) {
+        boolean dropped = false;
+        for (Pin pin : rooted) {
+            String key = pinKey(pin.rootWriter, pin.rootMapKey);
+            if (pins.get(key) != pin)
+                continue;
+            ByteArrayWrapper root = new ByteArrayWrapper(pin.rootMapKey);
+            if (present.contains(root))
+                pin.found = true;
+            else if (pin.found && absent.contains(root)) {
+                pins.remove(key);
+                dropped = true;
+                LOG.info("Dropped the offline pin of a deleted file or folder in writer " + pin.rootWriter);
+            }
+        }
+        if (dropped)
+            updateWriters();
+        else
+            persist();
     }
 
     /** @param readOnly the mappings whose fragments are kept only if they are in read: signing in lists the drive,
@@ -247,17 +280,20 @@ public class OfflinePinner {
                              List<ChunkMirrorCap> caps,
                              Set<ByteArrayWrapper> readOnly,
                              Set<Cid> read,
-                             Optional<Cid> root) {
+                             Cid root,
+                             Set<ByteArrayWrapper> pinRoots,
+                             Set<ByteArrayWrapper> present,
+                             Set<ByteArrayWrapper> absent) {
         Set<Cid> needed = new HashSet<>();
         // the writer's key is needed to verify its pointer
         if (! writer.target.isIdentity())
             pin(owner, writer.target, Optional.empty(), needed);
-        if (root.isEmpty())
-            return needed;
-        byte[] wdBlock = pin(owner, root.get(), Optional.empty(), needed);
+        byte[] wdBlock = pin(owner, root, Optional.empty(), needed);
         Optional<Cid> champRoot = WriterData.fromCbor(CborObject.fromByteArray(wdBlock)).tree.map(m -> (Cid) m);
-        if (champRoot.isEmpty())
+        if (champRoot.isEmpty()) {
+            absent.addAll(pinRoots);
             return needed;
+        }
 
         List<ChunkMirrorCap> whole = caps.stream()
                 .filter(c -> ! readOnly.contains(new ByteArrayWrapper(c.mapKey)))
@@ -285,7 +321,29 @@ public class OfflinePinner {
         // bats are matched to fragments by index, so don't mix fragments with and without one
         downloadFragments(owner, missing.stream().filter(f -> f.right.isPresent()).collect(Collectors.toList()));
         downloadFragments(owner, missing.stream().filter(f -> f.right.isEmpty()).collect(Collectors.toList()));
+        findRoots(owner, champRoot.get(), pinRoots, present, absent);
         return needed;
+    }
+
+    /** From the champ path just pinned for each root, so nothing is fetched */
+    private void findRoots(PublicKeyHash owner,
+                           Cid champRoot,
+                           Set<ByteArrayWrapper> pinRoots,
+                           Set<ByteArrayWrapper> present,
+                           Set<ByteArrayWrapper> absent) {
+        if (pinRoots.isEmpty())
+            return;
+        LocalOnlyStorage local = new LocalOnlyStorage(cache.pinned,
+                () -> Futures.errored(new IllegalStateException("Absent block")), hasher);
+        try {
+            ChampWrapper<CborObject.CborMerkleLink> champ = ChampWrapper.create(owner, champRoot, Optional.empty(),
+                    x -> Futures.of(x.data), local, hasher, c -> (CborObject.CborMerkleLink) c).join();
+            for (ByteArrayWrapper key : pinRoots) {
+                try {
+                    (champ.get(key.data).join().isPresent() ? present : absent).add(key);
+                } catch (Throwable t) {}
+            }
+        } catch (Throwable t) {}
     }
 
     private List<Pair<Cid, Optional<BatWithId>>> champLookups(PublicKeyHash owner,
@@ -437,12 +495,15 @@ public class OfflinePinner {
         final List<Group> groups;
         /** For a sign in, the fragments it read */
         final Set<Cid> readFragments;
+        /** Whether its root has been seen in the champ */
+        boolean found;
 
-        Pin(PublicKeyHash rootWriter, byte[] rootMapKey, List<Group> groups, Set<Cid> readFragments) {
+        Pin(PublicKeyHash rootWriter, byte[] rootMapKey, List<Group> groups, Set<Cid> readFragments, boolean found) {
             this.rootWriter = rootWriter;
             this.rootMapKey = rootMapKey;
             this.groups = groups;
             this.readFragments = readFragments;
+            this.found = found;
         }
 
         boolean isLogin() {
@@ -458,6 +519,7 @@ public class OfflinePinner {
             state.put("f", new CborObject.CborList(readFragments.stream()
                     .map(CborObject.CborMerkleLink::new)
                     .collect(Collectors.toList())));
+            state.put("e", new CborObject.CborBoolean(found));
             return CborObject.CborMap.build(state);
         }
 
@@ -467,7 +529,7 @@ public class OfflinePinner {
                     new HashSet<>(m.getList("f", c -> (Cid) ((CborObject.CborMerkleLink) c).target)) :
                     new HashSet<>();
             return new Pin(m.getObject("w", PublicKeyHash::fromCbor), m.getByteArray("m"),
-                    m.getList("g", Group::fromCbor), read);
+                    m.getList("g", Group::fromCbor), read, m.getBoolean("e", false));
         }
     }
 
