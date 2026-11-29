@@ -6,6 +6,7 @@ import peergos.server.storage.OfflinePinner;
 import peergos.server.util.HttpUtil;
 import peergos.server.util.Logging;
 import peergos.shared.crypto.hash.PublicKeyHash;
+import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.api.JSONParser;
 import peergos.shared.io.ipfs.bases.Multibase;
 import peergos.shared.storage.ChunkMirrorCap;
@@ -23,6 +24,8 @@ import java.util.stream.Collectors;
  *
  *  A root is the chosen file or folder's own {"writer": pkh, "mapKey": multibase}.
  *  add:       {"root": root, "groups": [{"owner": pkh, "writer": pkh, "caps": [ChunkMirrorCap.encodeToString()]}]}
+ *  login:     {"owner": identity pkh, "groups": [...], "fragments": [cid]} what signing in read, replacing the last
+ *             sign in's. Of the fragments its groups list, only those it read are kept.
  *  remove:    {"root": root}
  *  is-pinned: {"root": root}
  *  status:    {}
@@ -51,14 +54,15 @@ public class OfflinePinHandler implements HttpHandler {
             switch (action) {
                 case "add": {
                     Map<String, Object> root = (Map<String, Object>) json.get("root");
-                    List<OfflinePinner.Group> groups = ((List<Map<String, Object>>) json.get("groups")).stream()
-                            .map(g -> new OfflinePinner.Group(PublicKeyHash.fromString((String) g.get("owner")),
-                                    PublicKeyHash.fromString((String) g.get("writer")),
-                                    ((List<String>) g.get("caps")).stream()
-                                            .map(ChunkMirrorCap::fromString)
-                                            .collect(Collectors.toList())))
-                            .collect(Collectors.toList());
-                    pinner.add(rootWriter(root), rootMapKey(root), groups);
+                    pinner.add(rootWriter(root), rootMapKey(root), groups(json));
+                    reply(exchange, Map.of("ok", true));
+                    break;
+                }
+                case "login": {
+                    Set<Cid> read = ((List<String>) json.getOrDefault("fragments", Collections.emptyList())).stream()
+                            .map(Cid::decode)
+                            .collect(Collectors.toSet());
+                    pinner.setLogin(PublicKeyHash.fromString((String) json.get("owner")), groups(json), read);
                     reply(exchange, Map.of("ok", true));
                     break;
                 }
@@ -84,6 +88,16 @@ public class OfflinePinHandler implements HttpHandler {
         } finally {
             exchange.close();
         }
+    }
+
+    private static List<OfflinePinner.Group> groups(Map<String, Object> json) {
+        return ((List<Map<String, Object>>) json.get("groups")).stream()
+                .map(g -> new OfflinePinner.Group(PublicKeyHash.fromString((String) g.get("owner")),
+                        PublicKeyHash.fromString((String) g.get("writer")),
+                        ((List<String>) g.get("caps")).stream()
+                                .map(ChunkMirrorCap::fromString)
+                                .collect(Collectors.toList())))
+                .collect(Collectors.toList());
     }
 
     private static PublicKeyHash rootWriter(Map<String, Object> root) {

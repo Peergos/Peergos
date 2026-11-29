@@ -505,6 +505,7 @@ public class NetworkAccess {
                             .thenCompose(caps -> {
                                 if (caps.size() != remaining.size())
                                     throw new IllegalStateException("All caps must have same writer in bulk champ get!");
+                                OfflineCaps.record(owner, writer, caps);
 
                                 List<List<ChunkMirrorCap>> grouped = new ArrayList<>();
                                 int groupSize = ContentAddressedStorage.MAX_CHAMP_GETS;
@@ -697,12 +698,16 @@ public class NetworkAccess {
         if (cache.containsKey(cacheKey, cap.rBaseKey))
             return Futures.of(cache.get(cacheKey, cap.rBaseKey));
         return calculateBat(cap, hasher)
-                .thenCompose(bat -> Futures.asyncExceptionally(
-                            () -> dhtClient.getChampLookup(cap.owner, (Cid) root, Arrays.asList(new ChunkMirrorCap(cap.getMapKey(), bat)), committedRoot),
-                            t -> dhtClient.getChampLookup(cap.owner, (Cid) root, Arrays.asList(new ChunkMirrorCap(cap.getMapKey(), bat)), committedRoot, hasher)
+                .thenCompose(bat -> {
+                    List<ChunkMirrorCap> lookup = Arrays.asList(new ChunkMirrorCap(cap.getMapKey(), bat));
+                    OfflineCaps.record(cap.owner, cap.writer, lookup);
+                    return Futures.asyncExceptionally(
+                            () -> dhtClient.getChampLookup(cap.owner, (Cid) root, lookup, committedRoot),
+                            t -> dhtClient.getChampLookup(cap.owner, (Cid) root, lookup, committedRoot, hasher)
                     ).thenCompose(blocks -> LocalRamStorage.build(hasher, blocks))
                         .thenCompose(bstore -> resolveMetadata(base, cap, bat, committedRoot,
-                                preferring(bstore, dhtClient), dhtClient, hasher, cache)));
+                                preferring(bstore, dhtClient), dhtClient, hasher, cache));
+                });
     }
 
     public static CompletableFuture<Optional<BatWithId>> calculateBat(AbsoluteCapability cap, Hasher hasher) {

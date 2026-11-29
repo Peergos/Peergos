@@ -3,6 +3,7 @@ package peergos.shared.user.fs;
 import jsinterop.annotations.*;
 import peergos.shared.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.bases.*;
 import peergos.shared.storage.*;
 import peergos.shared.storage.auth.*;
@@ -41,6 +42,62 @@ public class OfflineCaps {
             this.mapKey = cap.getMapKey();
             this.bat = cap.bat;
         }
+    }
+
+    /** Per page, as only a browser signing in starts it: owner/writer to hex map key to cap */
+    private static Map<String, Map<String, ChunkMirrorCap>> recording = null;
+    private static Map<PublicKeyHash, Set<Cid>> recordedFragments = null;
+
+    /** Collects every champ mapping read from now until stopRecording */
+    public static synchronized void startRecording() {
+        recording = new LinkedHashMap<>();
+        recordedFragments = new HashMap<>();
+    }
+
+    public static synchronized boolean isRecording() {
+        return recording != null;
+    }
+
+    /** The data read, as opposed to the cryptree nodes listing it, e.g. every file in a listed folder */
+    public static synchronized void recordFragments(PublicKeyHash owner, List<Cid> fragments) {
+        if (recordedFragments != null)
+            recordedFragments.computeIfAbsent(owner, o -> new LinkedHashSet<>()).addAll(fragments);
+    }
+
+    public static synchronized void record(PublicKeyHash owner, PublicKeyHash writer, List<ChunkMirrorCap> caps) {
+        if (recording == null)
+            return;
+        Map<String, ChunkMirrorCap> writerCaps = recording.computeIfAbsent(owner + "/" + writer, k -> new LinkedHashMap<>());
+        for (ChunkMirrorCap cap : caps)
+            writerCaps.put(ArrayOps.bytesToHex(cap.mapKey), cap);
+    }
+
+    /** What was read since startRecording in the identity's own space, with its own writer even if none of its
+     *  mappings were. Friends' spaces are left out: a local server keeping them up to date would keep asking for
+     *  each friend's writers, which tells the network who our friends are. */
+    public static synchronized OfflineLogin stopRecording(UserContext context) {
+        Map<String, Map<String, ChunkMirrorCap>> recorded = recording == null ? new LinkedHashMap<>() : recording;
+        PublicKeyHash identity = context.signer.publicKeyHash;
+        Set<Cid> fragments = recordedFragments == null ?
+                Collections.emptySet() :
+                recordedFragments.getOrDefault(identity, Collections.emptySet());
+        cancelRecording();
+        recorded.putIfAbsent(identity + "/" + identity, new LinkedHashMap<>());
+        OfflineCaps[] groups = recorded.entrySet().stream()
+                .filter(e -> e.getKey().startsWith(identity + "/"))
+                .map(e -> {
+                    String[] ownerWriter = e.getKey().split("/");
+                    return new OfflineCaps(ownerWriter[0], ownerWriter[1],
+                            e.getValue().values().stream().map(ChunkMirrorCap::encodeToString).toArray(String[]::new));
+                })
+                .toArray(OfflineCaps[]::new);
+        return new OfflineLogin(identity.toString(), groups,
+                fragments.stream().map(Cid::toString).toArray(String[]::new));
+    }
+
+    public static synchronized void cancelRecording() {
+        recording = null;
+        recordedFragments = null;
     }
 
     /** The writer and champ key that name the pin for this file or folder */

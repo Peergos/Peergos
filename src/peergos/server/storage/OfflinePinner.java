@@ -31,6 +31,7 @@ public class OfflinePinner {
     private static final Logger LOG = Logging.LOG();
     private static final String STATE_FILENAME = "pins.cbor";
     private static final int FRAGMENT_BATCH = 20;
+    private static final byte[] LOGIN = new byte[0];
 
     private final PinnedBlockCache cache;
     private final ContentAddressedStorage storage;
@@ -41,6 +42,8 @@ public class OfflinePinner {
     private final Map<String, Pin> pins = new LinkedHashMap<>();
     /** The union of every pin's mappings in each writer, and the blocks resolved from it */
     private final Map<PublicKeyHash, WriterPins> writers = new LinkedHashMap<>();
+    /** The fragments signing in read, the only ones kept of mappings that only a sign in wants */
+    private Set<Cid> readFragments = new HashSet<>();
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "OfflinePinner");
         t.setDaemon(true);
@@ -70,6 +73,10 @@ public class OfflinePinner {
 
     /** Replaces any existing pin for the same root */
     public synchronized void add(PublicKeyHash rootWriter, byte[] rootMapKey, List<Group> groups) {
+        add(rootWriter, rootMapKey, groups, Collections.emptySet());
+    }
+
+    private void add(PublicKeyHash rootWriter, byte[] rootMapKey, List<Group> groups, Set<Cid> readFragments) {
         Map<PublicKeyHash, PublicKeyHash> owners = new HashMap<>();
         writers.values().forEach(w -> owners.put(w.writer, w.owner));
         pins.values().forEach(p -> p.groups.forEach(g -> owners.put(g.writer, g.owner)));
@@ -78,8 +85,14 @@ public class OfflinePinner {
             if (existing != null && ! existing.equals(g.owner))
                 throw new IllegalStateException("Writer " + g.writer + " is already pinned under a different owner");
         }
-        pins.put(pinKey(rootWriter, rootMapKey), new Pin(rootWriter, rootMapKey, groups));
+        pins.put(pinKey(rootWriter, rootMapKey), new Pin(rootWriter, rootMapKey, groups, readFragments));
         updateWriters();
+    }
+
+    /** What signing in as this identity read, replacing what the last sign in read. It isn't a chosen file or folder,
+     *  so its pin is named by the identity alone, an empty map key. */
+    public synchronized void setLogin(PublicKeyHash identity, List<Group> groups, Set<Cid> readFragments) {
+        add(identity, LOGIN, groups, readFragments);
     }
 
     public synchronized boolean remove(PublicKeyHash rootWriter, byte[] rootMapKey) {
@@ -100,13 +113,25 @@ public class OfflinePinner {
     /** Brings each writer's mappings in line with the union of all pins, queueing a refresh where they changed */
     private void updateWriters() {
         Map<PublicKeyHash, Pair<PublicKeyHash, Map<ByteArrayWrapper, ChunkMirrorCap>>> wanted = new LinkedHashMap<>();
+        Map<PublicKeyHash, Set<ByteArrayWrapper>> whole = new HashMap<>();
         for (Pin pin : pins.values())
             for (Group g : pin.groups) {
                 Map<ByteArrayWrapper, ChunkMirrorCap> caps = wanted.computeIfAbsent(g.writer,
                         w -> new Pair<>(g.owner, new LinkedHashMap<>())).right;
-                for (ChunkMirrorCap cap : g.caps)
-                    caps.put(new ByteArrayWrapper(cap.mapKey), cap);
+                Set<ByteArrayWrapper> writerWhole = whole.computeIfAbsent(g.writer, w -> new HashSet<>());
+                for (ChunkMirrorCap cap : g.caps) {
+                    ByteArrayWrapper key = new ByteArrayWrapper(cap.mapKey);
+                    caps.put(key, cap);
+                    if (! pin.isLogin())
+                        writerWhole.add(key);
+                }
             }
+
+        Set<Cid> read = pins.values().stream()
+                .flatMap(p -> p.readFragments.stream())
+                .collect(Collectors.toSet());
+        boolean readChanged = ! read.equals(readFragments);
+        readFragments = read;
 
         Set<Cid> released = new HashSet<>();
         for (WriterPins w : new ArrayList<>(writers.values()))
@@ -118,12 +143,17 @@ public class OfflinePinner {
         for (Map.Entry<PublicKeyHash, Pair<PublicKeyHash, Map<ByteArrayWrapper, ChunkMirrorCap>>> e : wanted.entrySet()) {
             WriterPins existing = writers.get(e.getKey());
             Map<ByteArrayWrapper, ChunkMirrorCap> caps = e.getValue().right;
-            if (existing != null && existing.caps.keySet().equals(caps.keySet()))
+            Set<ByteArrayWrapper> readOnly = new HashSet<>(caps.keySet());
+            readOnly.removeAll(whole.get(e.getKey()));
+            if (existing != null && existing.caps.keySet().equals(caps.keySet()) && existing.readOnly.equals(readOnly)
+                    && ! (readChanged && ! readOnly.isEmpty()))
                 continue;
             WriterPins w = existing != null ? existing :
-                    new WriterPins(e.getValue().left, e.getKey(), new LinkedHashMap<>(), Optional.empty(), new HashSet<>());
+                    new WriterPins(e.getValue().left, e.getKey(), new LinkedHashMap<>(), new HashSet<>(), Optional.empty(), new HashSet<>());
             w.caps.clear();
             w.caps.putAll(caps);
+            w.readOnly.clear();
+            w.readOnly.addAll(readOnly);
             w.changed();
             writers.put(w.writer, w);
             toRefresh.add(w);
@@ -147,7 +177,9 @@ public class OfflinePinner {
                 })
                 .collect(Collectors.toList());
         Map<String, Object> res = new LinkedHashMap<>();
-        res.put("pins", pins.size());
+        long logins = pins.values().stream().filter(Pin::isLogin).count();
+        res.put("pins", pins.size() - logins);
+        res.put("logins", logins);
         res.put("writers", writerStatus);
         res.put("size", cache.pinned.getTotalSize());
         return res;
@@ -165,12 +197,16 @@ public class OfflinePinner {
     /** Only ever run on the worker thread */
     private void refresh(WriterPins p) {
         List<ChunkMirrorCap> caps;
+        Set<ByteArrayWrapper> readOnly;
+        Set<Cid> read;
         long generation;
         Optional<Cid> resolvedRoot;
         synchronized (this) {
             if (writers.get(p.writer) != p)
                 return;
             caps = new ArrayList<>(p.caps.values());
+            readOnly = new HashSet<>(p.readOnly);
+            read = readFragments;
             generation = p.generation;
             resolvedRoot = p.resolvedRoot;
         }
@@ -179,7 +215,7 @@ public class OfflinePinner {
             Optional<Cid> root = pointer.updated.toOptional().map(m -> (Cid) m);
             if (resolvedRoot.isPresent() && resolvedRoot.equals(root))
                 return;
-            Set<Cid> needed = resolve(p.owner, p.writer, caps, root);
+            Set<Cid> needed = resolve(p.owner, p.writer, caps, readOnly, read, root);
             synchronized (this) {
                 if (writers.get(p.writer) != p) {
                     release(needed); // removed while we were resolving
@@ -204,7 +240,14 @@ public class OfflinePinner {
         }
     }
 
-    private Set<Cid> resolve(PublicKeyHash owner, PublicKeyHash writer, List<ChunkMirrorCap> caps, Optional<Cid> root) {
+    /** @param readOnly the mappings whose fragments are kept only if they are in read: signing in lists the drive,
+     *                 which reads the first chunk of every file there, but only reads the data of a few of them */
+    private Set<Cid> resolve(PublicKeyHash owner,
+                             PublicKeyHash writer,
+                             List<ChunkMirrorCap> caps,
+                             Set<ByteArrayWrapper> readOnly,
+                             Set<Cid> read,
+                             Optional<Cid> root) {
         Set<Cid> needed = new HashSet<>();
         // the writer's key is needed to verify its pointer
         if (! writer.target.isIdentity())
@@ -216,17 +259,14 @@ public class OfflinePinner {
         if (champRoot.isEmpty())
             return needed;
 
-        List<Pair<Cid, Optional<BatWithId>>> fragments = new ArrayList<>();
-        for (int i = 0; i < caps.size(); i += ContentAddressedStorage.MAX_CHAMP_GETS) {
-            List<ChunkMirrorCap> batch = caps.subList(i, Math.min(caps.size(), i + ContentAddressedStorage.MAX_CHAMP_GETS));
-            List<byte[]> blocks = storage.getChampLookup(owner, champRoot.get(), batch, Optional.empty()).join();
-            for (byte[] block : blocks) {
-                Cid c = hasher.hash(block, false).join();
-                cache.pinned.put(c, block).join();
-                needed.add(c);
-                collectFragments(CborObject.fromByteArray(block), fragments);
-            }
-        }
+        List<ChunkMirrorCap> whole = caps.stream()
+                .filter(c -> ! readOnly.contains(new ByteArrayWrapper(c.mapKey)))
+                .collect(Collectors.toList());
+        List<ChunkMirrorCap> partial = caps.stream()
+                .filter(c -> readOnly.contains(new ByteArrayWrapper(c.mapKey)))
+                .collect(Collectors.toList());
+        List<Pair<Cid, Optional<BatWithId>>> fragments = champLookups(owner, champRoot.get(), whole, needed);
+        List<Pair<Cid, Optional<BatWithId>>> partialFragments = champLookups(owner, champRoot.get(), partial, needed);
 
         List<Pair<Cid, Optional<BatWithId>>> missing = new ArrayList<>();
         for (Pair<Cid, Optional<BatWithId>> f : fragments) {
@@ -236,10 +276,34 @@ public class OfflinePinner {
             if (! cache.pinned.hasBlock(f.left))
                 missing.add(f);
         }
+        for (Pair<Cid, Optional<BatWithId>> f : partialFragments) {
+            if (f.left.isIdentity() || ! read.contains(f.left) || ! needed.add(f.left))
+                continue;
+            if (! cache.pinned.hasBlock(f.left))
+                missing.add(f);
+        }
         // bats are matched to fragments by index, so don't mix fragments with and without one
         downloadFragments(owner, missing.stream().filter(f -> f.right.isPresent()).collect(Collectors.toList()));
         downloadFragments(owner, missing.stream().filter(f -> f.right.isEmpty()).collect(Collectors.toList()));
         return needed;
+    }
+
+    private List<Pair<Cid, Optional<BatWithId>>> champLookups(PublicKeyHash owner,
+                                                              Cid champRoot,
+                                                              List<ChunkMirrorCap> caps,
+                                                              Set<Cid> needed) {
+        List<Pair<Cid, Optional<BatWithId>>> fragments = new ArrayList<>();
+        for (int i = 0; i < caps.size(); i += ContentAddressedStorage.MAX_CHAMP_GETS) {
+            List<ChunkMirrorCap> batch = caps.subList(i, Math.min(caps.size(), i + ContentAddressedStorage.MAX_CHAMP_GETS));
+            List<byte[]> blocks = storage.getChampLookup(owner, champRoot, batch, Optional.empty()).join();
+            for (byte[] block : blocks) {
+                Cid c = hasher.hash(block, false).join();
+                cache.pinned.put(c, block).join();
+                needed.add(c);
+                collectFragments(CborObject.fromByteArray(block), fragments);
+            }
+        }
+        return fragments;
     }
 
     private void downloadFragments(PublicKeyHash owner, List<Pair<Cid, Optional<BatWithId>>> fragments) {
@@ -371,11 +435,18 @@ public class OfflinePinner {
         final PublicKeyHash rootWriter;
         final byte[] rootMapKey;
         final List<Group> groups;
+        /** For a sign in, the fragments it read */
+        final Set<Cid> readFragments;
 
-        Pin(PublicKeyHash rootWriter, byte[] rootMapKey, List<Group> groups) {
+        Pin(PublicKeyHash rootWriter, byte[] rootMapKey, List<Group> groups, Set<Cid> readFragments) {
             this.rootWriter = rootWriter;
             this.rootMapKey = rootMapKey;
             this.groups = groups;
+            this.readFragments = readFragments;
+        }
+
+        boolean isLogin() {
+            return rootMapKey.length == 0;
         }
 
         @Override
@@ -384,19 +455,27 @@ public class OfflinePinner {
             state.put("w", rootWriter);
             state.put("m", new CborObject.CborByteArray(rootMapKey));
             state.put("g", new CborObject.CborList(groups));
+            state.put("f", new CborObject.CborList(readFragments.stream()
+                    .map(CborObject.CborMerkleLink::new)
+                    .collect(Collectors.toList())));
             return CborObject.CborMap.build(state);
         }
 
         static Pin fromCbor(Cborable cbor) {
             CborObject.CborMap m = (CborObject.CborMap) cbor;
+            Set<Cid> read = m.containsKey("f") ?
+                    new HashSet<>(m.getList("f", c -> (Cid) ((CborObject.CborMerkleLink) c).target)) :
+                    new HashSet<>();
             return new Pin(m.getObject("w", PublicKeyHash::fromCbor), m.getByteArray("m"),
-                    m.getList("g", Group::fromCbor));
+                    m.getList("g", Group::fromCbor), read);
         }
     }
 
     private static class WriterPins implements Cborable {
         final PublicKeyHash owner, writer;
         final Map<ByteArrayWrapper, ChunkMirrorCap> caps;
+        /** The keys in caps that only a sign in wants */
+        final Set<ByteArrayWrapper> readOnly;
         /** The WriterData the current blocks were resolved from, empty if they need resolving again */
         Optional<Cid> resolvedRoot;
         Set<Cid> blocks;
@@ -410,11 +489,13 @@ public class OfflinePinner {
         WriterPins(PublicKeyHash owner,
                    PublicKeyHash writer,
                    Map<ByteArrayWrapper, ChunkMirrorCap> caps,
+                   Set<ByteArrayWrapper> readOnly,
                    Optional<Cid> resolvedRoot,
                    Set<Cid> blocks) {
             this.owner = owner;
             this.writer = writer;
             this.caps = caps;
+            this.readOnly = readOnly;
             this.resolvedRoot = resolvedRoot;
             this.blocks = blocks;
         }
@@ -425,6 +506,9 @@ public class OfflinePinner {
             state.put("o", owner);
             state.put("w", writer);
             state.put("c", new CborObject.CborList(new ArrayList<>(caps.values())));
+            state.put("s", new CborObject.CborList(readOnly.stream()
+                    .map(k -> new CborObject.CborByteArray(k.data))
+                    .collect(Collectors.toList())));
             resolvedRoot.ifPresent(r -> state.put("r", new CborObject.CborMerkleLink(r)));
             state.put("b", new CborObject.CborList(blocks.stream()
                     .map(CborObject.CborMerkleLink::new)
@@ -437,10 +521,13 @@ public class OfflinePinner {
             Map<ByteArrayWrapper, ChunkMirrorCap> caps = new LinkedHashMap<>();
             for (ChunkMirrorCap cap : m.getList("c", ChunkMirrorCap::fromCbor))
                 caps.put(new ByteArrayWrapper(cap.mapKey), cap);
+            Set<ByteArrayWrapper> readOnly = m.containsKey("s") ?
+                    new HashSet<>(m.getList("s", c -> new ByteArrayWrapper(((CborObject.CborByteArray) c).value))) :
+                    new HashSet<>();
             Optional<Cid> root = m.getOptional("r", c -> (Cid) ((CborObject.CborMerkleLink) c).target);
             Set<Cid> blocks = new HashSet<>(m.getList("b", c -> (Cid) ((CborObject.CborMerkleLink) c).target));
             return new WriterPins(m.getObject("o", PublicKeyHash::fromCbor), m.getObject("w", PublicKeyHash::fromCbor),
-                    caps, root, blocks);
+                    caps, readOnly, root, blocks);
         }
     }
 }
