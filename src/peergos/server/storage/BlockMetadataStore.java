@@ -17,6 +17,22 @@ public interface BlockMetadataStore {
 
     Map<Cid, BlockMetadata> getAll(List<Cid> blocks);
 
+    // within the bound sqlite puts on the parameters of one statement
+    int MAX_LOOKUP = 500;
+
+    /** The blocks of these with no metadata recorded under any owner */
+    default List<Cid> unrecorded(List<Cid> blocks) {
+        List<Cid> res = new ArrayList<>();
+        for (int i = 0; i < blocks.size(); i += MAX_LOOKUP) {
+            List<Cid> batch = blocks.subList(i, Math.min(i + MAX_LOOKUP, blocks.size()));
+            Map<Cid, BlockMetadata> present = getAll(batch);
+            for (Cid c : batch)
+                if (! present.containsKey(c))
+                    res.add(c);
+        }
+        return res;
+    }
+
     /** The metadata for these blocks, but only where they are recorded under this owner.
      *
      *  Authorising a read has to use this rather than the owner blind lookup: the bats in a block's

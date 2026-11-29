@@ -292,6 +292,11 @@ public class DelegatingDeletableStorage implements DeletableContentAddressedStor
     }
 
     @Override
+    public CompletableFuture<Set<Cid>> getMissing(PublicKeyHash owner, Collection<Cid> blocks) {
+        return target.getMissing(owner, blocks);
+    }
+
+    @Override
     public Optional<BlockCache> getBlockCache() {
         return target.getBlockCache();
     }

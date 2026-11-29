@@ -330,6 +330,14 @@ public interface DeletableContentAddressedStorage extends ContentAddressedStorag
 
     CompletableFuture<BlockMetadata> getBlockMetadata(PublicKeyHash owner, Cid block);
 
+    /** The blocks of these that are not stored here */
+    default CompletableFuture<Set<Cid>> getMissing(PublicKeyHash owner, Collection<Cid> blocks) {
+        return Futures.combineAllInOrder(blocks.stream()
+                        .map(c -> getSize(owner, c).thenApply(size -> size.isPresent() ? Optional.<Cid>empty() : Optional.of(c)))
+                        .collect(Collectors.toList()))
+                .thenApply(res -> res.stream().flatMap(Optional::stream).collect(Collectors.toSet()));
+    }
+
     default CompletableFuture<Long> getChangeInContainedSize(PublicKeyHash owner, Cid original, Cid updated) {
         return getBlockMetadata(owner, original)
                 .thenCompose(before -> getBlockMetadata(owner, updated).thenCompose(after -> {
