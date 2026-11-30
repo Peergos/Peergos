@@ -3985,16 +3985,26 @@ public class UserContext {
                                             .withWritingKey(Optional.of(newParent.publicKeyHash));
                                     CryptreeNode updated = child.withParentLink(child.getParentKey(cap.rBaseKey), toParent);
                                     return network.uploadChunk(withChild, c, updated, owner, cap.getMapKey(), childSigner, tid)
-                                            .thenCompose(v2 -> OwnerProof.build(childSigner, newParent.publicKeyHash)
-                                                    .thenCompose(proof -> v2.get(newParent).props.get()
-                                                            .addOwnedKeyAndCommit(owner, newParent, proof,
-                                                                    v2.get(newParent).hash, v2.get(newParent).sequence,
-                                                                    network, c, tid)
-                                                            .thenApply(v2::mergeAndOverwriteWith)))
+                                            .thenCompose(v2 -> ownsKey(owner, v2.get(newParent).props.get(), childSigner.publicKeyHash)
+                                                    // an interrupted earlier attempt at the same move may have added it
+                                                    .thenCompose(alreadyOwned -> alreadyOwned ? Futures.of(v2) :
+                                                            OwnerProof.build(childSigner, newParent.publicKeyHash)
+                                                                    .thenCompose(proof -> v2.get(newParent).props.get()
+                                                                            .addOwnedKeyAndCommit(owner, newParent, proof,
+                                                                                    v2.get(newParent).hash, v2.get(newParent).sequence,
+                                                                                    network, c, tid)
+                                                                            .thenApply(v2::mergeAndOverwriteWith))))
                                             .thenCompose(v3 -> CryptreeNode.deAuthoriseSigner(owner, oldParent,
                                                     childSigner.publicKeyHash, network, v3, c));
                                 })),
                 (a, b) -> b);
+    }
+
+    private CompletableFuture<Boolean> ownsKey(PublicKeyHash owner, WriterData wd, PublicKeyHash key) {
+        if (wd.ownedKeys.isEmpty())
+            return Futures.of(false);
+        return wd.getOwnedKeyChamp(owner, network.dhtClient, network.hasher)
+                .thenCompose(champ -> champ.contains(key));
     }
 
     public CompletableFuture<Snapshot> sendWriteCapToAll(Path toFile, Set<String> writersToAdd, Snapshot s, Committer c) {

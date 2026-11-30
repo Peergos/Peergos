@@ -840,6 +840,25 @@ public class NetworkAccess {
         }
     }
 
+    /** Upload a chunk to mapKey over whatever is there. A moved subtree's map keys are its own, so anything there
+     *  was left by an earlier attempt at the same move, which flushed part of its writes and then failed.
+     */
+    public CompletableFuture<Snapshot> uploadChunkOverwriting(Snapshot current,
+                                                              Committer committer,
+                                                              CryptreeNode metadata,
+                                                              PublicKeyHash owner,
+                                                              byte[] mapKey,
+                                                              SigningPrivateKeyAndPublicHash writer,
+                                                              TransactionId tid) {
+        return tree.get(current.get(writer).props.get(), owner, writer.publicKeyHash, mapKey)
+                .thenCompose(existing -> uploadChunk(current, committer,
+                        existing.isPresent() ? metadata.withHash(existing.get()) : metadata,
+                        owner, mapKey, writer, tid));
+    }
+
+    /** Put an existing chunk under mapKey in writer's champ, over whatever an interrupted earlier attempt at the
+     *  same move left there.
+     */
     public CompletableFuture<Snapshot> addPreexistingChunk(CryptreeNode metadata,
                                                            PublicKeyHash owner,
                                                            byte[] mapKey,
@@ -848,9 +867,13 @@ public class NetworkAccess {
                                                            Snapshot current,
                                                            Committer committer) {
         CommittedWriterData version = current.get(writer);
-        return tree.put(version.props.get(), owner, writer, mapKey, MaybeMultihash.empty(), metadata.committedHash().get(), tid)
-                .thenCompose(wd -> committer.commit(owner, writer, wd, version, tid))
-                .thenApply(committed -> current.withVersion(writer.publicKeyHash, committed.get(writer)));
+        Multihash value = metadata.committedHash().get();
+        return tree.get(version.props.get(), owner, writer.publicKeyHash, mapKey)
+                .thenCompose(existing -> existing.isPresent() && existing.get().equals(value) ?
+                        Futures.of(current) :
+                        tree.put(version.props.get(), owner, writer, mapKey, existing, value, tid)
+                                .thenCompose(wd -> committer.commit(owner, writer, wd, version, tid))
+                                .thenApply(committed -> current.withVersion(writer.publicKeyHash, committed.get(writer))));
     }
 
     public CompletableFuture<Snapshot> deleteChunk(Snapshot current,

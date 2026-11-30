@@ -3021,7 +3021,7 @@ public class FileWrapper {
         MovedSubtree moved = new MovedSubtree();
         return IpfsTransaction.call(owner, tid -> target.getPath(net).thenCompose(newPath -> v.withWriter(owner, from.publicKeyHash, net)
                 .thenCompose(v1 -> v1.withWriter(owner, to.publicKeyHash, net))
-                .thenCompose(v1 -> net.uploadChunk(v1, c, newRoot, owner, rootCap.getMapKey(), to, tid))
+                .thenCompose(v1 -> net.uploadChunkOverwriting(v1, c, newRoot, owner, rootCap.getMapKey(), to, tid))
                 .thenCompose(v2 -> copyAllChunks(false, rootCap, to, tid, hasher, net, moved, v2, c))
                 // before the reparenting below, which rewrites the link target from what is stored
                 .thenCompose(v3 -> ! isLink() || ! renamed ? Futures.of(v3) :

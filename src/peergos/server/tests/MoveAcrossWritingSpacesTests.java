@@ -8,6 +8,7 @@ import peergos.shared.crypto.hash.*;
 import peergos.shared.storage.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
+import peergos.shared.user.fs.cryptree.*;
 import peergos.shared.util.*;
 
 import java.nio.file.*;
@@ -238,5 +239,85 @@ public class MoveAcrossWritingSpacesTests {
         Assert.assertEquals(data, dataKey(fresh, moved));
         Assert.assertTrue(fresh.getPublicFile(a.resolve("large.bin")).join().isEmpty());
         Assert.assertTrue(fresh.getPublicFile(moved).join().isEmpty());
+    }
+
+    /** What a first attempt that flushed part of its writes to the target's writing space, and then failed, left in it */
+    private static void leaveInterruptedMove(UserContext owner, Path moved, Path target, boolean reparentNested) {
+        FileWrapper dir = owner.getByPath(moved).join().get();
+        FileWrapper from = owner.getByPath(moved.getParent()).join().get();
+        FileWrapper to = owner.getByPath(target).join().get();
+        RetrievedCapability root = dir.getPointer();
+        CryptreeNode reparented = root.fileAccess.withParentLink(root.getParentKey(),
+                new RelativeCapability(Optional.empty(), to.getLocation().getMapKey(), to.writableFilePointer().bat,
+                        to.getParentKey(), Optional.empty()));
+        List<FileWrapper> descendants = dir.getChildren(crypto.hasher, owner.network).join().stream()
+                .filter(f -> f.writer().equals(dir.writer()))
+                .toList();
+        List<AbsoluteCapability> nested = dir.getChildren(crypto.hasher, owner.network).join().stream()
+                .filter(f -> ! f.writer().equals(dir.writer()))
+                .map(f -> (AbsoluteCapability) f.writableFilePointer())
+                .toList();
+        PublicKeyHash ownerKey = owner.signer.publicKeyHash;
+        owner.network.synchronizer.applyComplexUpdate(ownerKey, to.signingPair(),
+                (v, c) -> IpfsTransaction.call(ownerKey, tid -> v.withWriter(ownerKey, from.writer(), owner.network)
+                        .thenCompose(v1 -> owner.network.uploadChunk(v1, c, reparented, ownerKey,
+                                root.capability.getMapKey(), to.signingPair(), tid))
+                        .thenCompose(v2 -> Futures.reduceAll(descendants, v2,
+                                (v3, f) -> owner.network.addPreexistingChunk(f.getPointer().fileAccess, ownerKey,
+                                        f.getPointer().capability.getMapKey(), to.signingPair(), tid, v3, c),
+                                (a, b) -> b))
+                        .thenCompose(v4 -> ! reparentNested ? Futures.of(v4) :
+                                owner.reparentNestedWritingSpaces(nested, ownerKey, from.signingPair(), to.signingPair(), tid, v4, c)),
+                        owner.network.dhtClient)).join();
+    }
+
+    @Test
+    public void retryAfterAnInterruptedMove() {
+        UserContext owner = signIn("mi" + suffix());
+        Path home = PathUtil.get(owner.username);
+        mkdir(owner, home, "p");
+        Path p = home.resolve("p");
+        mkdir(owner, p, "big");
+        Path big = p.resolve("big");
+        mkdir(owner, big, "s");
+        byte[] multiChunk = upload(owner, big, "large.bin", 2 * Chunk.LEGACY_SIZE + 1);
+        byte[] small = upload(owner, big.resolve("s"), "doc.pdf", 1024);
+        owner.createSecretLink(p.toString(), true, Optional.empty(), Optional.empty(), "", false).join();
+        Assert.assertNotEquals(writer(owner, home), writer(owner, p));
+        leaveInterruptedMove(owner, big, home, false);
+
+        move(signIn(owner.username), big, home, "big");
+
+        UserContext fresh = signIn(owner.username);
+        Assert.assertTrue(fresh.getByPath(big).join().isEmpty());
+        Assert.assertArrayEquals(multiChunk, read(fresh, home.resolve("big/large.bin")));
+        Assert.assertArrayEquals(small, read(fresh, home.resolve("big/s/doc.pdf")));
+        Assert.assertEquals(writer(fresh, home), writer(fresh, home.resolve("big/s/doc.pdf")));
+    }
+
+    @Test
+    public void retryAfterAnInterruptedMoveThatReparentedANestedWritingSpace() {
+        UserContext owner = signIn("mj" + suffix());
+        UserContext friend = signIn("mjf" + suffix());
+        PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(friend));
+        Path home = PathUtil.get(owner.username);
+        mkdir(owner, home, "p");
+        Path p = home.resolve("p");
+        mkdir(owner, p, "big");
+        Path big = p.resolve("big");
+        mkdir(owner, big, "n");
+        byte[] data = upload(owner, big.resolve("n"), "doc.pdf", 1024);
+        owner.createSecretLink(p.toString(), true, Optional.empty(), Optional.empty(), "", false).join();
+        owner.shareWriteAccessWith(big.resolve("n"), Set.of(friend.username)).join();
+        PublicKeyHash nestedWriter = writer(owner, big.resolve("n"));
+        leaveInterruptedMove(owner, big, home, true);
+
+        move(signIn(owner.username), big, home, "big");
+
+        UserContext fresh = signIn(owner.username);
+        Assert.assertEquals(nestedWriter, writer(fresh, home.resolve("big/n")));
+        Assert.assertArrayEquals(data, read(fresh, home.resolve("big/n/doc.pdf")));
+        byte[] fromFriend = upload(signIn(friend.username), home.resolve("big/n"), "reply.pdf", 512);
+        Assert.assertArrayEquals(fromFriend, read(signIn(owner.username), home.resolve("big/n/reply.pdf")));
     }
 }
