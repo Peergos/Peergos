@@ -1625,8 +1625,15 @@ public class UserContext {
                                     .thenCompose(s -> currentLinkHash(props.label, s)
                                             .thenApply(h -> new Pair<>(s, p.right.withExisting(h))));
                 })
-                // this becomes the identity lock's state, which mustn't pin other writers at these versions
-                .thenApply(p -> new Pair<>(new Snapshot(signer.publicKeyHash, p.left.get(signer.publicKeyHash)), p.right));
+                .thenApply(p -> new Pair<>(identityOnly(p.left), p.right));
+    }
+
+    /** What an update locked on our identity key hands back becomes that lock's state. Keeping another
+     *  writer's version there (e.g. the home writer, which holds the link records) pins it, so the next
+     *  identity-locked update after that writer moves on fails its compare and swap.
+     */
+    private Snapshot identityOnly(Snapshot s) {
+        return new Snapshot(signer.publicKeyHash, s.get(signer.publicKeyHash));
     }
 
     private CompletableFuture<Optional<Multihash>> currentLinkHash(long label, Snapshot in) {
@@ -1769,14 +1776,15 @@ public class UserContext {
                                             recorded.ifPresent(r -> r.members.forEach(m -> recordedPaths.add(m.path)));
                                             return forgetSecretLink(label, new ArrayList<>(recordedPaths), v, c)
                                                     .thenCompose(s -> revokeLinkAccess(members, rotatedSigners, s, c));
-                                        })))
+                                        }))
+                                .thenApply(this::identityOnly))
                 .thenCompose(res -> carryOverWriterQuotas(quotas, rotatedSigners).thenApply(x -> res)));
     }
 
     /** Delete a link without rotating anything, for a link that never handed out a capability */
     private CompletableFuture<Snapshot> forgetSecretLink(long label, List<String> memberPaths) {
         return writeSynchronizer.applyComplexUpdate(signer.publicKeyHash, signer,
-                (v, c) -> forgetSecretLink(label, memberPaths, v, c));
+                (v, c) -> forgetSecretLink(label, memberPaths, v, c).thenApply(this::identityOnly));
     }
 
     private CompletableFuture<Snapshot> forgetSecretLink(long label, List<String> memberPaths, Snapshot v, Committer c) {
@@ -2704,7 +2712,8 @@ public class UserContext {
                                                     c.commit(signer.publicKeyHash, signer, wd.withPublicRoot(newRoot), current, tid))
                                             .thenApply(res -> new Pair<>(res, removed.<PublishedLink>flatMap(r -> r.link)))));
                 }, network.dhtClient)
-                        .thenCompose(p -> dropPublishedLink(p.right, PathUtil.get(path), p.left, c)))
+                        .thenCompose(p -> dropPublishedLink(p.right, PathUtil.get(path), p.left, c))
+                        .thenApply(this::identityOnly))
                 .thenApply(v -> v.get(signer));
     }
 
@@ -2751,7 +2760,8 @@ public class UserContext {
                                     .thenCompose(newRoot -> c.commit(signer.publicKeyHash, signer, wd.withPublicRoot(newRoot), current, tid))
                                     .thenApply(res -> new Pair<>(res, previous.<PublishedLink>flatMap(p -> p.link)))));
                 }, network.dhtClient)
-                        .thenCompose(p -> dropPublishedLink(p.right, PathUtil.get(path), p.left, c)))
+                        .thenCompose(p -> dropPublishedLink(p.right, PathUtil.get(path), p.left, c))
+                        .thenApply(this::identityOnly))
                 .thenApply(v -> v.get(signer));
     }
 

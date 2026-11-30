@@ -1263,6 +1263,23 @@ public abstract class UserTests {
      * inside the encrypted payload, so nothing about the URL says how many there are.
      */
     @Test
+    public void newLinkAfterDeletingOneAndUploading() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "test", network, crypto);
+        for (String dir : Arrays.asList("a", "b"))
+            context.getUserRoot().join().mkdir(dir, context.network, false, context.mirrorBatId(), crypto).join();
+        String a = username + "/a", b = username + "/b";
+        byte[] data = "data".getBytes();
+        LinkProperties link = context.createSecretLink(Arrays.asList(a, b), Collections.emptyList(),
+                Optional.empty(), Optional.empty(), "", false).join();
+        context.deleteSecretLinkFrom(link.label, Arrays.asList(a, b)).join();
+        uploadFileSection(context.getByPath(a).join().get(), "later.txt", new AsyncReader.ArrayBacked(data),
+                0, data.length, context.network, context.crypto, l -> {}).get();
+        context.createSecretLink(Arrays.asList(a, b), Collections.emptyList(),
+                Optional.empty(), Optional.empty(), "", false).join();
+    }
+
+    @Test
     public void multiItemSecretLink() throws Exception {
         String username = generateUsername();
         UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "test", network, crypto);
