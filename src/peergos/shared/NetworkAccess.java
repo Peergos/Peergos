@@ -850,10 +850,14 @@ public class NetworkAccess {
                                                               byte[] mapKey,
                                                               SigningPrivateKeyAndPublicHash writer,
                                                               TransactionId tid) {
-        return tree.get(current.get(writer).props.get(), owner, writer.publicKeyHash, mapKey)
+        return getIfTreePresent(current.get(writer).props.get(), owner, writer.publicKeyHash, mapKey)
                 .thenCompose(existing -> uploadChunk(current, committer,
                         existing.isPresent() ? metadata.withHash(existing.get()) : metadata,
                         owner, mapKey, writer, tid));
+    }
+
+    private CompletableFuture<MaybeMultihash> getIfTreePresent(WriterData wd, PublicKeyHash owner, PublicKeyHash writer, byte[] mapKey) {
+        return wd.tree.isPresent() ? tree.get(wd, owner, writer, mapKey) : Futures.of(MaybeMultihash.empty());
     }
 
     /** Put an existing chunk under mapKey in writer's champ, over whatever an interrupted earlier attempt at the
@@ -868,7 +872,7 @@ public class NetworkAccess {
                                                            Committer committer) {
         CommittedWriterData version = current.get(writer);
         Multihash value = metadata.committedHash().get();
-        return tree.get(version.props.get(), owner, writer.publicKeyHash, mapKey)
+        return getIfTreePresent(version.props.get(), owner, writer.publicKeyHash, mapKey)
                 .thenCompose(existing -> existing.isPresent() && existing.get().equals(value) ?
                         Futures.of(current) :
                         tree.put(version.props.get(), owner, writer, mapKey, existing, value, tid)
