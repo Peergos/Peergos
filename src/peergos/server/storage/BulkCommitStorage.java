@@ -91,6 +91,9 @@ public class BulkCommitStorage extends DelegatingStorage {
         int named = commit.blockCount() + commit.writers.stream().mapToInt(w -> w.preWritten.size()).sum();
         if (named > ContentAddressedStorage.MAX_BULK_COMMIT_BLOCKS)
             throw new IllegalStateException("Too many blocks in one commit: " + named);
+        // before the hashing and verifying, which a refusal here would waste
+        if (commit.blockCount() > 0)
+            unfiltered.awaitWriteCapacity();
         return hashBlocks(commit)
                 .thenCompose(hashes -> updates(owner, commit, hashes)
                         .thenCompose(updates -> verifyBlockLists(owner, commit, hashes)

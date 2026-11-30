@@ -1668,13 +1668,31 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
 
     private final ExecutorService flusherPool = Executors.newVirtualThreadPerTaskExecutor();
     private final Semaphore flushConcurrencyLimit = new Semaphore(32);
+    // several commits' worth: at one commit's worth, the next commit is refused while the last one flushes
+    private static final int MAX_BLOCKS_TO_FLUSH = 5 * ContentAddressedStorage.MAX_BULK_COMMIT_BLOCKS;
+    // the backlog usually drains in well under the client's retry backoff, and a bulk commit can wait
+    // here twice, which must stay well inside a gateway's timeout
+    private static final long MAX_FLUSH_WAIT_MILLIS = 10_000;
+
+    @Override
+    public void awaitWriteCapacity() {
+        long deadline = System.currentTimeMillis() + MAX_FLUSH_WAIT_MILLIS;
+        while (blocksToFlush.size() > MAX_BLOCKS_TO_FLUSH) {
+            if (System.currentTimeMillis() > deadline)
+                throw new RateLimitException();
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                throw new RateLimitException();
+            }
+        }
+    }
 
     private CompletableFuture<List<Cid>> put(PublicKeyHash owner,
                                              List<byte[]> blocks,
                                              boolean isRaw,
                                              TransactionId tid) {
-        if (blocksToFlush.size() > 1_000)
-            throw new RateLimitException();
+        awaitWriteCapacity();
         return Futures.of(blocks.stream()
                 .parallel()
                 .map(b -> getWithBackoff(() -> b.length > DirectS3BlockStore.MAX_SMALL_BLOCK_SIZE ?

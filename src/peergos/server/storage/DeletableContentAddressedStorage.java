@@ -330,6 +330,9 @@ public interface DeletableContentAddressedStorage extends ContentAddressedStorag
 
     CompletableFuture<BlockMetadata> getBlockMetadata(PublicKeyHash owner, Cid block);
 
+    /** Wait, briefly, until this store can take another bulk commit's blocks, or throw a RateLimitException */
+    default void awaitWriteCapacity() {}
+
     /** The blocks of these that are not stored here */
     default CompletableFuture<Set<Cid>> getMissing(PublicKeyHash owner, Collection<Cid> blocks) {
         return Futures.combineAllInOrder(blocks.stream()
