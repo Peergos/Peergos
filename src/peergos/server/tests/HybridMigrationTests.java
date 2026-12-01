@@ -901,6 +901,40 @@ public class HybridMigrationTests {
         old.assertMigrated();
     }
 
+    /** The spaces a move takes are found from what is shared, but a folder whose write share was revoked is no longer
+     *  listed there and is still a writing space of its own, which moves with the home all the same, as does the rest
+     *  when the record of a share leads nowhere
+     */
+    @Test
+    public void aRevokedShareAndAShareThatIsGoneDontStopTheMove() {
+        SmallAccount old = new SmallAccount();
+        Path revoked = old.home.resolve("revoked"), gone = old.home.resolve("gone");
+        mkdir(old.owner, old.home, "revoked");
+        byte[] data = upload(old.owner, revoked, "r.bin", 900);
+        old.owner.shareWriteAccessWith(revoked, Collections.singleton(old.friend.username)).join();
+        old.owner.unShareWriteAccess(revoked, old.friend.username).join();
+        mkdir(old.owner, old.home, "gone");
+        old.owner.shareWriteAccessWith(gone, Collections.singleton(old.friend.username)).join();
+        // behind the back of the records of what is shared
+        UserContext owner = login(old.owner.username, old.password);
+        FileWrapper home = owner.getUserRoot().join();
+        home.removeChild(home.getChild("gone", crypto.hasher, owner.network).join().get(), owner.network, crypto.random, crypto.hasher).join();
+        UserContext before = login(old.owner.username, old.password);
+        PublicKeyHash id = before.signer.publicKeyHash, space = writer(before, revoked);
+        Assert.assertTrue(before.sharedWith(revoked).join().writeAccess.isEmpty());
+        Assert.assertTrue(before.sharedWith(gone).join().writeAccess.contains(old.friend.username));
+        Assert.assertTrue(space.isIdentity());
+        Assert.assertTrue(owned(id, writer(before, old.home)).contains(space));
+
+        old.assertMigrated();
+        UserContext after = login(old.owner.username, old.password);
+        PublicKeyHash moved = writer(after, revoked);
+        Assert.assertNotEquals(space, moved);
+        Assert.assertNotEquals(writer(after, old.home), moved);
+        Assert.assertTrue(owned(id, writer(after, old.home)).contains(moved));
+        Assert.assertArrayEquals(data, read(after, revoked.resolve("r.bin")));
+    }
+
     /** A move that sent the shares again, and then failed, sends none of them twice when the next login tries again */
     @Test
     public void aMoveTriedAgainSendsNoCapTwice() {
@@ -1315,8 +1349,13 @@ public class HybridMigrationTests {
         SigningKeyPair.HYBRID_WRITERS = true;
         UserContext after = login(old.owner.username, old.password);
         Assert.assertFalse(after.hasEd25519Home().join());
-        PublicKeyHash newHome = writer(after, old.home);
-        Assert.assertTrue(owned(id, newHome).contains(old.oldTeam));
+        PublicKeyHash newHome = writer(after, old.home), newTeam = writer(after, old.team);
+        // the second step reaches the valid folder through the shared with cache, without the others, so moves it
+        // too, but the move isn't finished while they are left
+        Assert.assertNotEquals(old.oldTeam, newTeam);
+        Assert.assertTrue(owned(id, newHome).contains(newTeam));
+        Assert.assertTrue(owned(id, newTeam).contains(old.oldTeam));
+        Assert.assertTrue(after.isMovingToHybridWriters().join());
         Assert.assertTrue(Collections.disjoint(owned(id, newHome), invalid));
         Assert.assertTrue(owned(id, oldHome).containsAll(invalid));
         Assert.assertArrayEquals(old.files.get(old.home.resolve("small.bin")), read(after, old.home.resolve("small.bin")));
