@@ -63,7 +63,7 @@ public class ConcurrentWriterAtomicityTests {
         MutableTree tree = new MutableTreeImpl(pointerBuffer, blockBuffer, crypto.hasher, synchronizer);
         return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, service.coreNode, service.account,
                 service.social, service.mutable, service.bats, Optional.empty(), tree, synchronizer, service.controller,
-                service.usage, service.serverMessages, crypto.hasher, Arrays.asList("peergos"), false);
+                service.usage, service.serverMessages, service.identityRouting, crypto.hasher, Arrays.asList("peergos"), false);
     }
 
     private static void upload(UserContext user, Path dir, String name, int size, Random r) {

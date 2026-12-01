@@ -115,7 +115,7 @@ public class UserService {
                        Optional<SyncProperties> syncProps,
                        Optional<LocalAppProperties> localAppProps,
                        Optional<peergos.server.net.MountConfigHandler> mountHandler) {
-        this(storage, bats, crypto, coreNode, account, social, mutable, controller, usage, serverMessages, gc,
+        this(storage, bats, crypto, coreNode, account, social, mutable, controller, usage, serverMessages, identityRouting, gc,
                 syncProps, localAppProps, mountHandler, Optional.empty());
     }
 
@@ -129,6 +129,7 @@ public class UserService {
                        InstanceAdmin controller,
                        SpaceUsage usage,
                        ServerMessager serverMessages,
+                       IdentityRouting identityRouting,
                        GarbageCollector gc,
                        Optional<SyncProperties> syncProps,
                        Optional<LocalAppProperties> localAppProps,
