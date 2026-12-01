@@ -349,7 +349,7 @@ public class PartialWriteHashTests {
         MutableTree tree = new MutableTreeImpl(pointers, blocks, crypto.hasher, synchronizer);
         return new BufferedNetworkAccess(blocks, pointers, bufferSize, service.coreNode, service.account, service.social,
                 service.mutable, service.bats, Optional.empty(), tree, synchronizer, service.controller, service.usage,
-                service.serverMessages, crypto.hasher, Arrays.asList("peergos"), false);
+                service.serverMessages, service.identityRouting, crypto.hasher, Arrays.asList("peergos"), false);
     }
 
     /** An update bigger than the write buffer reaches the server in parts, so a write that fails part way can leave some
