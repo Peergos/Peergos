@@ -9,6 +9,7 @@ import peergos.shared.storage.*;
 import peergos.shared.util.*;
 
 import java.io.*;
+import java.lang.ref.WeakReference;
 import java.nio.charset.Charset;
 import java.nio.file.*;
 import java.nio.file.attribute.*;
@@ -77,7 +78,8 @@ public class FileBlockCache implements BlockCache {
         // the configured limit, not the requested one — getOrSetMaxSize may have overridden it
         if (evictable)
             ForkJoinPool.commonPool().submit(() -> ensureWithinSizeLimit(this.maxSizeBytes));
-        Thread sizeCommitter = new Thread(this::sizeCommitter, "FileBlockCache size");
+        Thread sizeCommitter = new Thread(sizeCommitter(new WeakReference<>(this), root, totalSize, needToCommitSize),
+                "FileBlockCache size");
         sizeCommitter.setDaemon(true);
         sizeCommitter.start();
     }
@@ -121,26 +123,38 @@ public class FileBlockCache implements BlockCache {
         }
     }
 
-    private void sizeCommitter() {
-        while (true) {
-            if (needToCommitSize.get()) {
-                try {
-                    // write-then-rename so a kill mid-write can't leave a truncated size.bin
-                    Path tmp = root.resolve("size.bin.tmp");
-                    try (FileOutputStream fout = new FileOutputStream(tmp.toFile());
-                         DataOutputStream dout = new DataOutputStream(fout)) {
-                        dout.writeLong(totalSize.get());
-                        dout.flush();
-                        fout.getFD().sync();
+    /** Writes the cache's size to disk every 30 s while the cache is in use. The cache is held weakly, so once nothing
+     *  else holds it, as with one made for a single sync pass, the thread writes the size a last time and ends.
+     */
+    private static Runnable sizeCommitter(WeakReference<FileBlockCache> cache,
+                                          Path root,
+                                          AtomicLong totalSize,
+                                          AtomicBoolean needToCommitSize) {
+        return () -> {
+            while (true) {
+                boolean inUse = cache.get() != null;
+                // cleared before the size is read, so a put landing during the write is written next time
+                if (needToCommitSize.getAndSet(false)) {
+                    try {
+                        // write-then-rename so a kill mid-write can't leave a truncated size.bin
+                        Path tmp = root.resolve("size.bin.tmp");
+                        try (FileOutputStream fout = new FileOutputStream(tmp.toFile());
+                             DataOutputStream dout = new DataOutputStream(fout)) {
+                            dout.writeLong(totalSize.get());
+                            dout.flush();
+                            fout.getFD().sync();
+                        }
+                        Files.move(tmp, root.resolve("size.bin"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                    } catch (Exception e) {
+                        needToCommitSize.set(true);
+                        LOG.log(Level.WARNING, e, () -> e.getMessage());
                     }
-                    Files.move(tmp, root.resolve("size.bin"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                    needToCommitSize.set(false);
-                } catch (Exception e) {
-                    LOG.log(Level.WARNING, e, () -> e.getMessage());
                 }
+                if (! inUse)
+                    return;
+                Threads.sleep(30_000);
             }
-            Threads.sleep(30_000);
-        }
+        };
     }
 
     private Path getFilePath(Cid h) {
