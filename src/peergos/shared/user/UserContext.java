@@ -509,12 +509,13 @@ public class UserContext {
                         .filter(d -> d.isDirectory() && ! d.isLink() && d.writer().equals(home.writer()))
                         .map(FileWrapper::writableFilePointer)
                         .collect(Collectors.toList()))
-                // the spaces in it that its writer owns go with it, so are looked for before the move, if there are any
+                // the spaces in it that its writer owns go with it, so are looked for before the move, if there are
+                // any, until each has been found
                 .thenCompose(sharingDirs -> home.version.withWriter(signer.publicKeyHash, home.writer(), network)
                         .thenCompose(v -> v.get(home.writer()).props.get().directOwnedKeys(signer.publicKeyHash, network.dhtClient, crypto.hasher)
                                 .thenCompose(owned -> owned.isEmpty() ?
-                                        Futures.of(new Walk(Optional.empty(), new FileWrapper.MovedSubtree())) :
-                                        walk(home.getPointer().capability, v)))
+                                        Futures.of(new Walk(Optional.empty(), new FileWrapper.MovedSubtree(), true)) :
+                                        walk(home.getPointer().capability, v, Optional.of(owned))))
                         .thenCompose(walk -> switchSpace(home, signer, Optional.empty(), sharingDirs,
                                 new AtomicReference<>(walk), Collections.emptyMap()))))
                 .thenApply(x -> true);
@@ -575,7 +576,7 @@ public class UserContext {
      *  spaces that are hybrid already
      */
     private CompletableFuture<Boolean> switchNestedSpaces(FileWrapper space, Map<PublicKeyHash, Long> quotas) {
-        return walk(space.getPointer().capability, space.version)
+        return walk(space.getPointer().capability, space.version, Optional.empty())
                 .thenCompose(walk -> switchNestedSpaces(space, walk.found, quotas));
     }
 
@@ -590,8 +591,9 @@ public class UserContext {
                         return Futures.of(b);
                     if (! n.cap.writer.isIdentity())
                         return switchNestedSpaces(nested.get(), quotas);
-                    // walked once, before it moves, as the move takes along the spaces in it that its writer owns
-                    return Futures.asyncExceptionally(() -> walk(n.cap, nested.get().version).thenApply(Optional::of),
+                    // walked once, before it moves, as the move takes along the spaces in it that its writer owns.
+                    // In full, as the spaces in it are then moved from what it found
+                    return Futures.asyncExceptionally(() -> walk(n.cap, nested.get().version, Optional.empty()).thenApply(Optional::of),
                             t -> leftIfInvalid(n.cap.writer, t, Optional.<Walk>empty())).thenCompose(walk -> {
                         if (walk.isEmpty())
                             return Futures.of(b);
@@ -605,21 +607,33 @@ public class UserContext {
                 (a, b) -> a && b);
     }
 
-    /** The writing spaces nested in a space, as a walk of its tree found them */
+    /** The writing spaces nested in a space, as a walk of its tree found them. A walk for only those its writer owns
+     *  stops once it has found them all, so may not find every space in it.
+     */
     private static class Walk {
         final Optional<Multihash> tree;
         final FileWrapper.MovedSubtree found;
+        final boolean onlyOwned;
 
-        Walk(Optional<Multihash> tree, FileWrapper.MovedSubtree found) {
+        Walk(Optional<Multihash> tree, FileWrapper.MovedSubtree found, boolean onlyOwned) {
             this.tree = tree;
             this.found = found;
+            this.onlyOwned = onlyOwned;
         }
     }
 
-    private CompletableFuture<Walk> walk(AbsoluteCapability space, Snapshot at) {
+    /** A walk of a space's tree, which, given the writers its writer owns, stops once it has found a writable cap to
+     *  a space of each, as moving the space needs
+     */
+    private CompletableFuture<Walk> walk(AbsoluteCapability space, Snapshot at, Optional<Set<PublicKeyHash>> owned) {
         return at.withWriter(space.owner, space.writer, network)
-                .thenCompose(v -> FileWrapper.findNestedWritingSpaces(space, network, new FileWrapper.MovedSubtree(), v)
-                        .thenApply(found -> new Walk(v.get(space.writer).props.flatMap(wd -> wd.tree), found)));
+                .thenCompose(v -> FileWrapper.findNestedWritingSpaces(space, network, new FileWrapper.MovedSubtree(),
+                                found -> owned.isPresent() && found.nestedWritingSpaces.stream()
+                                        .filter(n -> n.wBaseKey.isPresent())
+                                        .map(n -> n.writer)
+                                        .collect(Collectors.toSet())
+                                        .containsAll(owned.get()), v)
+                        .thenApply(found -> new Walk(v.get(space.writer).props.flatMap(wd -> wd.tree), found, owned.isPresent())));
     }
 
     /** A writing space that a walk of its holder found, by its cap. Unlike NetworkAccess.getFile, a read that fails
@@ -791,7 +805,7 @@ public class UserContext {
                     .map(n -> n.writer)
                     .collect(Collectors.toSet())
                     .containsAll(owned);
-            return (stale ? walk(space, at).thenApply(w -> {
+            return (stale ? walk(space, at, last.onlyOwned ? Optional.of(owned) : Optional.empty()).thenApply(w -> {
                         walked.set(w);
                         return w;
                     }) : Futures.of(last))
