@@ -13,6 +13,7 @@ import peergos.shared.storage.*;
 import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
+import peergos.shared.user.fs.cryptree.*;
 import peergos.shared.util.*;
 
 import java.io.Console;
@@ -69,11 +70,12 @@ public class UserCleanup {
             }
         }
 
-        Map<SigningPrivateKeyAndPublicHash, Map<String, ByteArrayWrapper>> reachableKeys = new HashMap<>();
+        // by key rather than by path, as the labels of chunks and links could match the name of another child
+        Map<SigningPrivateKeyAndPublicHash, Set<ByteArrayWrapper>> reachableKeys = new HashMap<>();
         BatWithId mirrorBat = c.getMirrorBat().join().get();
         traverseDescendants(root, "/" + c.username, (s, cap, p, fopt) -> {
-            reachableKeys.putIfAbsent(s, new HashMap<>());
-            reachableKeys.get(s).put(p, new ByteArrayWrapper(cap.getMapKey()));
+            reachableKeys.putIfAbsent(s, new HashSet<>());
+            reachableKeys.get(s).add(new ByteArrayWrapper(cap.getMapKey()));
             fopt.ifPresent(f -> {
                 RetrievedCapability rcap = f.getPointer();
                 int nBats = f.getPointer().fileAccess.bats.size();
@@ -133,7 +135,7 @@ public class UserCleanup {
                 continue;
             }
             SigningPrivateKeyAndPublicHash signer = keypair.get();
-            unreachableKeys.removeAll(reachableKeys.get(signer).values());
+            unreachableKeys.removeAll(reachableKeys.get(signer));
 
             if (! emptyKeys.isEmpty()) {
                 c.network.synchronizer.applyComplexComputation(owner, signer, (s, comm) -> {
@@ -226,8 +228,22 @@ public class UserCleanup {
                                             ChunkProcessor visitor,
                                             UserContext c) {
         visitor.apply(dir.signingPair(), dir.writableFilePointer(), path, Optional.of(dir));
+        // a big directory's children carry on in further chunks, each reachable like the first
+        AbsoluteCapability dirChunkCap = dir.getPointer().capability;
+        CryptreeNode dirChunk = dir.getPointer().fileAccess;
+        for (int i = 1; ; i++) {
+            Optional<RetrievedCapability> next = dirChunk.getNextChunk(dir.version, dirChunkCap, c.network, Optional.empty(), c.crypto.hasher).join();
+            if (next.isEmpty())
+                break;
+            dirChunkCap = next.get().capability;
+            dirChunk = next.get().fileAccess;
+            visitor.apply(dir.signingPair(), dirChunkCap, path + "[" + i + "]", Optional.empty());
+        }
         Set<FileWrapper> children = dir.getChildren(c.crypto.hasher, c.network).join();
         for (FileWrapper child : children) {
+            // a child in a writing space of its own is reached through a link in this directory's
+            if (child.isLink())
+                visitor.apply(dir.signingPair(), child.getLinkPointer().capability, path + "/" + child.getName() + " (link)", Optional.empty());
             if (! child.isDirectory()) {
                 WritableAbsoluteCapability cap = child.writableFilePointer();
                 byte[] firstChunk = cap.getMapKey();
