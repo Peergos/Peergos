@@ -3361,6 +3361,17 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                                          NetworkAccess network,
                                                                          MovedSubtree res,
                                                                          Snapshot initialVersion) {
+        return findNestedWritingSpaces(dirCap, network, res, found -> false, initialVersion);
+    }
+
+    /** The same, stopping once those found are enough */
+    public static CompletableFuture<MovedSubtree> findNestedWritingSpaces(AbsoluteCapability dirCap,
+                                                                         NetworkAccess network,
+                                                                         MovedSubtree res,
+                                                                         Predicate<MovedSubtree> enough,
+                                                                         Snapshot initialVersion) {
+        if (enough.test(res))
+            return Futures.of(res);
         return initialVersion.withWriter(dirCap.owner, dirCap.writer, network)
                 .thenCompose(version -> network.getMetadata(version.get(dirCap.writer), dirCap)
                         .thenCompose(mOpt -> {
@@ -3370,7 +3381,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                             return chunk.getDirectChildrenCapabilities(dirCap, version, network)
                                     .thenCompose(children -> Futures.reduceAll(children, res, (r, child) -> {
                                         if (child.cap.writer.equals(dirCap.writer))
-                                            return findNestedWritingSpaces(child.cap, network, r, version);
+                                            return findNestedWritingSpaces(child.cap, network, r, enough, version);
                                         r.nestedWritingSpaces.add(child.cap);
                                         r.nestedHolders.add(dirCap);
                                         return Futures.of(r);
@@ -3379,7 +3390,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                     .thenCompose(r -> chunk.getNextChunkLocation(dirCap.rBaseKey, Optional.empty(),
                                                     dirCap.getMapKey(), dirCap.bat, network.hasher)
                                             .thenCompose(next -> findNestedWritingSpaces(dirCap.withMapKey(next.left, next.right),
-                                                    network, r, version)));
+                                                    network, r, enough, version)));
                         }));
     }
 
