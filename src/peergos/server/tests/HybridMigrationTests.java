@@ -1602,4 +1602,52 @@ public class HybridMigrationTests {
         Assert.assertArrayEquals(data, read(after, home.resolve("a.bin")));
         Assert.assertFalse(after.isMovingToHybridWriters().join());
     }
+
+    /** A write grant holds a cap under the old writer, whose signer no longer writes the folder: it writes with the
+     *  signer of the space the folder is in now
+     */
+    @Test
+    public void anAppsWriteGrantWritesAfterTheMove() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String password = generatePassword();
+        UserContext owner = login(generateUsername(random), password);
+        Path notes = PathUtil.get(owner.username).resolve("notes");
+        mkdir(owner, notes.getParent(), "notes");
+        GrantInfo grant = App.init(owner, "notes").join()
+                .addGrant(owner.getByPath(notes).join().get(), "/" + owner.username + "/notes", true, true).join();
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        UserContext after = login(owner.username, password);
+        Assert.assertFalse(after.isMovingToHybridWriters().join());
+        byte[] data = "written after the move".getBytes();
+        Assert.assertTrue(App.init(after, "notes").join().writeGranted(grant.grantId, "a.txt", data).join());
+        Assert.assertArrayEquals(data, read(login(owner.username, password), notes.resolve("a.txt")));
+    }
+
+    /** A read that fails while finding where a write grant's folder has moved to leaves the grant stale, as a read
+     *  of the folder itself that fails does
+     */
+    @Test
+    public void anAppsWriteGrantThatCantBeFollowedIsStale() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String password = generatePassword();
+        UserContext owner = login(generateUsername(random), password);
+        Path notes = PathUtil.get(owner.username).resolve("notes");
+        mkdir(owner, notes.getParent(), "notes");
+        PublicKeyHash oldHome = writer(owner, notes.getParent());
+        GrantInfo grant = App.init(owner, "notes").join()
+                .addGrant(owner.getByPath(notes).join().get(), "/" + owner.username + "/notes", true, true).join();
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        Assert.assertFalse(login(owner.username, password).isMovingToHybridWriters().join());
+        NetworkAccess unreadable = device(WORKS,
+                (call, a) -> call.startsWith("getPointer") && Arrays.asList(a).contains(oldHome) ? "Read failed" : null,
+                WORKS);
+        App app = App.init(ensureSignedUp(owner.username, password, unreadable, crypto), "notes").join();
+        try {
+            app.writeGranted(grant.grantId, "a.txt", "written".getBytes()).join();
+            Assert.fail("A write through a grant whose folder couldn't be read");
+        } catch (CompletionException expected) {}
+        Assert.assertTrue(app.isGrantStale(grant.grantId));
+    }
 }
