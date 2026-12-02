@@ -743,7 +743,7 @@ public class UserContext {
                                             .thenCompose(v -> network.uploadChunk(v, c, rewritten, owner, oldCap.getMapKey(), newSigner, tid))
                                             .thenCompose(v -> from.isPresent() ?
                                                     pointHolderAt(from.get(), newCap, space.getFileProperties(), v, c)
-                                                            .thenCompose(v2 -> nameRetired(parent, oldSigner, newSigner.publicKeyHash, v2, c, tid)) :
+                                                            .thenCompose(v2 -> ownByItsSuccessor(parent, oldSigner, newSigner, v2, c, tid)) :
                                                     Futures.of(v))
                                             // while we hold the old signer, which is what can disown them
                                             .thenCompose(v -> reparentNestedWritingSpaces(nested, owner, oldSigner, newSigner, tid, v, c))
@@ -854,21 +854,23 @@ public class UserContext {
         return Futures.of(left);
     }
 
-    /** Record, in the data of the writer that owns them both, which writer a nested space left behind when it moved.
-     *  Taking the space's writer away, as a revoke of write access does, then takes that one away too: those the
-     *  space was shared with hold its key, and with it could go on writing what old caps to the space lead to.
+    /** Hand the writer a nested space left behind from the space's holder to the writer the space moved to. It then
+     *  goes wherever that writer is moved, and is taken away with it, as by a revoke of write access: those the space
+     *  was shared with hold its key, and with it could go on writing what old caps to the space lead to.
      */
-    private CompletableFuture<Snapshot> nameRetired(SigningPrivateKeyAndPublicHash parent,
-                                                    SigningPrivateKeyAndPublicHash retired,
-                                                    PublicKeyHash movedTo,
-                                                    Snapshot in,
-                                                    Committer c,
-                                                    TransactionId tid) {
+    private CompletableFuture<Snapshot> ownByItsSuccessor(SigningPrivateKeyAndPublicHash parent,
+                                                         SigningPrivateKeyAndPublicHash retired,
+                                                         SigningPrivateKeyAndPublicHash successor,
+                                                         Snapshot in,
+                                                         Committer c,
+                                                         TransactionId tid) {
         PublicKeyHash owner = signer.publicKeyHash;
-        CommittedWriterData current = in.get(parent);
-        return OwnerProof.build(retired, parent.publicKeyHash)
-                .thenCompose(proof -> c.commit(owner, parent, current.props.get().addNamedKey(WriterData.retiredName(movedTo), proof), current, tid))
-                .thenApply(in::mergeAndOverwriteWith);
+        CommittedWriterData current = in.get(successor);
+        return OwnerProof.build(retired, successor.publicKeyHash)
+                .thenCompose(proof -> current.props.get().addOwnedKeyAndCommit(owner, successor, proof,
+                        current.hash, current.sequence, network, c, tid))
+                .thenApply(in::mergeAndOverwriteWith)
+                .thenCompose(v -> CryptreeNode.deAuthoriseSigner(owner, parent, retired.publicKeyHash, network, v, c));
     }
 
     /** Replace an old writer's champ with links, under its old keys, to where its space's root, and the given

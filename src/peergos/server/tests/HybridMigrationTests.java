@@ -1379,6 +1379,7 @@ public class HybridMigrationTests {
         final PublicKeyHash id = old.owner.signer.publicKeyHash, oldHome = writer(old.owner, old.home), newHome, newTeam;
         final SigningPrivateKeyAndPublicHash retiredKey =
                 login(old.friend.username, old.friendPassword).getByPath(old.team).join().get().signingPair();
+        final FileRef toTeamFile = OldAccount.ref(old.owner, old.team.resolve("t.bin"));
         final UserContext owner;
 
         MovedAccount() {
@@ -1388,10 +1389,11 @@ public class HybridMigrationTests {
             newHome = writer(owner, old.home);
             newTeam = writer(owner, old.team);
             Assert.assertEquals(Optional.of(newTeam), writerData(id, old.oldTeam).successor);
-            // both where the owner can take them away, and the home's writer says which the folder left behind
-            Assert.assertTrue(owned(id, newHome).containsAll(Arrays.asList(old.oldTeam, newTeam)));
+            // the writer the folder left behind is owned by the one it moved to, so goes wherever that one does
+            Assert.assertTrue(owned(id, newHome).contains(newTeam));
+            Assert.assertFalse(owned(id, newHome).contains(old.oldTeam));
+            Assert.assertTrue(owned(id, newTeam).contains(old.oldTeam));
             Assert.assertTrue(owned(id, oldHome).isEmpty());
-            Assert.assertEquals(old.oldTeam, writerData(id, newHome).namedOwnedKeys.get(WriterData.retiredName(newTeam)).ownedKey);
             Assert.assertTrue(writes(id, retiredKey));
         }
     }
@@ -1418,7 +1420,6 @@ public class HybridMigrationTests {
                 writes(moved.id, moved.retiredKey, wd -> withSuccessor(wd, Optional.of(moved.id))));
         Set<PublicKeyHash> left = owned(moved.id, moved.newHome);
         Assert.assertFalse(left.contains(old.oldTeam) || left.contains(moved.newTeam));
-        Assert.assertTrue(writerData(moved.id, moved.newHome).namedOwnedKeys.isEmpty());
         old.assertAllReadable(revoked);
         UserContext otherNow = login(other.username, otherPassword);
         Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")), read(otherNow, old.team.resolve("t.bin")));
@@ -1455,11 +1456,11 @@ public class HybridMigrationTests {
         Assert.assertArrayEquals(written, read(login(old.friend.username, old.friendPassword), legacy.resolve("still-ours.bin")));
     }
 
-    /** Moving a moved folder into another writing space, keeping who it is shared with, takes its retired writer
-     *  away: nothing holds the key that could put it under its new owner
+    /** Moving a moved folder into another writing space, keeping who it is shared with, keeps its retired writer,
+     *  which goes with the writer the folder moved to
      */
     @Test
-    public void movingAMovedFolderTakesAwayItsRetiredWriter() {
+    public void movingAMovedFolderKeepsItsRetiredWriter() {
         MovedAccount moved = new MovedAccount();
         SmallAccount old = moved.old;
         Path target = old.home.resolve("target");
@@ -1469,12 +1470,17 @@ public class HybridMigrationTests {
         owner.getByPath(old.team).join().get().moveTo(owner.getByPath(target).join().get(),
                 owner.getByPath(old.home).join().get(), old.team, "team", owner, () -> Futures.of(true)).join();
 
-        Assert.assertTrue("The retired writer of a folder moved elsewhere is still written", comesToBeRefused(moved.id, moved.retiredKey));
         UserContext after = login(old.owner.username, old.password);
-        Assert.assertTrue(writerData(moved.id, writer(after, old.home)).namedOwnedKeys.isEmpty());
+        Assert.assertEquals(moved.newTeam, writer(after, target.resolve("team")));
+        Assert.assertTrue(owned(moved.id, writer(after, target)).contains(moved.newTeam));
+        Assert.assertTrue(owned(moved.id, moved.newTeam).contains(old.oldTeam));
+        Assert.assertFalse(owned(moved.id, writer(after, old.home)).contains(old.oldTeam));
+        Assert.assertTrue(writes(moved.id, moved.retiredKey));
         Path there = target.resolve("team").resolve("t.bin");
         Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")), read(after, there));
         Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")), read(login(old.friend.username, old.friendPassword), there));
+        Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")),
+                readFile(after, after.network.getFile(moved.toTeamFile.cap, old.owner.username).join().get()));
     }
 
     /** So does deleting it */
@@ -1490,26 +1496,41 @@ public class HybridMigrationTests {
         Assert.assertTrue(after.getByPath(old.team).join().isEmpty());
         Set<PublicKeyHash> left = owned(moved.id, writer(after, old.home));
         Assert.assertFalse(left.contains(old.oldTeam) || left.contains(moved.newTeam));
-        Assert.assertTrue(writerData(moved.id, writer(after, old.home)).namedOwnedKeys.isEmpty());
     }
 
-    /** Taking away a retired writer on its own, as clearing unreachable writers does, takes away the name that
-     *  records it, which would keep it owned
+    /** Sharing for writing the folder that holds a moved writing space gives the folder a writer of its own, which
+     *  the space goes under, and the writer the space left behind goes with it: caps to the space from before the move
+     *  still read
      */
     @Test
-    public void takingAwayARetiredWriterAloneTakesAwayItsName() {
-        MovedAccount moved = new MovedAccount();
-        UserContext owner = login(moved.old.owner.username, moved.old.password);
-        SigningPrivateKeyAndPublicHash home = owner.getUserRoot().join().signingPair();
-        Assert.assertEquals(moved.newHome, home.publicKeyHash);
-        owner.network.synchronizer.applyComplexUpdate(moved.id, home, (s, c) -> IpfsTransaction.call(moved.id,
-                tid -> s.get(home).props.get().removeOwnedKey(moved.id, home, moved.old.oldTeam, owner.network.dhtClient, crypto.hasher)
-                        .thenCompose(wd -> c.commit(moved.id, home, wd, s.get(home), tid)), owner.network.dhtClient)).join();
+    public void aRetiredWriterStaysWithItsSpaceWhenItsHolderBecomesASpace() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String password = generatePassword(), friendPassword = generatePassword();
+        UserContext owner = login(generateUsername(random), password);
+        UserContext friend = login(generateUsername(random), friendPassword);
+        friendBetweenGroups(Arrays.asList(owner), Arrays.asList(friend));
+        Path home = PathUtil.get(owner.username), outer = home.resolve("outer"), inner = outer.resolve("inner");
+        mkdir(owner, home, "outer");
+        mkdir(owner, outer, "inner");
+        owner.shareWriteAccessWith(inner, Collections.singleton(friend.username)).join();
+        byte[] data = upload(owner, inner, "i.bin", 1000);
+        FileRef toInnerFile = OldAccount.ref(owner, inner.resolve("i.bin"));
+        PublicKeyHash id = owner.signer.publicKeyHash, oldInner = writer(owner, inner);
 
-        Assert.assertTrue(writerData(moved.id, moved.newHome).namedOwnedKeys.isEmpty());
-        Set<PublicKeyHash> left = owned(moved.id, moved.newHome);
-        Assert.assertFalse(left.contains(moved.old.oldTeam));
-        Assert.assertTrue(left.contains(moved.newTeam));
-        Assert.assertTrue("A write to the retired writer was accepted", comesToBeRefused(moved.id, moved.retiredKey));
+        SigningKeyPair.HYBRID_WRITERS = true;
+        UserContext moved = login(owner.username, password);
+        PublicKeyHash newInner = writer(moved, inner);
+        Assert.assertNotEquals(oldInner, newInner);
+        Assert.assertTrue(owned(id, newInner).contains(oldInner));
+
+        moved.shareWriteAccessWith(outer, Collections.singleton(friend.username)).join();
+        UserContext after = login(owner.username, password);
+        PublicKeyHash outerWriter = writer(after, outer);
+        Assert.assertNotEquals(writer(after, home), outerWriter);
+        Assert.assertEquals(newInner, writer(after, inner));
+        Assert.assertTrue(owned(id, outerWriter).contains(newInner));
+        Assert.assertTrue(owned(id, newInner).contains(oldInner));
+        service.gc.collect(x -> Futures.of(true));
+        Assert.assertArrayEquals(data, readFile(after, after.network.getFile(toInnerFile.cap, owner.username).join().get()));
     }
 }
