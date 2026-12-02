@@ -196,7 +196,7 @@ public abstract class StaticHandler implements HttpHandler
                         " " + this.host +
                         (isSubdomain ? " 'unsafe-inline' https://" + reqHost : "") + // calendar, editor, todoboard, pdfviewer
                         ";" +
-                        (isSubdomain ? "sandbox allow-same-origin allow-scripts allow-forms allow-modals;" : "") +
+                        (isSubdomain ? "sandbox allow-same-origin allow-scripts allow-forms allow-modals;form-action 'self';" : "") +
                         "frame-src 'self' " + frameDomains.stream().collect(Collectors.joining(" ")) + " " + (isSubdomain ? "" : this.host.wildcard()) + ";" +
                         "frame-ancestors 'self' " + this.host + ";" +
                         // peergos-drop: is served by the flatpak desktop app itself, for files dragged in from outside
