@@ -742,9 +742,9 @@ public class UserContext {
                                             .thenApply(v0::mergeAndOverwriteWith)
                                             .thenCompose(v -> network.uploadChunk(v, c, rewritten, owner, oldCap.getMapKey(), newSigner, tid))
                                             .thenCompose(v -> from.isPresent() ?
-                                                    pointHolderAt(from.get(), newCap, space.getFileProperties(), v, c)
-                                                            .thenCompose(v2 -> ownByItsSuccessor(parent, oldSigner, newSigner, v2, c, tid)) :
+                                                    pointHolderAt(from.get(), newCap, space.getFileProperties(), v, c) :
                                                     Futures.of(v))
+                                            .thenCompose(v -> ownByItsSuccessor(parent, oldSigner, newSigner, v, c, tid))
                                             // while we hold the old signer, which is what can disown them
                                             .thenCompose(v -> reparentNestedWritingSpaces(nested, owner, oldSigner, newSigner, tid, v, c))
                                             // the old writer last, from the version the new one took
@@ -854,9 +854,10 @@ public class UserContext {
         return Futures.of(left);
     }
 
-    /** Hand the writer a nested space left behind from the space's holder to the writer the space moved to. It then
-     *  goes wherever that writer is moved, and is taken away with it, as by a revoke of write access: those the space
-     *  was shared with hold its key, and with it could go on writing what old caps to the space lead to.
+    /** Hand the writer a space left behind from the space's holder to the writer the space moved to. It then goes
+     *  wherever that writer is moved, and is taken away with it, as by a revoke of write access: those the space was
+     *  shared with hold its key, and with it could go on writing what old caps to the space lead to. For the home, the
+     *  identity keeps owning only the home's writer, which is the one key a legacy account's password change re-owns.
      */
     private CompletableFuture<Snapshot> ownByItsSuccessor(SigningPrivateKeyAndPublicHash parent,
                                                          SigningPrivateKeyAndPublicHash retired,

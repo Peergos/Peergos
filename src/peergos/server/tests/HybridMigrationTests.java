@@ -1533,4 +1533,34 @@ public class HybridMigrationTests {
         service.gc.collect(x -> Futures.of(true));
         Assert.assertArrayEquals(data, readFile(after, after.network.getFile(toInnerFile.cap, owner.username).join().get()));
     }
+
+    /** A legacy account's password change gives it a new identity, which takes over each key the old one owns, and
+     *  only the home's key is at hand. After the move to hybrid writers the identity owns only the home's new writer,
+     *  which owns the one it left behind, so the change works
+     */
+    @Test
+    public void aLegacyAccountChangesItsPasswordOnceItsHomeHasMoved() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String username = generateUsername(random), password = generatePassword(), newPassword = generatePassword();
+        UserContext legacy = UserContext.signUpGeneral(username, password, "", Optional.empty(), id -> {}, Optional.empty(),
+                java.time.LocalDate.now().plusMonths(2), network.clear(), crypto, SecretGenerationAlgorithm.getLegacy(crypto.random), x -> {}).join();
+        Path home = PathUtil.get(username);
+        byte[] data = upload(legacy, home, "a.bin", 1500);
+        PublicKeyHash oldHome = writer(legacy, home);
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        UserContext moved = login(username, password);
+        Assert.assertFalse(moved.hasEd25519Home().join());
+        Assert.assertFalse(moved.isMovingToHybridWriters().join());
+        PublicKeyHash id = moved.signer.publicKeyHash, newHome = writer(moved, home);
+        Assert.assertTrue(owned(id, id).contains(newHome));
+        Assert.assertFalse(owned(id, id).contains(oldHome));
+        Assert.assertTrue(owned(id, newHome).contains(oldHome));
+
+        moved.changePassword(password, newPassword, UserTests::noMfa).join();
+        UserContext after = login(username, newPassword);
+        Assert.assertNotEquals(id, after.signer.publicKeyHash);
+        Assert.assertArrayEquals(data, read(after, home.resolve("a.bin")));
+        Assert.assertFalse(after.isMovingToHybridWriters().join());
+    }
 }
