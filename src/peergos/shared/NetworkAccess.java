@@ -475,6 +475,13 @@ public class NetworkAccess {
     public CompletableFuture<Pair<List<RetrievedCapability>, List<AbsoluteCapability>>> retrieveAllMetadataSingleWriter(
             List<AbsoluteCapability> links,
             Snapshot current) {
+        return retrieveAllMetadataSingleWriter(links, current, MAX_SUCCESSORS);
+    }
+
+    private CompletableFuture<Pair<List<RetrievedCapability>, List<AbsoluteCapability>>> retrieveAllMetadataSingleWriter(
+            List<AbsoluteCapability> links,
+            Snapshot current,
+            int successors) {
         if (links.isEmpty())
             return Futures.of(new Pair<>(Collections.emptyList(), Collections.emptyList()));
         PublicKeyHash owner = links.get(0).owner;
@@ -546,8 +553,41 @@ public class NetworkAccess {
                                                                             .map(e -> e.b())
                                                                             .collect(Collectors.toList())));
                                                 }));
+                            }).thenCompose(res -> {
+                                Optional<PublicKeyHash> next = successor(v.get(writer), successors);
+                                if (res.right.isEmpty() || next.isEmpty())
+                                    return Futures.of(res);
+                                return current.withWriter(owner, next.get(), this).thenCompose(withNext -> ! hasTree(withNext, next.get()) ?
+                                        Futures.of(res) :
+                                        retrieveAllMetadataSingleWriter(res.right.stream()
+                                                .map(c -> c.withWriter(next.get()))
+                                                .collect(Collectors.toList()), withNext, successors - 1)
+                                                .thenApply(moved -> new Pair<>(
+                                                        Stream.concat(res.left.stream(), moved.left.stream()).collect(Collectors.toList()),
+                                                        // as they were asked for
+                                                        moved.right.stream().map(c -> c.withWriter(writer)).collect(Collectors.toList()))));
                             });
                 });
+    }
+
+    /** How many moves of a writing space a cap is followed through. A limit, as a writer's key holder could name any
+     *  writer its successor, including one that leads back to it
+     */
+    private static final int MAX_SUCCESSORS = 3;
+
+    /** Where a writer's writing space has moved to, if it has. A move keeps each node's map key, BAT and keys, so a cap
+     *  that misses under the old writer is good under the new one. Only the old writer's key can sign this, which
+     *  could as well put anything in the old writer's own tree.
+     */
+    private static Optional<PublicKeyHash> successor(CommittedWriterData writer, int remaining) {
+        return remaining <= 0 ? Optional.empty() : writer.props.flatMap(wd -> wd.successor);
+    }
+
+    /** Whether there is anything to look in under a writer: a successor that was never written to, or is gone, isn't
+     *  followed, and what was looked for stays missing rather than the lookup failing
+     */
+    private static boolean hasTree(Snapshot version, PublicKeyHash writer) {
+        return version.contains(writer) && version.get(writer).props.flatMap(wd -> wd.tree).isPresent();
     }
 
     public CompletableFuture<Set<FileWrapper>> retrieveAll(List<EntryPoint> entries) {
@@ -619,11 +659,26 @@ public class NetworkAccess {
                                                             AbsoluteCapability cap,
                                                             Optional<SigningPrivateKeyAndPublicHash> entryWriter,
                                                             String ownerName) {
+        return getFile(version, cap, entryWriter, ownerName, MAX_SUCCESSORS);
+    }
+
+    private CompletableFuture<Optional<FileWrapper>> getFile(Snapshot version,
+                                                             AbsoluteCapability cap,
+                                                             Optional<SigningPrivateKeyAndPublicHash> entryWriter,
+                                                             String ownerName,
+                                                             int successors) {
         return version.withWriter(cap.owner, cap.writer, this)
                 .thenCompose(v -> getMetadata(v.get(cap.writer), cap)
                 .thenCompose(faOpt -> {
-                    if (! faOpt.isPresent())
-                        return Futures.of(Optional.empty());
+                    if (! faOpt.isPresent()) {
+                        Optional<PublicKeyHash> next = successor(v.get(cap.writer), successors);
+                        // a signer the caller brought is the old writer's, which can't write where the space now is
+                        if (next.isEmpty() || entryWriter.isPresent())
+                            return Futures.of(Optional.empty());
+                        return v.withWriter(cap.owner, next.get(), this).thenCompose(withNext -> ! hasTree(withNext, next.get()) ?
+                                Futures.of(Optional.empty()) :
+                                getFile(withNext, cap.withWriter(next.get()), entryWriter, ownerName, successors - 1));
+                    }
                     CryptreeNode fa = faOpt.get();
                     RetrievedCapability rc = new RetrievedCapability(cap, fa);
                     try {

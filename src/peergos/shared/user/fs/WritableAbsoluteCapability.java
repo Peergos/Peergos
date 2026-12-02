@@ -48,6 +48,11 @@ public class WritableAbsoluteCapability extends AbsoluteCapability {
         return new WritableAbsoluteCapability(owner, writer, getMapKey(), bat, rBaseKey, wBaseKey.get());
     }
 
+    @Override
+    public WritableAbsoluteCapability withWriter(PublicKeyHash writer) {
+        return withSigner(writer);
+    }
+
     public WritableAbsoluteCapability withSigner(PublicKeyHash newSigner) {
         return new WritableAbsoluteCapability(owner, newSigner, getMapKey(), bat, rBaseKey, wBaseKey.get());
     }

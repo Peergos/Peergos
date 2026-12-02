@@ -33,6 +33,7 @@ import java.nio.file.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 import java.util.function.*;
 import java.util.stream.*;
 
@@ -463,8 +464,9 @@ public class UserContext {
         });
     }
 
-    /** The file a social post refers to. Its cap names a writer, which stops resolving once the file's owner moves
-     *  to hybrid writers, but the file is still at its path.
+    /** The file a social post refers to. Its cap still resolves once the file's writing space has moved to a hybrid
+     *  writer, through the successor the old writer names, but not once the file has moved elsewhere, where its path
+     *  may still find it.
      */
     @JsMethod
     public CompletableFuture<Optional<FileWrapper>> getFile(peergos.shared.display.FileRef ref) {
@@ -507,7 +509,14 @@ public class UserContext {
                         .filter(d -> d.isDirectory() && ! d.isLink() && d.writer().equals(home.writer()))
                         .map(FileWrapper::writableFilePointer)
                         .collect(Collectors.toList()))
-                .thenCompose(sharingDirs -> switchSpace(home, signer, Optional.empty(), sharingDirs, Collections.emptyMap())))
+                // the spaces in it that its writer owns go with it, so are looked for before the move, if there are any
+                .thenCompose(sharingDirs -> home.version.withWriter(signer.publicKeyHash, home.writer(), network)
+                        .thenCompose(v -> v.get(home.writer()).props.get().directOwnedKeys(signer.publicKeyHash, network.dhtClient, crypto.hasher)
+                                .thenCompose(owned -> owned.isEmpty() ?
+                                        Futures.of(new Walk(Optional.empty(), new FileWrapper.MovedSubtree())) :
+                                        walk(home.getPointer().capability, v)))
+                        .thenCompose(walk -> switchSpace(home, signer, Optional.empty(), sharingDirs,
+                                new AtomicReference<>(walk), Collections.emptyMap()))))
                 .thenApply(x -> true);
     }
 
@@ -566,39 +575,72 @@ public class UserContext {
      *  spaces that are hybrid already
      */
     private CompletableFuture<Boolean> switchNestedSpaces(FileWrapper space, Map<PublicKeyHash, Long> quotas) {
-        return FileWrapper.findNestedWritingSpaces(space.getPointer().capability, network, new FileWrapper.MovedSubtree(), space.version)
-                .thenCompose(found -> Futures.reduceAll(IntStream.range(0, found.nestedWritingSpaces.size())
-                                .mapToObj(i -> new NestedSpace(found.nestedWritingSpaces.get(i), found.nestedHolders.get(i), space.signingPair()))
-                                .collect(Collectors.toList()), true,
-                        (b, n) -> getSpace(n.cap).thenCompose(nested -> {
-                            if (nested.isEmpty() || ! nested.get().isWritable())
-                                return Futures.of(b);
-                            if (! n.cap.writer.isIdentity())
-                                return switchNestedSpaces(nested.get(), quotas);
-                            return switchSpace(nested.get(), n.holderSigner, Optional.of(n), Collections.emptyList(), quotas)
-                                    .thenCompose(this::getSpace)
-                                    .thenCompose(moved -> switchNestedSpaces(moved.orElseThrow(() ->
-                                            new IllegalStateException("Couldn't read a writing space after moving it")), quotas));
-                        }),
-                        (a, b) -> a && b));
+        return walk(space.getPointer().capability, space.version)
+                .thenCompose(walk -> switchNestedSpaces(space, walk.found, quotas));
     }
 
-    /** A writing space by its cap. Unlike NetworkAccess.getFile, a read that fails is an error, so that only a space
-     *  that is gone is empty, and one we couldn't read is left for the next login to move
+    private CompletableFuture<Boolean> switchNestedSpaces(FileWrapper space,
+                                                         FileWrapper.MovedSubtree found,
+                                                         Map<PublicKeyHash, Long> quotas) {
+        return Futures.reduceAll(IntStream.range(0, found.nestedWritingSpaces.size())
+                        .mapToObj(i -> new NestedSpace(found.nestedWritingSpaces.get(i), found.nestedHolders.get(i), space.signingPair()))
+                        .collect(Collectors.toList()), true,
+                (b, n) -> getSpace(n.cap).thenCompose(nested -> {
+                    if (nested.isEmpty() || ! nested.get().isWritable())
+                        return Futures.of(b);
+                    if (! n.cap.writer.isIdentity())
+                        return switchNestedSpaces(nested.get(), quotas);
+                    // walked once, before it moves, as the move takes along the spaces in it that its writer owns
+                    return Futures.asyncExceptionally(() -> walk(n.cap, nested.get().version).thenApply(Optional::of),
+                            t -> leftIfInvalid(n.cap.writer, t, Optional.<Walk>empty())).thenCompose(walk -> {
+                        if (walk.isEmpty())
+                            return Futures.of(b);
+                        AtomicReference<Walk> walked = new AtomicReference<>(walk.get());
+                        return switchSpace(nested.get(), n.holderSigner, Optional.of(n), Collections.emptyList(), walked, quotas)
+                                .thenCompose(this::getSpace)
+                                .thenCompose(moved -> switchNestedSpaces(moved.orElseThrow(() ->
+                                        new IllegalStateException("Couldn't read a writing space after moving it")), walked.get().found, quotas));
+                    });
+                }),
+                (a, b) -> a && b);
+    }
+
+    /** The writing spaces nested in a space, as a walk of its tree found them */
+    private static class Walk {
+        final Optional<Multihash> tree;
+        final FileWrapper.MovedSubtree found;
+
+        Walk(Optional<Multihash> tree, FileWrapper.MovedSubtree found) {
+            this.tree = tree;
+            this.found = found;
+        }
+    }
+
+    private CompletableFuture<Walk> walk(AbsoluteCapability space, Snapshot at) {
+        return at.withWriter(space.owner, space.writer, network)
+                .thenCompose(v -> FileWrapper.findNestedWritingSpaces(space, network, new FileWrapper.MovedSubtree(), v)
+                        .thenApply(found -> new Walk(v.get(space.writer).props.flatMap(wd -> wd.tree), found)));
+    }
+
+    /** A writing space that a walk of its holder found, by its cap. Unlike NetworkAccess.getFile, a read that fails
+     *  is an error, and so is a pointer that isn't there, which a cache answering for a server it couldn't reach can
+     *  return: either way the space is left for the next login to move, whose walk doesn't find one deleted since.
+     *  Empty if its root isn't there or doesn't decrypt.
      */
     private CompletableFuture<Optional<FileWrapper>> getSpace(AbsoluteCapability cap) {
         return network.synchronizer.readOnlyValue(cap.owner, cap.writer)
                 .thenCompose(version -> ! version.contains(cap.writer) ?
-                        Futures.of(Optional.<FileWrapper>empty()) :
+                        Futures.<Optional<FileWrapper>>errored(new IllegalStateException("Couldn't read the pointer of the writing space of " + cap.writer)) :
                         network.getFile(version, cap, Optional.empty(), username));
     }
 
     /** Move a writing space to a new hybrid writer in one atomic commit to the writers involved: the new writer is
      *  owned by the given one and takes the old writer's champ, the space's root is rewritten with its new signer
      *  link, its holder points at it, and the old writer's champ is replaced by a link to it in place of its root
-     *  (and of any of the given directories in it). Old caps to the space still lead to it. The old writer's update
-     *  is from the version the new writer was built from, so a concurrent write to it makes the commit fail and
-     *  the move is tried again, rather than losing the write. A space that has moved already is left alone.
+     *  (and of any of the given directories in it), and the spaces the old writer owned become the new one's.
+     *  Old caps to the space still lead to it. The old writer's updates follow from the version the new writer was
+     *  built from, so a concurrent write to it makes the commit fail and the move is tried again, rather than losing
+     *  the write. A space that has moved already is left alone.
      *
      * @return the new cap of the space
      */
@@ -606,6 +648,7 @@ public class UserContext {
                                                                       SigningPrivateKeyAndPublicHash parent,
                                                                       Optional<NestedSpace> from,
                                                                       List<WritableAbsoluteCapability> alsoLinked,
+                                                                      AtomicReference<Walk> walked,
                                                                       Map<PublicKeyHash, Long> quotas) {
         PublicKeyHash owner = signer.publicKeyHash;
         // The new writer is created in a commit of its own first, once for all the attempts. A server without bulk
@@ -618,7 +661,7 @@ public class UserContext {
                     SigningPrivateKeyAndPublicHash newSigner = made.right.left;
                     CommittedWriterData empty = made.right.right;
                     return Futures.asyncExceptionally(
-                            () -> switchSpace(space, parent, newSigner, empty, from, alsoLinked, 5)
+                            () -> switchSpace(space, parent, newSigner, empty, from, alsoLinked, walked, 5)
                                     .thenCompose(newCap -> newCap.writer.equals(newSigner.publicKeyHash) ?
                                             Futures.of(newCap) :
                                             removeUnusedWriter(parent, newSigner, empty, 3).thenApply(x -> newCap)),
@@ -665,6 +708,7 @@ public class UserContext {
                                                                       CommittedWriterData empty,
                                                                       Optional<NestedSpace> from,
                                                                       List<WritableAbsoluteCapability> alsoLinked,
+                                                                      AtomicReference<Walk> walked,
                                                                       int attempts) {
         PublicKeyHash owner = signer.publicKeyHash;
         WritableAbsoluteCapability oldCap = space.writableFilePointer();
@@ -683,7 +727,7 @@ public class UserContext {
                             return root.getDirectChildrenCapabilities(oldCap, v0, network)
                                     .thenApply(children -> new Pair<>(new Snapshot(parent.publicKeyHash, v0.get(parent.publicKeyHash)),
                                             (WritableAbsoluteCapability) children.iterator().next().cap));
-                        return IpfsTransaction.call(owner, tid -> {
+                        return ownedSpaces(oldCap, oldSigner, walked, v0).thenCompose(nested -> IpfsTransaction.call(owner, tid -> {
                                     WritableAbsoluteCapability newCap = oldCap.withSigner(newSigner.publicKeyHash);
                                     // the cryptree is a content addressed champ, and nodes in one writing space name
                                     // their children without a writer, so the new writer takes the old one's as it is
@@ -700,12 +744,15 @@ public class UserContext {
                                             .thenCompose(v -> from.isPresent() ?
                                                     pointHolderAt(from.get(), newCap, space.getFileProperties(), v, c) :
                                                     Futures.of(v))
+                                            .thenCompose(v -> ownByItsSuccessor(parent, oldSigner, newSigner, v, c, tid))
+                                            // while we hold the old signer, which is what can disown them
+                                            .thenCompose(v -> reparentNestedWritingSpaces(nested, owner, oldSigner, newSigner, tid, v, c))
                                             // the old writer last, from the version the new one took
-                                            .thenCompose(v -> retireInPlace(oldSigner, oldVersion, oldCap, newCap,
+                                            .thenCompose(v -> retireInPlace(oldSigner, v.get(oldSigner), oldCap, newCap,
                                                     from.map(f -> f.holderSigner.publicKeyHash), alsoLinked, v, c, tid))
                                             // later steps change the other writers, so the lock keeps only its own
                                             .thenApply(v -> new Pair<>(new Snapshot(parent.publicKeyHash, v.get(parent.publicKeyHash)), newCap));
-                                }, network.dhtClient);
+                                }, network.dhtClient));
                     });
                 }))
                 .thenApply(p -> p.right);
@@ -719,8 +766,112 @@ public class UserContext {
                                 return Futures.errored(t);
                             // the old writer moved under us, so start again from where it is now
                             LOG.log(Level.INFO, "Retrying the move of " + oldCap.writer + " to a hybrid writer", t);
-                            return switchSpace(space, parent, newSigner, empty, from, alsoLinked, attempts - 1);
+                            return switchSpace(space, parent, newSigner, empty, from, alsoLinked, walked, attempts - 1);
                         });
+    }
+
+    /** The writing spaces directly inside a space whose writer owns them. They go with the space to its new writer:
+     *  a revoke takes a key away from the writer its holder is under, and would leave it owned, and so still able to
+     *  write, under the old one, whose signer nothing holds once it is retired. They are found by a walk of the space
+     *  made before the move, outside the old writer's commit, which is made again at the version the move is built
+     *  from only if that version's tree differs and its writer owns one the walk didn't find, e.g. one made since.
+     *  A read that couldn't fetch a space fails the move, to be tried again, as a space left behind stays there.
+     */
+    private CompletableFuture<List<AbsoluteCapability>> ownedSpaces(WritableAbsoluteCapability space,
+                                                                   SigningPrivateKeyAndPublicHash spaceSigner,
+                                                                   AtomicReference<Walk> walked,
+                                                                   Snapshot at) {
+        PublicKeyHash owner = space.owner;
+        WriterData current = at.get(spaceSigner).props.get();
+        return current.directOwnedKeys(owner, network.dhtClient, crypto.hasher).thenCompose(owned -> {
+            if (owned.isEmpty())
+                return Futures.of(Collections.<AbsoluteCapability>emptyList());
+            Walk last = walked.get();
+            boolean stale = ! last.tree.equals(current.tree) && ! last.found.nestedWritingSpaces.stream()
+                    .map(n -> n.writer)
+                    .collect(Collectors.toSet())
+                    .containsAll(owned);
+            return (stale ? walk(space, at).thenApply(w -> {
+                        walked.set(w);
+                        return w;
+                    }) : Futures.of(last))
+                    .thenCompose(walk -> Futures.reduceAll(walk.found.nestedWritingSpaces.stream()
+                                    .filter(n -> owned.contains(n.writer) && n.wBaseKey.isPresent())
+                                    .collect(Collectors.toList()), new ArrayList<AbsoluteCapability>(),
+                            (res, n) -> movesWithItsHolder(n, spaceSigner, at).thenApply(moves -> {
+                                if (moves)
+                                    res.add(n);
+                                else
+                                    LOG.warning("Leaving the writing space of " + n.writer + " under the old writer of the one it is in");
+                                return res;
+                            }),
+                            (x, y) -> y));
+        });
+    }
+
+    /** Whether a nested writing space's root has what re-owning it needs: a link to its parent, and its own signer.
+     *  With no signer in its root it would be rewritten under ours. Those who can write the space can write its root
+     *  without these, or write one that isn't valid at all, which leaves it where it is rather than stopping the
+     *  space around it moving, as does deleting its root. As the space is linked in the tree and owned, a pointer that
+     *  isn't there is a read that failed, e.g. one a cache answered for a server it couldn't reach, so it fails the
+     *  move.
+     */
+    private CompletableFuture<Boolean> movesWithItsHolder(AbsoluteCapability cap, SigningPrivateKeyAndPublicHash holder, Snapshot at) {
+        return Futures.asyncExceptionally(() -> at.withWriter(cap.owner, cap.writer, network)
+                        .thenCompose(v -> ! v.contains(cap.writer) ?
+                                Futures.<Optional<CryptreeNode>>errored(new IllegalStateException("Couldn't read the pointer of the writing space of " + cap.writer)) :
+                                network.getMetadata(v.get(cap.writer), cap))
+                        .thenApply(root -> {
+                            if (root.isEmpty())
+                                return false;
+                            try {
+                                return root.get().getParentCapability(cap.rBaseKey).isPresent() &&
+                                        root.get().getSigner(cap.rBaseKey, cap.wBaseKey.get(), Optional.of(holder)).publicKeyHash.equals(cap.writer);
+                            } catch (RuntimeException broken) {
+                                return false;
+                            }
+                        }),
+                t -> leftIfInvalid(cap.writer, t, false));
+    }
+
+    /** What a failed read of a writing space nested in one that is moving comes to. If what was fetched isn't valid,
+     *  the space is left where it is, and the move goes on without it: the server holds a block of it but refuses
+     *  it for the space's access token, or a block isn't the CHAMP or cryptree node it should be. Otherwise the
+     *  read fails the move, to be tried again at the next login, so that no space is left behind for good by an
+     *  error that passes, such as a server that can't be reached or is busy.
+     */
+    private static <T> CompletableFuture<T> leftIfInvalid(PublicKeyHash writer, Throwable t, T left) {
+        Throwable cause = Exceptions.getRootCause(t);
+        String message = Optional.ofNullable(cause.getMessage()).orElse("");
+        // thrown in parsing what was fetched, or the server's refusal, which each client words a little differently.
+        // An unknown cryptree version isn't: a newer client may have written it, and can move it
+        boolean invalid = cause instanceof NullPointerException || cause instanceof ClassCastException
+                || cause instanceof IndexOutOfBoundsException || message.startsWith("Invalid cbor")
+                || message.startsWith("Incorrect cbor") || message.contains("Unauthorised");
+        if (! invalid)
+            return Futures.errored(t);
+        LOG.warning("Leaving the writing space of " + writer + " where it is, as what was read of it isn't valid");
+        return Futures.of(left);
+    }
+
+    /** Hand the writer a space left behind from the space's holder to the writer the space moved to. It then goes
+     *  wherever that writer is moved, and is taken away with it, as by a revoke of write access: those the space was
+     *  shared with hold its key, and with it could go on writing what old caps to the space lead to. For the home, the
+     *  identity keeps owning only the home's writer, which is the one key a legacy account's password change re-owns.
+     */
+    private CompletableFuture<Snapshot> ownByItsSuccessor(SigningPrivateKeyAndPublicHash parent,
+                                                         SigningPrivateKeyAndPublicHash retired,
+                                                         SigningPrivateKeyAndPublicHash successor,
+                                                         Snapshot in,
+                                                         Committer c,
+                                                         TransactionId tid) {
+        PublicKeyHash owner = signer.publicKeyHash;
+        CommittedWriterData current = in.get(successor);
+        return OwnerProof.build(retired, successor.publicKeyHash)
+                .thenCompose(proof -> current.props.get().addOwnedKeyAndCommit(owner, successor, proof,
+                        current.hash, current.sequence, network, c, tid))
+                .thenApply(in::mergeAndOverwriteWith)
+                .thenCompose(v -> CryptreeNode.deAuthoriseSigner(owner, parent, retired.publicKeyHash, network, v, c));
     }
 
     /** Replace an old writer's champ with links, under its old keys, to where its space's root, and the given
@@ -744,10 +895,11 @@ public class UserContext {
                         .thenCompose(root -> linkInPlaceOf(root.get(), oldRoot, newRoot, rootParentWriter))
                         .thenCompose(rootLink -> {
                             WriterData was = oldVersion.props.get();
-                            // the first link written creates a new champ
+                            // the first link written creates a new champ. Caps to anything else in the space miss
+                            // here, and are looked for under the successor
                             WriterData withoutTree = new WriterData(was.controller, was.generationAlgorithm, was.publicData,
                                     was.followRequestReceiver, was.ownedKeys, was.namedOwnedKeys, was.staticData,
-                                    Optional.empty(), was.secretLinks);
+                                    Optional.empty(), was.secretLinks, Optional.of(newRoot.writer));
                             return c.commit(owner, oldSigner, withoutTree, oldVersion, tid)
                                     .thenApply(in::mergeAndOverwriteWith)
                                     .thenCompose(v -> rootLink.commit(v, c, oldRoot, oldSigner, network, tid))

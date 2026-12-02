@@ -9,12 +9,15 @@ import peergos.shared.cbor.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.crypto.symmetric.SymmetricKey;
 import peergos.shared.display.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.mutable.*;
 import peergos.shared.social.*;
 import peergos.shared.storage.*;
+import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
+import peergos.shared.user.app.GrantInfo;
 import peergos.shared.user.fs.*;
 import peergos.shared.user.fs.cryptree.*;
 import peergos.shared.util.*;
@@ -22,6 +25,7 @@ import peergos.shared.util.*;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 import java.util.function.*;
 
 import static peergos.server.tests.PeergosNetworkUtils.*;
@@ -301,9 +305,11 @@ public class HybridMigrationTests {
             Assert.assertArrayEquals(rewrittenLater, read(login(owner.username, password), home.resolve("wfile.bin")));
             files.put(home.resolve("wfile.bin"), rewrittenLater);
 
-            // refs made before the move find the files by path, not a copy left under an old writer
+            // refs made before the move find the files where they now are, not a copy left under an old writer
             UserContext ownerNow = login(owner.username, password);
-            Assert.assertTrue(ownerNow.network.getFile(toNestedFile.cap, owner.username).join().isEmpty());
+            FileWrapper viaOldCap = ownerNow.network.getFile(toNestedFile.cap, owner.username).join().get();
+            Assert.assertEquals(newTeam, viaOldCap.writer());
+            Assert.assertArrayEquals(files.get(team.resolve("t.bin")), readFile(ownerNow, viaOldCap));
             Assert.assertArrayEquals(files.get(team.resolve("t.bin")), readFile(ownerNow, ownerNow.getFile(toNestedFile).join().get()));
             // a cap to a space's root still resolves, through the link its old writer holds
             Assert.assertArrayEquals(rewrittenLater, readFile(ownerNow, ownerNow.network.getFile(toWritableFile.cap, owner.username).join().get()));
@@ -553,7 +559,7 @@ public class HybridMigrationTests {
     }
 
     /** Posts refer to each other by cap, which names the old writers once both sides have moved, so they are
-     *  found by path
+     *  found where the old writers say their spaces now are
      */
     @Test
     public void postsAndCommentsStillResolve() {
@@ -583,12 +589,13 @@ public class HybridMigrationTests {
         ownerAfter = login(owner.username, ownerPassword);
 
         // the comment's reference to the post, and the post owner's to the comment
-        Assert.assertTrue("the old cap still resolves, so the path isn't tested",
-                friendAfter.network.getFile(toPost.cap, owner.username).join().isEmpty());
+        Assert.assertEquals(ownerAfter.getUserRoot().join().writer(),
+                friendAfter.network.getFile(toPost.cap, owner.username).join().get().writer());
         SocialPost parent = post(friendAfter, post(friendAfter, toComment).parent.get());
         Assert.assertEquals("a post", ((Text) parent.body.get(0)).content);
         Assert.assertEquals("a post", ((Text) post(friendAfter, toPost).body.get(0)).content);
-        Assert.assertTrue(ownerAfter.network.getFile(toComment.cap, friend.username).join().isEmpty());
+        Assert.assertEquals(friendAfter.getUserRoot().join().writer(),
+                ownerAfter.network.getFile(toComment.cap, friend.username).join().get().writer());
         Assert.assertEquals("a comment", ((Text) post(ownerAfter, toComment).body.get(0)).content);
     }
 
@@ -729,6 +736,35 @@ public class HybridMigrationTests {
         });
     }
 
+    /** A device whose reads of a writer's pointer fail */
+    private static NetworkAccess unreadable(PublicKeyHash writer) {
+        return device(WORKS,
+                (call, a) -> call.startsWith("getPointer") && Arrays.asList(a).contains(writer) ? "Read failed" : null,
+                WORKS);
+    }
+
+    /** A device whose reads of a writer's pointer can't reach the server, through the cache that pointers are read
+     *  through in the browser and the desktop and Android apps, which holds nothing for it
+     */
+    private static NetworkAccess unreachable(PublicKeyHash writer) {
+        PointerCache nothing = new PointerCache() {
+            public CompletableFuture<Boolean> put(PublicKeyHash owner, PublicKeyHash w, byte[] update) { return Futures.of(true); }
+            public CompletableFuture<Optional<byte[]>> get(PublicKeyHash owner, PublicKeyHash w) { return Futures.of(Optional.empty()); }
+        };
+        // online throughout, so that only that writer's reads are answered from the cache
+        OnlineState online = new OnlineState(() -> Futures.of(true)) {
+            @Override
+            public boolean isOnline() {
+                return true;
+            }
+        };
+        MutablePointers pointers = failing(MutablePointers.class, service.mutable, (call, a) ->
+                call.equals("getPointer") && Arrays.asList(a).contains(writer) ? "java.net.ConnectException: Connection refused" : null);
+        return NetworkAccess.buildBuffered(service.storage, service.bats, service.coreNode, service.account,
+                new OfflinePointerCache(pointers, nothing, online), 0, service.social, service.controller,
+                service.usage, service.serverMessages, crypto.hasher, Arrays.asList("peergos"), false);
+    }
+
     /** A server from before bulk commits takes a move as one pointer update after another. A client that dies
      *  between them, here after the first, which authorises a nested space's new writer, leaves nothing that the
      *  next login can't reach and finish
@@ -804,13 +840,22 @@ public class HybridMigrationTests {
      */
     @Test
     public void aMoveThatCantReadASpaceIsFinishedLater() {
+        aMoveThatCantReadASpaceIsFinishedLater(HybridMigrationTests::unreadable);
+    }
+
+    /** The same when the read can't reach the server and a cache answers it with nothing, as the browser and the
+     *  desktop and Android apps do for a writer they haven't read before
+     */
+    @Test
+    public void aMoveThatCantReachASpaceIsFinishedLater() {
+        aMoveThatCantReadASpaceIsFinishedLater(HybridMigrationTests::unreachable);
+    }
+
+    private void aMoveThatCantReadASpaceIsFinishedLater(Function<PublicKeyHash, NetworkAccess> device) {
         SmallAccount old = new SmallAccount();
         SigningKeyPair.HYBRID_WRITERS = true;
         old.owner.switchHomeToHybridWriter(x -> {}).join();
-        NetworkAccess unreadable = device(WORKS,
-                (call, a) -> call.startsWith("getPointer") && Arrays.asList(a).contains(old.oldTeam) ? "Read failed" : null,
-                WORKS);
-        UserContext stopped = ensureSignedUp(old.owner.username, old.password, unreadable, crypto);
+        UserContext stopped = ensureSignedUp(old.owner.username, old.password, device.apply(old.oldTeam), crypto);
         Assert.assertTrue(stopped.isMovingToHybridWriters().join());
         old.assertMigrated();
     }
@@ -883,5 +928,639 @@ public class HybridMigrationTests {
                     if (! store.isDirectory())
                         res.put(sharing.getName() + "/" + store.getName(), store.getSize());
         return res;
+    }
+
+    /** An account whose home alone has moved, the rest of the move not yet run, so nothing has been sent again: what
+     *  others hold are caps under the home's old writer
+     */
+    private static class MovedHome {
+        final String password = generatePassword(), friendPassword = generatePassword();
+        final UserContext owner, friend;
+        final Path home, docs, file;
+        final byte[] data;
+        final PublicKeyHash oldWriter;
+        final String v1Link;
+        final GrantInfo grant;
+        final Pair<SymmetricKey, UserStaticData> friendSession;
+
+        MovedHome() {
+            SigningKeyPair.HYBRID_WRITERS = false;
+            UserContext before = login(generateUsername(random), password);
+            UserContext friendBefore = login(generateUsername(random), friendPassword);
+            friendBetweenGroups(Arrays.asList(before), Arrays.asList(friendBefore));
+            home = PathUtil.get(before.username);
+            docs = home.resolve("docs");
+            mkdir(before, home, "docs");
+            mkdir(before, docs, "sub");
+            file = docs.resolve("sub").resolve("deep.bin");
+            data = upload(before, file.getParent(), "deep.bin", 2000);
+            before.shareReadAccessWith(file, Collections.singleton(friendBefore.username)).join();
+            v1Link = before.getByPath(file).join().get().toLink();
+            grant = App.init(before, "notes").join()
+                    .addGrant(before.getByPath(docs).join().get(), "/" + before.username + "/docs", false, true).join();
+            friendSession = stayLoggedIn(friendBefore.username, friendPassword);
+            oldWriter = writer(before, home);
+
+            SigningKeyPair.HYBRID_WRITERS = true;
+            Assert.assertTrue(before.switchHomeToHybridWriter(x -> {}).join());
+            // off, so that logging in doesn't finish the move
+            SigningKeyPair.HYBRID_WRITERS = false;
+            owner = login(before.username, password);
+            friend = login(friendBefore.username, friendPassword);
+            Assert.assertTrue(owner.isMovingToHybridWriters().join());
+        }
+    }
+
+    /** What a browser keeps to stay logged in */
+    private static Pair<SymmetricKey, UserStaticData> stayLoggedIn(String username, String password) {
+        NetworkAccess device = device();
+        WriterData wd = WriterData.fromCbor(UserContext.getWriterDataCbor(device, username).join().right);
+        UserWithRoot keys = UserUtil.generateUser(username, password, crypto, wd.generationAlgorithm.get()).join();
+        byte[] auth = TimeLimitedClient.signNow(keys.getUser().secretSigningKey).join();
+        return new Pair<>(keys.getRoot(), device.account.getLoginData(username, keys.getUser().publicSigningKey, auth,
+                Optional.empty(), Optional.empty(), false, false, false).join().resp.a());
+    }
+
+    @Test
+    public void onlyARetiredWriterNamesASuccessor() {
+        MovedHome moved = new MovedHome();
+        PublicKeyHash owner = moved.owner.signer.publicKeyHash, newWriter = writer(moved.owner, moved.home);
+        WriterData retired = WriterData.getWriterData(owner, moved.oldWriter, service.mutable, service.storage).join().props.get();
+        Assert.assertEquals(Optional.of(newWriter), retired.successor);
+        Assert.assertEquals(retired, WriterData.fromCbor(CborObject.fromByteArray(retired.serialize())));
+        // changes to the writer's data keep it
+        Assert.assertEquals(retired.successor, retired.withChamp(retired.tree.get()).withPublicRoot(retired.tree.get()).successor);
+        for (PublicKeyHash other : Arrays.asList(newWriter, owner)) {
+            WriterData wd = WriterData.getWriterData(owner, other, service.mutable, service.storage).join().props.get();
+            Assert.assertTrue(wd.successor.isEmpty());
+            Assert.assertFalse(((CborObject.CborMap) wd.toCbor()).containsKey("next"));
+        }
+    }
+
+    @Test
+    public void aFriendReadsANestedFileOnceOnlyTheHomeHasMoved() {
+        MovedHome moved = new MovedHome();
+        Assert.assertArrayEquals(moved.data, read(moved.friend, moved.file));
+        Assert.assertEquals("/" + moved.file.toString().replace('\\', '/'),
+                moved.friend.getByPath(moved.file).join().get().getPath(moved.friend.network).join());
+    }
+
+    @Test
+    public void aSessionThatStayedLoggedInReadsOnceOnlyTheHomeHasMoved() {
+        MovedHome moved = new MovedHome();
+        UserContext restored = UserContext.restoreContext(moved.friend.username, moved.friendSession.left,
+                moved.friendSession.right, device(), crypto, x -> {}).join();
+        Assert.assertArrayEquals(moved.data, read(restored, moved.file));
+    }
+
+    @Test
+    public void aCapInALinkOpensOnceOnlyTheHomeHasMoved() {
+        MovedHome moved = new MovedHome();
+        UserContext viaLink = UserContext.fromSecretLink(moved.v1Link, device(), crypto).join();
+        Assert.assertArrayEquals(moved.data, read(viaLink, moved.file));
+    }
+
+    @Test
+    public void anAppsFolderGrantReadsOnceOnlyTheHomeHasMoved() {
+        MovedHome moved = new MovedHome();
+        App app = App.init(moved.owner, "notes").join();
+        Assert.assertArrayEquals(moved.data, app.readGranted(moved.grant.grantId, "sub/deep.bin").join());
+        Assert.assertFalse(app.isGrantStale(moved.grant.grantId));
+    }
+
+    /** Writing spaces of a new account, each a folder in its home shared for writing */
+    private static List<FileWrapper> writingSpaces(UserContext owner, String... names) {
+        UserContext friend = login(generateUsername(random), generatePassword());
+        friendBetweenGroups(Arrays.asList(owner), Arrays.asList(friend));
+        Path home = PathUtil.get(owner.username);
+        List<FileWrapper> res = new ArrayList<>();
+        for (String name : names) {
+            mkdir(owner, home, name);
+            owner.shareWriteAccessWith(home.resolve(name), Collections.singleton(friend.username)).join();
+            res.add(owner.getByPath(home.resolve(name)).join().get());
+        }
+        return res;
+    }
+
+    /** Name a successor in a writer's data, as the holder of its key can */
+    private static void nameSuccessor(UserContext context, FileWrapper space, PublicKeyHash next) {
+        PublicKeyHash id = context.signer.publicKeyHash;
+        SigningPrivateKeyAndPublicHash writer = space.signingPair();
+        context.network.synchronizer.applyComplexUpdate(id, writer, (s, c) -> IpfsTransaction.call(id,
+                tid -> c.commit(id, writer, withSuccessor(s.get(writer).props.get(), Optional.of(next)), s.get(writer), tid),
+                context.network.dhtClient)).join();
+    }
+
+    private static WriterData withSuccessor(WriterData wd, Optional<PublicKeyHash> next) {
+        return new WriterData(wd.controller, wd.generationAlgorithm, wd.publicData, wd.followRequestReceiver, wd.ownedKeys,
+                wd.namedOwnedKeys, wd.staticData, wd.tree, wd.secretLinks, next);
+    }
+
+    /** A cap under a writer whose space has moved twice is followed to where the space now is */
+    @Test
+    public void aCapIsFollowedThroughTwoMoves() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        UserContext owner = login(generateUsername(random), generatePassword());
+        List<FileWrapper> spaces = writingSpaces(owner, "first", "second", "third");
+        Path file = PathUtil.get(owner.username, "third", "f.bin");
+        byte[] data = upload(owner, file.getParent(), "f.bin", 500);
+        nameSuccessor(owner, spaces.get(0), spaces.get(1).writer());
+        nameSuccessor(owner, spaces.get(1), spaces.get(2).writer());
+        AbsoluteCapability viaFirst = owner.getByPath(file).join().get().getPointer().capability.readOnly()
+                .withWriter(spaces.get(0).writer());
+
+        NetworkAccess device = device();
+        FileWrapper found = device.getFile(viaFirst, owner.username).join().get();
+        Assert.assertEquals(spaces.get(2).writer(), found.writer());
+        Assert.assertArrayEquals(data, readFile(owner, found));
+        Snapshot version = device.synchronizer.readOnlyValue(viaFirst.owner, viaFirst.writer).join();
+        Pair<List<RetrievedCapability>, List<AbsoluteCapability>> listed =
+                device.retrieveAllMetadata(Collections.singletonList(viaFirst), version).join();
+        Assert.assertTrue(listed.right.isEmpty());
+        Assert.assertEquals(spaces.get(2).writer(), listed.left.get(0).capability.writer);
+    }
+
+    /** A writer's key holder can name any successor, even one that leads back. What is there is still found, and a
+     *  lookup of what isn't ends
+     */
+    @Test
+    public void aLoopOfSuccessorsEnds() throws Exception {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        UserContext owner = login(generateUsername(random), generatePassword());
+        List<FileWrapper> spaces = writingSpaces(owner, "first", "second");
+        Path file = PathUtil.get(owner.username, "second", "f.bin");
+        byte[] data = upload(owner, file.getParent(), "f.bin", 500);
+        nameSuccessor(owner, spaces.get(0), spaces.get(1).writer());
+        nameSuccessor(owner, spaces.get(1), spaces.get(0).writer());
+        AbsoluteCapability viaFirst = owner.getByPath(file).join().get().getPointer().capability.readOnly()
+                .withWriter(spaces.get(0).writer());
+        AbsoluteCapability missing = viaFirst.withMapKey(crypto.random.randomBytes(32), Optional.of(Bat.random(crypto.random)));
+
+        NetworkAccess device = device();
+        Assert.assertArrayEquals(data, readFile(owner, device.getFile(viaFirst, owner.username).join().get()));
+        Assert.assertTrue(device.getFile(missing, owner.username).get(60, TimeUnit.SECONDS).isEmpty());
+        Snapshot version = device.synchronizer.readOnlyValue(missing.owner, missing.writer).join();
+        Assert.assertEquals(Collections.singletonList(missing),
+                device.retrieveAllMetadata(Collections.singletonList(missing), version).get(60, TimeUnit.SECONDS).right);
+    }
+
+    /** A successor with no pointer, which a writer's key holder can also name, leaves what is missing missing, and
+     *  doesn't fail the lookup of what is there
+     */
+    @Test
+    public void aSuccessorThatWasNeverWrittenIsntFollowed() throws Exception {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        UserContext owner = login(generateUsername(random), generatePassword());
+        List<FileWrapper> spaces = writingSpaces(owner, "first");
+        Path file = PathUtil.get(owner.username, "first", "f.bin");
+        upload(owner, file.getParent(), "f.bin", 500);
+        nameSuccessor(owner, spaces.get(0),
+                ContentAddressedStorage.hashKey(SigningKeyPair.random(crypto.random, crypto.signer).publicSigningKey));
+        AbsoluteCapability present = owner.getByPath(file).join().get().getPointer().capability.readOnly();
+        AbsoluteCapability missing = present.withMapKey(crypto.random.randomBytes(32), Optional.of(Bat.random(crypto.random)));
+
+        NetworkAccess device = device();
+        Snapshot version = device.synchronizer.readOnlyValue(missing.owner, missing.writer).join();
+        Pair<List<RetrievedCapability>, List<AbsoluteCapability>> listed =
+                device.retrieveAllMetadata(Arrays.asList(present, missing), version).get(60, TimeUnit.SECONDS);
+        Assert.assertEquals(1, listed.left.size());
+        Assert.assertEquals(Collections.singletonList(missing), listed.right);
+        Assert.assertTrue(device.getFile(version, missing, Optional.empty(), owner.username).get(60, TimeUnit.SECONDS).isEmpty());
+    }
+
+    /** A session that hasn't moved its home write shares a folder with hybrid writers on, which gets a hybrid writer
+     *  inside the Ed25519 home. It goes with the home when that moves: its root names the home's new writer as its
+     *  parent's, and that writer owns it, so that revoking the share takes its key away
+     */
+    @Test
+    public void aHybridSpaceInAnOldHomeFollowsTheHome() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String password = generatePassword(), friendPassword = generatePassword();
+        UserContext owner = login(generateUsername(random), password);
+        UserContext friend = login(generateUsername(random), friendPassword);
+        friendBetweenGroups(Arrays.asList(owner), Arrays.asList(friend));
+        Path home = PathUtil.get(owner.username), docs = home.resolve("docs"), shared = docs.resolve("shared");
+        mkdir(owner, home, "docs");
+        mkdir(owner, docs, "shared");
+        byte[] data = upload(owner, shared, "f.bin", 1000);
+        SigningKeyPair.HYBRID_WRITERS = true;
+        owner.shareWriteAccessWith(shared, Collections.singleton(friend.username)).join();
+        PublicKeyHash id = owner.signer.publicKeyHash, oldHome = writer(owner, home), space = writer(owner, shared);
+        Assert.assertFalse(space.isIdentity());
+        Assert.assertTrue(oldHome.isIdentity());
+        Assert.assertTrue(owned(id, oldHome).contains(space));
+
+        UserContext after = login(owner.username, password);
+        Assert.assertFalse(after.isMovingToHybridWriters().join());
+        Assert.assertEquals(space, writer(after, shared));
+        RetrievedCapability root = after.getByPath(shared).join().get().getPointer();
+        Assert.assertEquals(Optional.of(writer(after, docs)),
+                root.fileAccess.getParentCapability(root.capability.rBaseKey).get().writer);
+        Assert.assertTrue(owned(id, writer(after, home)).contains(space));
+        Assert.assertFalse(owned(id, oldHome).contains(space));
+        SigningKeyPair.HYBRID_WRITERS = false;
+        UserContext friendAfter = login(friend.username, friendPassword);
+        Assert.assertArrayEquals(data, read(friendAfter, shared.resolve("f.bin")));
+        byte[] written = upload(friendAfter, shared, "from-friend.bin", 1000);
+        Assert.assertArrayEquals(written, read(login(owner.username, password), shared.resolve("from-friend.bin")));
+
+        SigningPrivateKeyAndPublicHash friendsKey = friendAfter.getByPath(shared).join().get().signingPair();
+        Assert.assertEquals(space, friendsKey.publicKeyHash);
+        SigningKeyPair.HYBRID_WRITERS = true;
+        login(owner.username, password).unShareWriteAccess(shared, friend.username).join();
+        UserContext revoked = login(owner.username, password);
+        Assert.assertNotEquals(space, writer(revoked, shared));
+        Assert.assertArrayEquals(written, read(revoked, shared.resolve("from-friend.bin")));
+        Assert.assertFalse(owned(id, writer(revoked, home)).contains(space));
+        Assert.assertTrue("A write with the revoked key was accepted", comesToBeRefused(id, friendsKey));
+    }
+
+    /** Whether the server takes a commit to a writer signed with its key */
+    private static boolean writes(PublicKeyHash owner, SigningPrivateKeyAndPublicHash key) {
+        return writes(owner, key, wd -> wd.withAlgorithm(SecretGenerationAlgorithm.getDefault(crypto.random)));
+    }
+
+    private static boolean writes(PublicKeyHash owner, SigningPrivateKeyAndPublicHash key, Function<WriterData, WriterData> change) {
+        try {
+            NetworkAccess device = device();
+            device.synchronizer.applyComplexUpdate(owner, key, (s, c) -> IpfsTransaction.call(owner, tid -> {
+                CommittedWriterData current = s.get(key);
+                return c.commit(owner, key, change.apply(current.props.orElseGet(() -> writerData(owner, owner))), current, tid);
+            }, device.dhtClient)).join();
+            return true;
+        } catch (Exception refused) {
+            return false;
+        }
+    }
+
+    /** Whether the server comes to refuse commits to a writer signed with its key, which it does a little after the
+     *  commit that takes the key away
+     */
+    private static boolean comesToBeRefused(PublicKeyHash owner, SigningPrivateKeyAndPublicHash key) {
+        for (int i = 0; i < 30; i++) {
+            if (! writes(owner, key))
+                return true;
+            try {
+                Thread.sleep(1000);
+            } catch (InterruptedException e) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /** The same, with the folder shared from another device once the login that moves the home has read it: the
+     *  move finds the space at the version it is built from
+     */
+    @Test
+    public void aHybridSpaceMadeWhileTheHomeMovesFollowsIt() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String password = generatePassword(), friendPassword = generatePassword();
+        UserContext owner = login(generateUsername(random), password);
+        UserContext friend = login(generateUsername(random), friendPassword);
+        friendBetweenGroups(Arrays.asList(owner), Arrays.asList(friend));
+        Path home = PathUtil.get(owner.username), shared = home.resolve("shared-late");
+        mkdir(owner, home, "shared-late");
+        UserContext other = ensureSignedUp(owner.username, password, device(), crypto);
+        PublicKeyHash id = owner.signer.publicKeyHash, oldHome = writer(owner, home);
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        NetworkAccess moving = device();
+        AtomicBoolean made = new AtomicBoolean(false);
+        moving.synchronizer.setCommitObserver((w, seq) -> {
+            // the creation of the home's new writer, before the move reads the old one
+            if (! w.isIdentity() && made.compareAndSet(false, true))
+                other.shareWriteAccessWith(shared, Collections.singleton(friend.username)).join();
+        });
+        ensureSignedUp(owner.username, password, moving, crypto);
+        Assert.assertTrue(made.get());
+        UserContext after = login(owner.username, password);
+        PublicKeyHash space = writer(after, shared);
+        Assert.assertFalse(space.isIdentity());
+        Assert.assertTrue(owned(id, writer(after, home)).contains(space));
+        Assert.assertFalse(owned(id, oldHome).contains(space));
+
+        SigningPrivateKeyAndPublicHash friendsKey = login(friend.username, friendPassword).getByPath(shared).join().get().signingPair();
+        Assert.assertEquals(space, friendsKey.publicKeyHash);
+        Assert.assertTrue(writes(id, friendsKey));
+        login(owner.username, password).unShareWriteAccess(shared, friend.username).join();
+        Assert.assertNotEquals(space, writer(login(owner.username, password), shared));
+        Assert.assertTrue("A write with the revoked key was accepted", comesToBeRefused(id, friendsKey));
+    }
+
+    private static Set<PublicKeyHash> owned(PublicKeyHash owner, PublicKeyHash writer) {
+        return writerData(owner, writer).directOwnedKeys(owner, service.storage, crypto.hasher).join();
+    }
+
+    /** Someone a folder is shared with for writing can write its root, here with a link to its signer that the
+     *  folder's write key doesn't open. The home moves all the same, leaving that folder where it is
+     */
+    @Test
+    public void aNestedSpaceWithABrokenRootDoesntStopTheHomeMoving() {
+        SmallAccount old = new SmallAccount();
+        PublicKeyHash id = old.owner.signer.publicKeyHash;
+        UserContext friend = login(old.friend.username, old.friendPassword);
+        FileWrapper team = friend.getByPath(old.team).join().get();
+        WritableAbsoluteCapability cap = team.writableFilePointer();
+        SigningPrivateKeyAndPublicHash key = team.signingPair();
+        CryptreeNode broken = team.getPointer().fileAccess.withWriterLink(cap.rBaseKey,
+                SymmetricLinkToSigner.fromPair(SymmetricKey.random(), key));
+        friend.network.synchronizer.applyComplexUpdate(id, key, (s, c) -> IpfsTransaction.call(id,
+                tid -> friend.network.uploadChunk(s, c, broken, id, cap.getMapKey(), key, tid), friend.network.dhtClient)).join();
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        UserContext after = login(old.owner.username, old.password);
+        Assert.assertFalse(after.hasEd25519Home().join());
+        Assert.assertFalse(writer(after, old.home).isIdentity());
+        Assert.assertArrayEquals(old.files.get(old.home.resolve("small.bin")), read(after, old.home.resolve("small.bin")));
+    }
+
+    /** The same for folders whose writer holds what isn't valid: roots that aren't cryptree nodes, a root the
+     *  server refuses for the folder's access token, and trees that aren't champs. Each stays under the home's old
+     *  writer, and the home moves, taking the folder that is valid with it
+     */
+    @Test
+    public void nestedSpacesThatArentValidDontStopTheHomeMoving() {
+        SmallAccount old = new SmallAccount();
+        PublicKeyHash id = old.owner.signer.publicKeyHash, oldHome = writer(old.owner, old.home);
+        List<String> names = Arrays.asList("not-a-node", "a-list", "other-bat", "not-a-champ", "short-champ");
+        for (String name : names) {
+            mkdir(old.owner, old.home, name);
+            old.owner.shareWriteAccessWith(old.home.resolve(name), Collections.singleton(old.friend.username)).join();
+        }
+        UserContext friend = login(old.friend.username, old.friendPassword);
+        byte[] garbage = CborObject.CborMap.build(Collections.singletonMap("x", new CborObject.CborLong(1))).serialize();
+        // neither a cryptree node nor a champ, which has three parts
+        byte[] list = new CborObject.CborList(Collections.singletonList(new CborObject.CborByteArray(new byte[0]))).serialize();
+        Set<PublicKeyHash> invalid = new HashSet<>();
+        for (String name : names) {
+            FileWrapper root = friend.getByPath(old.home.resolve(name)).join().get();
+            WritableAbsoluteCapability cap = root.writableFilePointer();
+            SigningPrivateKeyAndPublicHash key = root.signingPair();
+            invalid.add(key.publicKeyHash);
+            CborObject.CborMap otherBat = (CborObject.CborMap) root.getPointer().fileAccess.toCbor();
+            otherBat.put("bats", new CborObject.CborList(Collections.singletonList(
+                    Bat.random(crypto.random).calculateId(crypto.hasher).join().toCbor())));
+            friend.network.synchronizer.applyComplexUpdate(id, key, (s, c) -> IpfsTransaction.call(id, tid -> {
+                WriterData wd = s.get(key).props.get();
+                byte[] block = name.equals("other-bat") ? otherBat.serialize() : name.startsWith("not-a") ? garbage : list;
+                return friend.network.dhtClient.put(id, key, block, crypto.hasher, tid)
+                        .thenCompose(h -> name.endsWith("champ") ?
+                                Futures.of(wd.withChamp(h)) :
+                                friend.network.tree.put(wd, id, key, cap.getMapKey(), root.getPointer().fileAccess.committedHash(), h, tid))
+                        .thenCompose(updated -> c.commit(id, key, updated, s.get(key), tid));
+            }, friend.network.dhtClient)).join();
+        }
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        UserContext after = login(old.owner.username, old.password);
+        Assert.assertFalse(after.hasEd25519Home().join());
+        PublicKeyHash newHome = writer(after, old.home);
+        Assert.assertTrue(owned(id, newHome).contains(old.oldTeam));
+        Assert.assertTrue(Collections.disjoint(owned(id, newHome), invalid));
+        Assert.assertTrue(owned(id, oldHome).containsAll(invalid));
+        Assert.assertArrayEquals(old.files.get(old.home.resolve("small.bin")), read(after, old.home.resolve("small.bin")));
+        Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")), read(after, old.team.resolve("t.bin")));
+    }
+
+    /** A read that fails, here of the pointer of a hybrid space shared inside an Ed25519 one, in every attempt of a
+     *  login, fails the move of the space around it rather than leaving the nested one under the retired writer, as
+     *  it doesn't move again: the next login moves them together, so that revoking the share takes the key away
+     */
+    @Test
+    public void aNestedSpaceThatCantBeReadMovesWithItsHolderLater() {
+        aNestedSpaceThatCantBeReadMovesWithItsHolderLater(HybridMigrationTests::unreadable);
+    }
+
+    /** The same when the read can't reach the server and a cache answers it with nothing */
+    @Test
+    public void aNestedSpaceThatCantBeReachedMovesWithItsHolderLater() {
+        aNestedSpaceThatCantBeReadMovesWithItsHolderLater(HybridMigrationTests::unreachable);
+    }
+
+    private void aNestedSpaceThatCantBeReadMovesWithItsHolderLater(Function<PublicKeyHash, NetworkAccess> device) {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String password = generatePassword(), friendPassword = generatePassword();
+        UserContext owner = login(generateUsername(random), password);
+        UserContext friend = login(generateUsername(random), friendPassword);
+        friendBetweenGroups(Arrays.asList(owner), Arrays.asList(friend));
+        Path home = PathUtil.get(owner.username), team = home.resolve("team"), inner = team.resolve("inner");
+        mkdir(owner, home, "team");
+        mkdir(owner, team, "inner");
+        owner.shareWriteAccessWith(team, Collections.singleton(friend.username)).join();
+        SigningKeyPair.HYBRID_WRITERS = true;
+        owner.shareWriteAccessWith(inner, Collections.singleton(friend.username)).join();
+        byte[] data = upload(owner, inner, "i.bin", 1000);
+        PublicKeyHash id = owner.signer.publicKeyHash, oldTeam = writer(owner, team), space = writer(owner, inner);
+        Assert.assertTrue(oldTeam.isIdentity());
+        Assert.assertTrue(owned(id, oldTeam).contains(space));
+        SigningPrivateKeyAndPublicHash friendsKey = login(friend.username, friendPassword).getByPath(inner).join().get().signingPair();
+        Assert.assertEquals(space, friendsKey.publicKeyHash);
+
+        UserContext stopped = ensureSignedUp(owner.username, password, device.apply(space), crypto);
+        Assert.assertTrue(stopped.isMovingToHybridWriters().join());
+        Assert.assertEquals(oldTeam, writer(stopped, team));
+
+        UserContext after = login(owner.username, password);
+        Assert.assertFalse(after.isMovingToHybridWriters().join());
+        PublicKeyHash newTeam = writer(after, team);
+        Assert.assertNotEquals(oldTeam, newTeam);
+        Assert.assertTrue(owned(id, newTeam).contains(space));
+        Assert.assertFalse(owned(id, oldTeam).contains(space));
+        Assert.assertArrayEquals(data, read(after, inner.resolve("i.bin")));
+        Assert.assertTrue(writes(id, friendsKey));
+        after.unShareWriteAccess(inner, friend.username).join();
+        Assert.assertTrue("A write with the revoked key was accepted", comesToBeRefused(id, friendsKey));
+    }
+
+    /** An account that has moved, with the key that a friend holds to the writer its shared folder left behind */
+    private static class MovedAccount {
+        final SmallAccount old = new SmallAccount();
+        final PublicKeyHash id = old.owner.signer.publicKeyHash, oldHome = writer(old.owner, old.home), newHome, newTeam;
+        final SigningPrivateKeyAndPublicHash retiredKey =
+                login(old.friend.username, old.friendPassword).getByPath(old.team).join().get().signingPair();
+        final FileRef toTeamFile = OldAccount.ref(old.owner, old.team.resolve("t.bin"));
+        final UserContext owner;
+
+        MovedAccount() {
+            Assert.assertEquals(old.oldTeam, retiredKey.publicKeyHash);
+            old.assertMigrated();
+            owner = login(old.owner.username, old.password);
+            newHome = writer(owner, old.home);
+            newTeam = writer(owner, old.team);
+            Assert.assertEquals(Optional.of(newTeam), writerData(id, old.oldTeam).successor);
+            // the writer the folder left behind is owned by the one it moved to, so goes wherever that one does
+            Assert.assertTrue(owned(id, newHome).contains(newTeam));
+            Assert.assertFalse(owned(id, newHome).contains(old.oldTeam));
+            Assert.assertTrue(owned(id, newTeam).contains(old.oldTeam));
+            Assert.assertTrue(owned(id, oldHome).isEmpty());
+            Assert.assertTrue(writes(id, retiredKey));
+        }
+    }
+
+    /** Someone a folder was shared with for writing holds the key of the writer it had before it moved, which stays
+     *  to lead old caps to it. Revoking their access takes that writer away with the one the folder moved to, so
+     *  they can write neither it nor the successor it names, and the owner and the other sharees carry on
+     */
+    @Test
+    public void revokingAWriteShareTakesAwayTheRetiredWriter() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String otherPassword = generatePassword();
+        UserContext other = login(generateUsername(random), otherPassword);
+        MovedAccount moved = new MovedAccount();
+        SmallAccount old = moved.old;
+        friendBetweenGroups(Arrays.asList(moved.owner), Arrays.asList(other));
+        moved.owner.shareWriteAccessWith(old.team, Collections.singleton(other.username)).join();
+
+        login(old.owner.username, old.password).unShareWriteAccess(old.team, old.friend.username).join();
+        UserContext revoked = login(old.owner.username, old.password);
+        Assert.assertNotEquals(moved.newTeam, writer(revoked, old.team));
+        Assert.assertTrue("A write to the retired writer with the revoked key was accepted", comesToBeRefused(moved.id, moved.retiredKey));
+        Assert.assertFalse("The revoked key renamed the retired writer's successor",
+                writes(moved.id, moved.retiredKey, wd -> withSuccessor(wd, Optional.of(moved.id))));
+        Set<PublicKeyHash> left = owned(moved.id, moved.newHome);
+        Assert.assertFalse(left.contains(old.oldTeam) || left.contains(moved.newTeam));
+        old.assertAllReadable(revoked);
+        UserContext otherNow = login(other.username, otherPassword);
+        Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")), read(otherNow, old.team.resolve("t.bin")));
+        byte[] written = upload(otherNow, old.team, "from-other.bin", 700);
+        Assert.assertArrayEquals(written, read(login(old.owner.username, old.password), old.team.resolve("from-other.bin")));
+        Assert.assertTrue(login(old.friend.username, old.friendPassword).getByPath(old.team).join().isEmpty());
+    }
+
+    /** The successor a writer names is written with its own key, which those it is shared with hold, so it doesn't
+     *  decide what a revoke takes away. One who clears it before being revoked loses the retired writer all the
+     *  same, and one who points another writer's at the revoked folder doesn't have the owner take that writer away
+     */
+    @Test
+    public void aSuccessorDoesntDecideWhatARevokeTakesAway() {
+        MovedAccount moved = new MovedAccount();
+        SmallAccount old = moved.old;
+        // a folder shared by a session with hybrid writers off: an Ed25519 writer under the hybrid home
+        SigningKeyPair.HYBRID_WRITERS = false;
+        Path legacy = old.home.resolve("legacy");
+        mkdir(moved.owner, old.home, "legacy");
+        moved.owner.shareWriteAccessWith(legacy, Collections.singleton(old.friend.username)).join();
+        SigningPrivateKeyAndPublicHash legacyKey = login(old.friend.username, old.friendPassword).getByPath(legacy).join().get().signingPair();
+        Assert.assertTrue(legacyKey.publicKeyHash.isIdentity());
+        Assert.assertTrue(writes(moved.id, legacyKey, wd -> withSuccessor(wd, Optional.of(moved.newTeam))));
+        Assert.assertTrue(writes(moved.id, moved.retiredKey, wd -> withSuccessor(wd, Optional.empty())));
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        login(old.owner.username, old.password).unShareWriteAccess(old.team, old.friend.username).join();
+        Assert.assertTrue("The revoked key still writes the retired writer", comesToBeRefused(moved.id, moved.retiredKey));
+        UserContext after = login(old.owner.username, old.password);
+        Assert.assertTrue(owned(moved.id, writer(after, old.home)).contains(legacyKey.publicKeyHash));
+        Assert.assertTrue(writes(moved.id, legacyKey));
+        byte[] written = upload(after, legacy, "still-ours.bin", 600);
+        Assert.assertArrayEquals(written, read(login(old.friend.username, old.friendPassword), legacy.resolve("still-ours.bin")));
+    }
+
+    /** Moving a moved folder into another writing space, keeping who it is shared with, keeps its retired writer,
+     *  which goes with the writer the folder moved to
+     */
+    @Test
+    public void movingAMovedFolderKeepsItsRetiredWriter() {
+        MovedAccount moved = new MovedAccount();
+        SmallAccount old = moved.old;
+        Path target = old.home.resolve("target");
+        mkdir(moved.owner, old.home, "target");
+        moved.owner.shareWriteAccessWith(target, Collections.singleton(old.friend.username)).join();
+        UserContext owner = login(old.owner.username, old.password);
+        owner.getByPath(old.team).join().get().moveTo(owner.getByPath(target).join().get(),
+                owner.getByPath(old.home).join().get(), old.team, "team", owner, () -> Futures.of(true)).join();
+
+        UserContext after = login(old.owner.username, old.password);
+        Assert.assertEquals(moved.newTeam, writer(after, target.resolve("team")));
+        Assert.assertTrue(owned(moved.id, writer(after, target)).contains(moved.newTeam));
+        Assert.assertTrue(owned(moved.id, moved.newTeam).contains(old.oldTeam));
+        Assert.assertFalse(owned(moved.id, writer(after, old.home)).contains(old.oldTeam));
+        Assert.assertTrue(writes(moved.id, moved.retiredKey));
+        Path there = target.resolve("team").resolve("t.bin");
+        Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")), read(after, there));
+        Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")), read(login(old.friend.username, old.friendPassword), there));
+        Assert.assertArrayEquals(old.files.get(old.team.resolve("t.bin")),
+                readFile(after, after.network.getFile(moved.toTeamFile.cap, old.owner.username).join().get()));
+    }
+
+    /** So does deleting it */
+    @Test
+    public void deletingAMovedFolderTakesAwayItsRetiredWriter() {
+        MovedAccount moved = new MovedAccount();
+        SmallAccount old = moved.old;
+        UserContext owner = login(old.owner.username, old.password);
+        owner.getByPath(old.team).join().get().remove(owner.getByPath(old.home).join().get(), old.team, owner).join();
+
+        Assert.assertTrue("The retired writer of a deleted folder is still written", comesToBeRefused(moved.id, moved.retiredKey));
+        UserContext after = login(old.owner.username, old.password);
+        Assert.assertTrue(after.getByPath(old.team).join().isEmpty());
+        Set<PublicKeyHash> left = owned(moved.id, writer(after, old.home));
+        Assert.assertFalse(left.contains(old.oldTeam) || left.contains(moved.newTeam));
+    }
+
+    /** Sharing for writing the folder that holds a moved writing space gives the folder a writer of its own, which
+     *  the space goes under, and the writer the space left behind goes with it: caps to the space from before the move
+     *  still read
+     */
+    @Test
+    public void aRetiredWriterStaysWithItsSpaceWhenItsHolderBecomesASpace() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String password = generatePassword(), friendPassword = generatePassword();
+        UserContext owner = login(generateUsername(random), password);
+        UserContext friend = login(generateUsername(random), friendPassword);
+        friendBetweenGroups(Arrays.asList(owner), Arrays.asList(friend));
+        Path home = PathUtil.get(owner.username), outer = home.resolve("outer"), inner = outer.resolve("inner");
+        mkdir(owner, home, "outer");
+        mkdir(owner, outer, "inner");
+        owner.shareWriteAccessWith(inner, Collections.singleton(friend.username)).join();
+        byte[] data = upload(owner, inner, "i.bin", 1000);
+        FileRef toInnerFile = OldAccount.ref(owner, inner.resolve("i.bin"));
+        PublicKeyHash id = owner.signer.publicKeyHash, oldInner = writer(owner, inner);
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        UserContext moved = login(owner.username, password);
+        PublicKeyHash newInner = writer(moved, inner);
+        Assert.assertNotEquals(oldInner, newInner);
+        Assert.assertTrue(owned(id, newInner).contains(oldInner));
+
+        moved.shareWriteAccessWith(outer, Collections.singleton(friend.username)).join();
+        UserContext after = login(owner.username, password);
+        PublicKeyHash outerWriter = writer(after, outer);
+        Assert.assertNotEquals(writer(after, home), outerWriter);
+        Assert.assertEquals(newInner, writer(after, inner));
+        Assert.assertTrue(owned(id, outerWriter).contains(newInner));
+        Assert.assertTrue(owned(id, newInner).contains(oldInner));
+        service.gc.collect(x -> Futures.of(true));
+        Assert.assertArrayEquals(data, readFile(after, after.network.getFile(toInnerFile.cap, owner.username).join().get()));
+    }
+
+    /** A legacy account's password change gives it a new identity, which takes over each key the old one owns, and
+     *  only the home's key is at hand. After the move to hybrid writers the identity owns only the home's new writer,
+     *  which owns the one it left behind, so the change works
+     */
+    @Test
+    public void aLegacyAccountChangesItsPasswordOnceItsHomeHasMoved() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String username = generateUsername(random), password = generatePassword(), newPassword = generatePassword();
+        UserContext legacy = UserContext.signUpGeneral(username, password, "", Optional.empty(), id -> {}, Optional.empty(),
+                java.time.LocalDate.now().plusMonths(2), network.clear(), crypto, SecretGenerationAlgorithm.getLegacy(crypto.random), x -> {}).join();
+        Path home = PathUtil.get(username);
+        byte[] data = upload(legacy, home, "a.bin", 1500);
+        PublicKeyHash oldHome = writer(legacy, home);
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        UserContext moved = login(username, password);
+        Assert.assertFalse(moved.hasEd25519Home().join());
+        Assert.assertFalse(moved.isMovingToHybridWriters().join());
+        PublicKeyHash id = moved.signer.publicKeyHash, newHome = writer(moved, home);
+        Assert.assertTrue(owned(id, id).contains(newHome));
+        Assert.assertFalse(owned(id, id).contains(oldHome));
+        Assert.assertTrue(owned(id, newHome).contains(oldHome));
+
+        moved.changePassword(password, newPassword, UserTests::noMfa).join();
+        UserContext after = login(username, newPassword);
+        Assert.assertNotEquals(id, after.signer.publicKeyHash);
+        Assert.assertArrayEquals(data, read(after, home.resolve("a.bin")));
+        Assert.assertFalse(after.isMovingToHybridWriters().join());
     }
 }
