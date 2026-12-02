@@ -111,7 +111,9 @@ public class UserCleanup {
                     .filter(s -> s.publicKeyHash.equals(writer))
                     .findFirst();
             if (keypair.isEmpty()) {
-                if (namedOwnedKeys.contains(writer))
+                // a retired writer, owned by the writer its space moved to, which it names, is reached by no signer
+                // in the tree, but old caps to the space read through it
+                if (namedOwnedKeys.contains(writer) || wd.props.get().successor.equals(Optional.ofNullable(toParent.get(writer))))
                     continue;
                 // writing space is unreachable, but non-empty. Remove it by orphaning it.
                 PublicKeyHash parent = toParent.get(writer);
