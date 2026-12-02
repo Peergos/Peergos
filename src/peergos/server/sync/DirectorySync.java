@@ -317,9 +317,13 @@ public class DirectorySync {
                     boolean isAndroid = "The Android Project".equals(System.getProperty("java.vm.vendor"));
                     if (! isAndroid && ! Paths.get(localDirs.get(i)).toFile().exists()) {
                         boolean isFlatpak = System.getenv("FLATPAK_ID") != null;
-                        perPairLog.accept(isFlatpak ?
-                                "Restart Peergos to start syncing " + localDirs.get(i) :
-                                "Local dir does not exist! Please remove and recreate the sync.");
+                        // the sandbox sees a newly added folder only after a restart, but one that has synced was there, and has gone
+                        boolean syncedBefore = isFlatpak && (syncedState.hasCompletedSync() || syncedState.filesCount() > 0
+                                || ! syncedState.getDirs().isEmpty());
+                        // an empty folder in its place would read as every file deleted here, so it has to come back whole
+                        perPairLog.accept(! isFlatpak ? "Local dir does not exist! Please remove and recreate the sync." :
+                                syncedBefore ? localDirs.get(i) + " is missing from this device. Restore it with its files and restart Peergos, or stop syncing it here." :
+                                "Restart Peergos to start syncing " + localDirs.get(i));
                         pairStatus.setStatus(SyncStatus.ERROR);
                         errored = true;
                     } else {
