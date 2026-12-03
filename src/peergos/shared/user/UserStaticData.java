@@ -61,21 +61,42 @@ public class UserStaticData implements Cborable {
         public final List<EntryPoint> entries;
         public final Optional<BoxingKeyPair> boxer; // this is only absent on legacy accounts
         public final Optional<SigningKeyPair> identity; // this is only absent on legacy accounts
+        // the identity being replaced, until the chain names the new one, which needs both
+        public final Optional<SigningKeyPair> previousIdentity;
+
+        public EntryPoints(long version,
+                           List<EntryPoint> entries,
+                           Optional<SigningKeyPair> identity,
+                           Optional<BoxingKeyPair> boxer,
+                           Optional<SigningKeyPair> previousIdentity) {
+            this.version = version;
+            this.entries = entries;
+            this.identity = identity;
+            this.boxer = boxer;
+            this.previousIdentity = previousIdentity;
+        }
 
         public EntryPoints(long version,
                            List<EntryPoint> entries,
                            Optional<SigningKeyPair> identity,
                            Optional<BoxingKeyPair> boxer) {
-            this.version = version;
-            this.entries = entries;
-            this.identity = identity;
-            this.boxer = boxer;
+            this(version, entries, identity, boxer, Optional.empty());
+        }
+
+        public EntryPoints rotatingTo(SigningKeyPair newIdentity) {
+            if (previousIdentity.isPresent())
+                throw new IllegalStateException("Already replacing an identity");
+            return new EntryPoints(version, entries, Optional.of(newIdentity), boxer, identity);
+        }
+
+        public EntryPoints rotated() {
+            return new EntryPoints(version, entries, identity, boxer, Optional.empty());
         }
 
         public EntryPoints withBoxer(BoxingKeyPair newBoxer) {
             if (!(newBoxer.publicBoxingKey instanceof HybridCurve25519MLKEMPublicKey))
                 throw new IllegalStateException("You can only upgrade to post-quantum friending!");
-            return new EntryPoints(version, entries, identity, Optional.of(newBoxer));
+            return new EntryPoints(version, entries, identity, Optional.of(newBoxer), previousIdentity);
         }
 
         public EntryPoints replaceEntryPoint(Predicate<EntryPoint> existing, EntryPoint updated) {
@@ -84,12 +105,12 @@ public class UserStaticData implements Cborable {
                     .collect(Collectors.toList());
             if (replaced.equals(entries))
                 throw new IllegalStateException("No such entry point to replace");
-            return new EntryPoints(version, replaced, identity, boxer);
+            return new EntryPoints(version, replaced, identity, boxer, previousIdentity);
         }
 
         public EntryPoints addEntryPoint(EntryPoint entry) {
             List<EntryPoint> updated = Stream.concat(entries.stream(), Stream.of(entry)).collect(Collectors.toList());
-            return new EntryPoints(version, updated, identity, boxer);
+            return new EntryPoints(version, updated, identity, boxer, previousIdentity);
         }
 
         @Override
@@ -101,6 +122,7 @@ public class UserStaticData implements Cborable {
                     .collect(Collectors.toList())));
             boxer.ifPresent(p -> res.put("b", p));
             identity.ifPresent(p -> res.put("i", p));
+            previousIdentity.ifPresent(p -> res.put("p", p));
             return CborObject.CborMap.build(res);
         }
 
@@ -113,13 +135,15 @@ public class UserStaticData implements Cborable {
                 throw new IllegalStateException("Unknown UserStaticData version: " + version);
             Optional<BoxingKeyPair> boxer = m.getOptional("b", BoxingKeyPair::fromCbor);
             Optional<SigningKeyPair> identity = m.getOptional("i", SigningKeyPair::fromCbor);
+            Optional<SigningKeyPair> previousIdentity = m.getOptional("p", SigningKeyPair::fromCbor);
             return new EntryPoints(version,
                     m.getList("e")
                             .value.stream()
                             .map(EntryPoint::fromCbor)
                             .collect(Collectors.toList()),
                     identity,
-                    boxer);
+                    boxer,
+                    previousIdentity);
         }
     }
 }

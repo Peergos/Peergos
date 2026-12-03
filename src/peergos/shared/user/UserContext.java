@@ -68,6 +68,9 @@ public class UserContext {
     private final BoxingKeyPair boxer;
     @JsProperty
     private final SymmetricKey rootKey;
+    // set at login, from our entry points
+    private Optional<SigningKeyPair> previousIdentity = Optional.empty();
+    private boolean legacyAccount;
 
     private final WriteSynchronizer writeSynchronizer;
     private final TransactionService transactions;
@@ -193,6 +196,15 @@ public class UserContext {
                         .thenCompose(updated -> updated ?
                                 signIn(username, password, mfa, false, forceProxy, network, crypto, t -> {}):
                                 Futures.of(ctx)))
+                // an SLH-DSA identity before the hybrid writers, so their move re-roots our caps at it
+                .thenCompose(ctx -> ! ctx.needsIdentityRotation() ? Futures.of(ctx) :
+                        Futures.asyncExceptionally(() -> ctx.rotateIdentity(password, mfa, progressCallback), t -> {
+                                    LOG.log(Level.WARNING, "Couldn't replace our identity, which the next login retries", t);
+                                    return Futures.of(false);
+                                })
+                                .thenCompose(rotated -> rotated ?
+                                        signIn(username, password, mfa, false, forceProxy, network, crypto, t -> {}) :
+                                        Futures.of(ctx)))
                 // moving to hybrid writers: the home first, then the rest from a fresh login, which reaches the
                 // new home through the link the old one holds until our entry point names it
                 .thenCompose(ctx -> ctx.hasEd25519Home().thenCompose(legacy -> legacy ?
@@ -253,11 +265,19 @@ public class UserContext {
 
                     UserStaticData.EntryPoints staticData = entryData.getData(loginRoot);
                     SigningPrivateKeyAndPublicHash signer =
-                            new SigningPrivateKeyAndPublicHash(userData.controller, staticData.identity.get().secretSigningKey);
+                            new SigningPrivateKeyAndPublicHash(userData.controller, identitySecret(staticData, userData.controller));
                     BoxingKeyPair boxer = staticData.boxer.orElseThrow(() -> new IllegalStateException("No social keypair present in login data!"));
                     return login(username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback);
                 })
                 .exceptionally(Futures::logAndThrow);
+    }
+
+    /** Our identity's secret: the one the chain names, which is the previous identity part way through replacing it */
+    private static SecretSigningKey identitySecret(UserStaticData.EntryPoints entries, PublicKeyHash controller) {
+        return entries.previousIdentity
+                .filter(p -> ContentAddressedStorage.hashKey(p.publicSigningKey).equals(controller))
+                .orElse(entries.identity.get())
+                .secretSigningKey;
     }
 
     private static CompletableFuture<Pair<UserStaticData, UserStaticData.EntryPoints>> getLoginData(String username,
@@ -327,7 +347,7 @@ public class UserContext {
                 // Use generated signer for legacy logins, or get from UserStaticData for newer logins
                 SigningPrivateKeyAndPublicHash signer =
                         new SigningPrivateKeyAndPublicHash(userData.controller,
-                                legacyAccount ? loginSecret : staticData.identity.get().secretSigningKey);
+                                legacyAccount ? loginSecret : identitySecret(staticData, userData.controller));
                 BoxingKeyPair boxer = staticData.boxer.orElse(generatedCredentials.getBoxingPair());
                 return login(username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback);
             });
@@ -367,6 +387,8 @@ public class UserContext {
                                                                             capCache,
                                                                             sharedWith,
                                                                             mirrorBatId);
+                                                                    result.previousIdentity = staticData.previousIdentity;
+                                                                    result.legacyAccount = userData.staticData.isPresent();
 
                                                                     return result.init(progressCallback)
                                                                             .exceptionally(Futures::logAndThrow);
@@ -522,6 +544,128 @@ public class UserContext {
                         .thenCompose(walk -> switchSpace(home, signer, Optional.empty(), sharingDirs,
                                 new AtomicReference<>(walk), Collections.emptyMap()))))
                 .thenApply(x -> true);
+    }
+
+    /** Whether our identity is to be replaced by an SLH-DSA one, or the replacement has started. A legacy account's
+     *  password change gives it a new identity instead.
+     */
+    public boolean needsIdentityRotation() {
+        if (legacyAccount)
+            return false;
+        return previousIdentity.isPresent() || (SigningKeyPair.SLHDSA_IDENTITIES && signer.publicKeyHash.isEd25519());
+    }
+
+    /** Replace our Ed25519 identity with an SLH-DSA one. Our entry points hold both until the chain names the new one,
+     *  which needs both, so each step can be redone by the next login. The chain update is the last write the old
+     *  identity signs.
+     *
+     * @return whether the chain now names the new identity, so we need to log in again
+     */
+    public CompletableFuture<Boolean> rotateIdentity(String password,
+                                                     Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                     Consumer<String> progressCallback) {
+        progressCallback.accept(UPGRADING_MESSAGE);
+        return WriterData.getWriterData(signer.publicKeyHash, signer.publicKeyHash, network.mutable, network.dhtClient)
+                .thenCompose(cwd -> UserUtil.generateUser(username, password, crypto, cwd.props.flatMap(wd -> wd.generationAlgorithm)
+                        .orElseThrow(() -> new IllegalStateException("No login algorithm specified in user data!"))))
+                .thenCompose(credentials -> {
+                    SymmetricKey loginRoot = credentials.getRoot();
+                    PublicSigningKey loginPub = credentials.getUser().publicSigningKey;
+                    return getLoginData(username, loginPub, credentials.getUser().secretSigningKey, loginRoot, mfa, false, false, network)
+                            .thenCompose(login -> {
+                                UserStaticData.EntryPoints current = login.right;
+                                if (current.previousIdentity.isPresent())
+                                    return Futures.of(current);
+                                UserStaticData.EntryPoints started = current.rotatingTo(SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa));
+                                return setEntryPoints(started, loginRoot, loginPub, signer).thenApply(x -> started);
+                            })
+                            .thenCompose(entries -> {
+                                SigningPrivateKeyAndPublicHash oldId = withHash(entries.previousIdentity.get());
+                                SigningPrivateKeyAndPublicHash newId = withHash(entries.identity.get());
+                                return network.coreNode.getChain(username).thenCompose(chain -> {
+                                    UserPublicKeyLink tail = chain.get(chain.size() - 1);
+                                    if (tail.owner.equals(newId.publicKeyHash))
+                                        return setEntryPoints(entries.rotated(), loginRoot, loginPub, newId);
+                                    if (! tail.owner.equals(oldId.publicKeyHash))
+                                        throw new IllegalStateException("Our chain names neither our identity nor the one replacing it");
+                                    return registerIdentity(oldId, newId)
+                                            .thenCompose(x -> UserPublicKeyLink.createChain(oldId, newId, username,
+                                                    LocalDate.now().plusMonths(2), tail.claim.storageProviders))
+                                            .thenCompose(claimChain -> updateChainWithRetry(username, claimChain, "", crypto.hasher, network, x -> {}))
+                                            .thenCompose(updated -> {
+                                                if (! updated)
+                                                    throw new IllegalStateException("Couldn't register our new identity");
+                                                return setEntryPoints(entries.rotated(), loginRoot, loginPub, newId);
+                                            });
+                                });
+                            });
+                });
+    }
+
+    private static SigningPrivateKeyAndPublicHash withHash(SigningKeyPair pair) {
+        return new SigningPrivateKeyAndPublicHash(ContentAddressedStorage.hashKey(pair.publicSigningKey), pair.secretSigningKey);
+    }
+
+    private CompletableFuture<Boolean> setEntryPoints(UserStaticData.EntryPoints entries,
+                                                      SymmetricKey loginRoot,
+                                                      PublicSigningKey loginPub,
+                                                      SigningPrivateKeyAndPublicHash identity) {
+        return network.account.setLoginData(new LoginData(username, new UserStaticData(entries, loginRoot), loginPub, Optional.empty()), identity, false)
+                .thenApply(set -> {
+                    if (! set)
+                        throw new IllegalStateException("Couldn't store our entry points");
+                    return true;
+                });
+    }
+
+    /** Give the new identity the old one's WriterData, with the keys the old one owns proved again as the new one's.
+     *  The new identity is owned by the old until the chain names it, so the server takes its writes as ours.
+     */
+    private CompletableFuture<Snapshot> registerIdentity(SigningPrivateKeyAndPublicHash oldId, SigningPrivateKeyAndPublicHash newId) {
+        PublicKeyHash oldHash = oldId.publicKeyHash, newHash = newId.publicKeyHash;
+        return getUserRoot().thenCompose(home -> {
+            Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> signers = new HashMap<>();
+            signers.put(home.writer(), home.signingPair());
+            Function<PublicKeyHash, CompletableFuture<OwnerProof>> reprove = owned -> {
+                SigningPrivateKeyAndPublicHash ownedSigner = signers.get(owned);
+                if (ownedSigner == null)
+                    return Futures.errored(new IllegalStateException("Can't give our new identity the key " + owned));
+                return OwnerProof.build(ownedSigner, newHash);
+            };
+            return OwnerProof.build(newId, oldHash)
+                    .thenCompose(proof -> writeSynchronizer.applyUpdate(oldHash, oldId, (wd, tid) -> wd.directOwnedKeys(oldHash, network.dhtClient, crypto.hasher)
+                            .thenCompose(owned -> owned.contains(newHash) ?
+                                    Futures.of(wd) :
+                                    wd.addOwnedKey(oldHash, oldId, proof, network.dhtClient, crypto.hasher))))
+                    .thenCompose(v -> {
+                        WriterData old = v.get(oldHash).props.get();
+                        return getWriterDataIfPresent(network.dhtClient, network.mutable, oldHash, newHash)
+                                .thenCompose(existing -> {
+                                    if (existing.isEmpty())
+                                        writeSynchronizer.putEmpty(oldHash, newHash);
+                                    return Futures.reduceAll(old.namedOwnedKeys.entrySet(), new TreeMap<String, OwnerProof>(),
+                                            (acc, e) -> reprove.apply(e.getValue().ownedKey).thenApply(p -> {
+                                                acc.put(e.getKey(), p);
+                                                return acc;
+                                            }),
+                                            (a, b) -> b);
+                                })
+                                .thenCompose(named -> writeSynchronizer.applyUpdate(oldHash, newId,
+                                        (current, tid) -> OwnedKeyChamp.createEmpty(oldHash, newId, network.dhtClient, crypto.hasher, tid)
+                                                .thenCompose(ownedRoot -> {
+                                                    WriterData base = new WriterData(newHash, old.generationAlgorithm, old.publicData,
+                                                            old.followRequestReceiver, Optional.of(ownedRoot), named, Optional.empty(),
+                                                            old.tree, old.secretLinks, Optional.empty());
+                                                    return old.getOwnedKeyChamp(oldHash, network.dhtClient, crypto.hasher)
+                                                            .thenCompose(champ -> champ.applyToAllMappings(oldHash, base,
+                                                                    (nwd, p) -> p.left.equals(newHash) ?
+                                                                            Futures.of(nwd) :
+                                                                            reprove.apply(p.left).thenCompose(proof ->
+                                                                                    nwd.addOwnedKey(oldHash, newId, proof, network.dhtClient, crypto.hasher)),
+                                                                    network.dhtClient));
+                                                })));
+                    });
+        });
     }
 
     /** Whether our home has moved to a hybrid writer, but the move isn't finished: we reach it through the link its
