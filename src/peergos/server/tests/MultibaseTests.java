@@ -8,7 +8,6 @@ import java.util.*;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotEquals;
 
 public class MultibaseTests {
 
@@ -108,18 +107,25 @@ public class MultibaseTests {
         }
     }
 
-    @Test
+    @Test (expected = IllegalArgumentException.class)
     public void invalidBase16Test() {
         String example = "f012"; // hex string of odd length
-        byte[] output = Multibase.decode(example);
-        String encoded = Multibase.encode(Multibase.Base.Base16, output);
-        assertNotEquals(example, encoded);
-
+        Multibase.decode(example);
     }
 
-    @Test (expected = NumberFormatException.class)
-    public void invalidWithExceptionBase16Test() {
-        String example = "f0g"; // g char is not allowed in hex
-        Multibase.decode(example);
+    @Test
+    public void invalidCharsBase16Test() {
+        // g isn't hex; Integer.parseInt accepts a sign and non-ASCII digits (Arabic-Indic, fullwidth, Devanagari)
+        for (String example : List.of("f0g", "f-1", "f+a", "f\u0663\u0664", "f\uFF21\uFF42", "f\u0967\u0968")) {
+            try {
+                Multibase.decode(example);
+                Assert.fail("Accepted invalid base16: " + example);
+            } catch (IllegalArgumentException expected) {}
+        }
+    }
+
+    @Test
+    public void mixedCaseBase16Test() {
+        assertArrayEquals(new byte[]{(byte) 0xab, (byte) 0xcd, 0x09}, ArrayOps.hexToBytes("aBCd09"));
     }
 }
