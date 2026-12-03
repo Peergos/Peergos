@@ -48,8 +48,12 @@ public class AuthKey {
 
     /** Auth for a request to path, as a time-limited verifier accepts in place of an identity signature */
     public CompletableFuture<byte[]> sign(PublicKeyHash owner, String path, Hasher h) {
+        return sign(owner, path, new TreeMap<>(), h);
+    }
+
+    public CompletableFuture<byte[]> sign(PublicKeyHash owner, String path, SortedMap<String, String> params, Hasher h) {
         long now = System.currentTimeMillis();
-        return computeSignature(id, secret, owner, path, now, h)
+        return computeSignature(id, secret, owner, path, params, now, h)
                 .thenApply(sig -> new RequestAuth(id, now, sig).serialize());
     }
 
@@ -57,9 +61,12 @@ public class AuthKey {
                                                              byte[] secret,
                                                              PublicKeyHash owner,
                                                              String path,
+                                                             SortedMap<String, String> params,
                                                              long millis,
                                                              Hasher h) {
-        Map<String, String> query = new TreeMap<>();
+        if (params.containsKey("t"))
+            throw new IllegalStateException("Reserved param name");
+        Map<String, String> query = new TreeMap<>(params);
         query.put("t", Long.toString(millis));
         S3Request req = new S3Request("GET", owner.toString(), path, S3Request.UNSIGNED, Optional.empty(),
                 Optional.empty(), false, false, query, new TreeMap<>(), ArrayOps.bytesToHex(id), REGION,

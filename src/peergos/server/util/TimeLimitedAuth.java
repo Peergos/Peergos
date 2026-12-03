@@ -29,10 +29,14 @@ public class TimeLimitedAuth {
      * @return The time in milliseconds UTC that was signed and valid
      */
     public long isAllowed(String path, byte[] auth, int durationSeconds, ContentAddressedStorage ipfs, PublicKeyHash owner) {
+        return isAllowed(path, new TreeMap<>(), auth, durationSeconds, ipfs, owner);
+    }
+
+    public long isAllowed(String path, SortedMap<String, String> params, byte[] auth, int durationSeconds, ContentAddressedStorage ipfs, PublicKeyHash owner) {
         Optional<AuthKey.RequestAuth> keyed = AuthKey.RequestAuth.parse(auth);
         if (keyed.isPresent())
-            return isAllowed(path, keyed.get(), durationSeconds, owner);
-        return TimeLimited.isAllowed(path, auth, durationSeconds, ipfs, owner);
+            return isAllowed(path, params, keyed.get(), durationSeconds, owner);
+        return TimeLimited.isAllowed(path, params, auth, durationSeconds, ipfs, owner);
     }
 
     /** For an identity's signed time, which isn't bound to a path, or an auth key's auth, which is
@@ -42,11 +46,11 @@ public class TimeLimitedAuth {
     public long isAllowedTime(String path, byte[] auth, int durationSeconds, ContentAddressedStorage ipfs, PublicKeyHash owner) {
         Optional<AuthKey.RequestAuth> keyed = AuthKey.RequestAuth.parse(auth);
         if (keyed.isPresent())
-            return isAllowed(path, keyed.get(), durationSeconds, owner);
+            return isAllowed(path, new TreeMap<>(), keyed.get(), durationSeconds, owner);
         return TimeLimited.isAllowedTime(auth, durationSeconds, ipfs, owner);
     }
 
-    public long isAllowed(String path, AuthKey.RequestAuth auth, int durationSeconds, PublicKeyHash owner) {
+    public long isAllowed(String path, SortedMap<String, String> params, AuthKey.RequestAuth auth, int durationSeconds, PublicKeyHash owner) {
         if (keys.isEmpty())
             throw new IllegalStateException("Auth keys aren't supported here");
         AuthKeyStore.Stored key = keys.get().get(owner, auth.keyId)
@@ -56,7 +60,7 @@ public class TimeLimitedAuth {
             throw new IllegalStateException(AuthKey.UNKNOWN);
         if (Math.abs(now - auth.millis) > durationSeconds * 1_000L)
             throw new IllegalStateException("Stale auth time, is your clock accurate?");
-        byte[] expected = AuthKey.computeSignature(auth.keyId, key.secret(), owner, path, auth.millis, hasher).join();
+        byte[] expected = AuthKey.computeSignature(auth.keyId, key.secret(), owner, path, params, auth.millis, hasher).join();
         if (! MessageDigest.isEqual(expected, auth.signature))
             throw new IllegalStateException("Invalid auth key signature");
         return auth.millis;

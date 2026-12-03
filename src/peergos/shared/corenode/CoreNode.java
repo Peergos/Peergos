@@ -14,6 +14,10 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public interface CoreNode {
+
+    static SortedMap<String, String> startMirrorParams(BatId mirrorBat) {
+        return TimeLimitedClient.params("batid", mirrorBat.id.toString());
+    }
     int MAX_USERNAME_SIZE = 64;
 
     default void initialize(boolean mirrorUsers) {}

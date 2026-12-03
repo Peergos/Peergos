@@ -68,7 +68,7 @@ public interface Account {
                                                         String code,
                                                         SigningPrivateKeyAndPublicHash identity) {
         TimeLimitedClient.SignedRequest req =
-                new TimeLimitedClient.SignedRequest(Constants.LOGIN_URL + "enableTotp", System.currentTimeMillis());
+                TimeLimitedClient.SignedRequest.now(Constants.LOGIN_URL + "enableTotp", enableTotpParams(credentialId, code));
         return req.sign(identity.secret)
                 .thenCompose(auth -> enableTotpFactor(username, credentialId, code, auth));
     }
@@ -90,7 +90,7 @@ public interface Account {
                                                       String name,
                                                       SigningPrivateKeyAndPublicHash identity) {
         TimeLimitedClient.SignedRequest req =
-                new TimeLimitedClient.SignedRequest(Constants.LOGIN_URL + "addMount", System.currentTimeMillis());
+                TimeLimitedClient.SignedRequest.now(Constants.LOGIN_URL + "addMount", addMountParams(name));
         return req.sign(identity.secret)
                 .thenCompose(auth -> addMountFactor(username, name, auth));
     }
@@ -103,7 +103,7 @@ public interface Account {
                                                          String code,
                                                          SigningPrivateKeyAndPublicHash identity) {
         TimeLimitedClient.SignedRequest req =
-                new TimeLimitedClient.SignedRequest(Constants.LOGIN_URL + "enableMount", System.currentTimeMillis());
+                TimeLimitedClient.SignedRequest.now(Constants.LOGIN_URL + "enableMount", enableMountParams(credentialId, code));
         return req.sign(identity.secret)
                 .thenCompose(auth -> enableMountFactor(username, credentialId, code, auth));
     }
@@ -136,7 +136,7 @@ public interface Account {
                                                                    MultiFactorAuthResponse resp,
                                                                    SigningPrivateKeyAndPublicHash identity) {
         TimeLimitedClient.SignedRequest req =
-                new TimeLimitedClient.SignedRequest(Constants.LOGIN_URL + "registerWebauthnComplete", System.currentTimeMillis());
+                TimeLimitedClient.SignedRequest.now(Constants.LOGIN_URL + "registerWebauthnComplete", registerSecurityKeyParams(keyName));
         return req.sign(identity.secret)
                 .thenCompose(auth -> registerSecurityKeyComplete(username, keyName, resp, auth));
     }
@@ -145,11 +145,35 @@ public interface Account {
     @JsMethod
     default CompletableFuture<Boolean> deleteSecondFactor(String username, byte[] credentialId, SigningPrivateKeyAndPublicHash identity) {
         TimeLimitedClient.SignedRequest req =
-                new TimeLimitedClient.SignedRequest(Constants.LOGIN_URL + "deleteMfa", System.currentTimeMillis());
+                TimeLimitedClient.SignedRequest.now(Constants.LOGIN_URL + "deleteMfa", deleteMfaParams(credentialId));
         return req.sign(identity.secret)
                 .thenCompose(auth -> deleteSecondFactor(username, credentialId, auth));
     }
 
+
+    static SortedMap<String, String> enableTotpParams(byte[] credentialId, String code) {
+        return TimeLimitedClient.params("credid", ArrayOps.bytesToHex(credentialId), "code", code);
+    }
+
+    static SortedMap<String, String> addMountParams(String name) {
+        return TimeLimitedClient.params("name", name);
+    }
+
+    static SortedMap<String, String> enableMountParams(byte[] credentialId, String code) {
+        return TimeLimitedClient.params("credid", ArrayOps.bytesToHex(credentialId), "code", code);
+    }
+
+    static SortedMap<String, String> registerSecurityKeyParams(String keyName) {
+        return TimeLimitedClient.params("keyname", keyName);
+    }
+
+    static SortedMap<String, String> deleteMfaParams(byte[] credentialId) {
+        return TimeLimitedClient.params("credid", ArrayOps.bytesToHex(credentialId));
+    }
+
+    static SortedMap<String, String> revokeAuthKeyParams(byte[] keyId) {
+        return TimeLimitedClient.params("keyid", ArrayOps.bytesToHex(keyId));
+    }
 
     String REVOKE_AUTH_KEY_PATH = Constants.LOGIN_URL + "revokeAuthKey";
     String REVOKE_AUTH_KEYS_PATH = Constants.LOGIN_URL + "revokeAuthKeys";

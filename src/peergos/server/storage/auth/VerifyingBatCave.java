@@ -17,12 +17,14 @@ public class VerifyingBatCave implements BatCave {
     private final CoreNode core;
     private final ContentAddressedStorage storage;
     private final TimeLimitedAuth auth;
+    private final Hasher hasher;
 
-    public VerifyingBatCave(BatCave target, CoreNode core, ContentAddressedStorage storage, TimeLimitedAuth auth) {
+    public VerifyingBatCave(BatCave target, CoreNode core, ContentAddressedStorage storage, TimeLimitedAuth auth, Hasher hasher) {
         this.target = target;
         this.core = core;
         this.storage = storage;
         this.auth = auth;
+        this.hasher = hasher;
     }
 
     private PublicKeyHash identity(String username) {
@@ -43,7 +45,9 @@ public class VerifyingBatCave implements BatCave {
 
     @Override
     public CompletableFuture<Boolean> addBat(String username, BatId id, Bat bat, byte[] signedRequest) {
-        TimeLimited.isAllowed(Constants.BATS_URL + "addBat", signedRequest, 300, storage, identity(username));
+        TimeLimited.isAllowed(Constants.BATS_URL + "addBat", BatCave.addBatParams(id), signedRequest, 300, storage, identity(username));
+        if (! BatId.sha256(bat, hasher).join().equals(id))
+            throw new IllegalStateException("Invalid BAT id for BAT");
         return target.addBat(username, id, bat, signedRequest);
     }
 }

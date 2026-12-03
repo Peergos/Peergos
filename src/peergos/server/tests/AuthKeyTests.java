@@ -146,7 +146,13 @@ public class AuthKeyTests {
         assertRefused(AuthKey.UNKNOWN, () -> network.spaceUsage.getQuota(owner, sign(shortLived, user, SpaceUsage.QUOTA_PATH)).join());
 
         AuthKey a = register(user), b = register(user);
-        Assert.assertTrue(network.account.revokeAuthKey(user.username, a.id, sign(a, user, Account.REVOKE_AUTH_KEY_PATH)).join());
+        // a revocation is bound to the key it revokes
+        assertRefused(null, () -> network.account.revokeAuthKey(user.username, b.id, sign(a, user, Account.REVOKE_AUTH_KEY_PATH)).join());
+        assertRefused(null, () -> network.account.revokeAuthKey(user.username, b.id,
+                a.sign(owner, Account.REVOKE_AUTH_KEY_PATH, Account.revokeAuthKeyParams(a.id), crypto.hasher).join()).join());
+        network.spaceUsage.getQuota(owner, sign(b, user, SpaceUsage.QUOTA_PATH)).join();
+        Assert.assertTrue(network.account.revokeAuthKey(user.username, a.id,
+                a.sign(owner, Account.REVOKE_AUTH_KEY_PATH, Account.revokeAuthKeyParams(a.id), crypto.hasher).join()).join());
         assertRefused(AuthKey.UNKNOWN, () -> network.spaceUsage.getQuota(owner, sign(a, user, SpaceUsage.QUOTA_PATH)).join());
         network.spaceUsage.getQuota(owner, sign(b, user, SpaceUsage.QUOTA_PATH)).join();
 

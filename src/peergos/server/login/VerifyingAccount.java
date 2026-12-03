@@ -89,21 +89,21 @@ public class VerifyingAccount implements Account {
     @Override
     public CompletableFuture<Boolean> enableTotpFactor(String username, byte[] credentialId, String code, byte[] auth) {
         PublicKeyHash identityHash = core.getPublicKeyHash(username).join().get();
-        TimeLimited.isAllowed(Constants.LOGIN_URL + "enableTotp", auth, 24*3600, storage, identityHash);
+        TimeLimited.isAllowed(Constants.LOGIN_URL + "enableTotp", Account.enableTotpParams(credentialId, code), auth, 24*3600, storage, identityHash);
         return target.enableTotpFactor(username, credentialId, code, auth);
     }
 
     @Override
     public CompletableFuture<TotpKey> addMountFactor(String username, String name, byte[] auth) {
         PublicKeyHash identityHash = core.getPublicKeyHash(username).join().get();
-        TimeLimited.isAllowed(Constants.LOGIN_URL + "addMount", auth, 24*3600, storage, identityHash);
+        TimeLimited.isAllowed(Constants.LOGIN_URL + "addMount", Account.addMountParams(name), auth, 24*3600, storage, identityHash);
         return target.addMountFactor(username, name, auth);
     }
 
     @Override
     public CompletableFuture<Boolean> enableMountFactor(String username, byte[] credentialId, String code, byte[] auth) {
         PublicKeyHash identityHash = core.getPublicKeyHash(username).join().get();
-        TimeLimited.isAllowed(Constants.LOGIN_URL + "enableMount", auth, 24*3600, storage, identityHash);
+        TimeLimited.isAllowed(Constants.LOGIN_URL + "enableMount", Account.enableMountParams(credentialId, code), auth, 24*3600, storage, identityHash);
         return target.enableMountFactor(username, credentialId, code, auth);
     }
 
@@ -124,14 +124,14 @@ public class VerifyingAccount implements Account {
     @Override
     public CompletableFuture<Boolean> registerSecurityKeyComplete(String username, String keyName, MultiFactorAuthResponse resp, byte[] auth) {
         PublicKeyHash identityHash = core.getPublicKeyHash(username).join().get();
-        TimeLimited.isAllowed(Constants.LOGIN_URL + "registerWebauthnComplete", auth, 24*3600, storage, identityHash);
+        TimeLimited.isAllowed(Constants.LOGIN_URL + "registerWebauthnComplete", Account.registerSecurityKeyParams(keyName), auth, 24*3600, storage, identityHash);
         return target.registerSecurityKeyComplete(username, keyName, resp, auth);
     }
 
     @Override
     public CompletableFuture<Boolean> deleteSecondFactor(String username, byte[] credentialId, byte[] auth) {
         PublicKeyHash identityHash = core.getPublicKeyHash(username).join().get();
-        TimeLimited.isAllowed(Constants.LOGIN_URL + "deleteMfa", auth, 24*3600, storage, identityHash);
+        TimeLimited.isAllowed(Constants.LOGIN_URL + "deleteMfa", Account.deleteMfaParams(credentialId), auth, 24*3600, storage, identityHash);
         return target.deleteSecondFactor(username, credentialId, auth);
     }
 
@@ -166,7 +166,7 @@ public class VerifyingAccount implements Account {
         PublicKeyHash identityHash = identity(username);
         if (! isHome(identityHash))
             return target.revokeAuthKey(username, keyId, signedRequest);
-        auth.isAllowed(REVOKE_AUTH_KEY_PATH, signedRequest, 300, storage, identityHash);
+        auth.isAllowed(REVOKE_AUTH_KEY_PATH, Account.revokeAuthKeyParams(keyId), signedRequest, 300, storage, identityHash);
         authKeys.ifPresent(keys -> keys.revoke(identityHash, keyId));
         return Futures.of(true);
     }

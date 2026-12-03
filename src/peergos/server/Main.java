@@ -1182,7 +1182,7 @@ public class Main extends Builder {
             ContentAddressedStorage p2pInboundCachingStorage = new AuthedCachingStorage(p2pInboundStorage, blockAuth, hasher, blockCacheSize, maxCachedBlockSize);
 
             ProxyingBatCave p2pBats = new ProxyingBatCave(nodeIds, core,
-                    new VerifyingBatCave(batStore, core, localStorage, timeLimitedAuth), new HttpBatCave(p2pHttpProxy, p2pHttpProxy));
+                    new VerifyingBatCave(batStore, core, localStorage, timeLimitedAuth, hasher), new HttpBatCave(p2pHttpProxy, p2pHttpProxy));
             ServerMessageStore serverMessages = new ServerMessageStore(getDBConnector(a, "server-messages-sql-file", dbConnectionPool),
                     sqlCommands, core, p2pDht);
             serverMessages.setTimeLimitedAuth(timeLimitedAuth);

@@ -152,7 +152,7 @@ public class RequestAuthoriser {
             return Futures.of(true);
         return current.thenCompose(k -> k.isEmpty() ?
                 Futures.of(true) :
-                k.get().sign(identity.publicKeyHash, Account.REVOKE_AUTH_KEY_PATH, crypto.hasher)
+                k.get().sign(identity.publicKeyHash, Account.REVOKE_AUTH_KEY_PATH, Account.revokeAuthKeyParams(k.get().id), crypto.hasher)
                         .thenCompose(auth -> network.account.revokeAuthKey(username, k.get().id, auth)));
     }
 }

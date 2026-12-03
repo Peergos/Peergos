@@ -1715,7 +1715,7 @@ public class UserContext {
                                                                 retryUntilPositiveQuota(network, signer,
                                                                         () -> network.coreNode.completePaidMirror(username, mirrorBat, signedSpaceReq, proof), 1_000, 5)
                                                                         .thenApply(z -> Optional.<RequiredDifficulty>empty())))) :
-                        proof -> new TimeLimitedClient.SignedRequest(Constants.CORE_URL + "startMirror", System.currentTimeMillis()).sign(signer.secret)
+                        proof -> TimeLimitedClient.SignedRequest.now(Constants.CORE_URL + "startMirror", CoreNode.startMirrorParams(mirrorBat.id())).sign(signer.secret)
                                 .thenCompose(signedTime -> network.coreNode.startMirror(username, mirrorBat, signedTime, proof))
                                 .thenApply(x -> Optional.<RequiredDifficulty>empty()),
                 crypto.hasher, progressCallback);
@@ -2781,7 +2781,7 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<List<String>> createSignupTokens(int count) {
-        return new TimeLimitedClient.SignedRequest(Constants.ADMIN_URL + HttpInstanceAdmin.TOKENS, System.currentTimeMillis())
+        return TimeLimitedClient.SignedRequest.now(Constants.ADMIN_URL + HttpInstanceAdmin.TOKENS, InstanceAdmin.signupTokensParams(count))
                 .sign(signer.secret)
                 .thenCompose(signedRequest -> network.dhtClient.id()
                         .thenCompose(id -> network.instanceAdmin.createSignupTokens(signer.publicKeyHash, id, signedRequest, count)));

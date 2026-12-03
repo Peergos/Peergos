@@ -109,7 +109,7 @@ public class Admin implements InstanceAdmin {
                                                                            Multihash instanceIdentity,
                                                                            byte[] signedRequest,
                                                                            int count) {
-        spendAdminRequest(Constants.ADMIN_URL + HttpInstanceAdmin.TOKENS, signedRequest, adminIdentity, lastTokenRequestTime, false);
+        spendAdminRequest(Constants.ADMIN_URL + HttpInstanceAdmin.TOKENS, InstanceAdmin.signupTokensParams(count), signedRequest, adminIdentity, lastTokenRequestTime, false);
         if (count < 1 || count > MAX_SIGNUP_TOKENS_PER_REQUEST)
             throw new IllegalArgumentException("Signup tokens are created 1 to " + MAX_SIGNUP_TOKENS_PER_REQUEST + " at a time");
         List<String> tokens = new ArrayList<>();
@@ -134,9 +134,13 @@ public class Admin implements InstanceAdmin {
     /** Checks a request is fresh, signed by an admin for this path, and newer than the last one to
      *  this call, which it then becomes. Only a read can be authed by an auth key. */
     private void spendAdminRequest(String path, byte[] signedRequest, PublicKeyHash adminIdentity, AtomicLong lastTime, boolean isRead) {
+        spendAdminRequest(path, new TreeMap<>(), signedRequest, adminIdentity, lastTime, isRead);
+    }
+
+    private void spendAdminRequest(String path, SortedMap<String, String> params, byte[] signedRequest, PublicKeyHash adminIdentity, AtomicLong lastTime, boolean isRead) {
         long time = isRead ?
-                auth.isAllowed(path, signedRequest, 60, ipfs, adminIdentity) :
-                TimeLimited.isAllowed(path, signedRequest, 60, ipfs, adminIdentity);
+                auth.isAllowed(path, params, signedRequest, 60, ipfs, adminIdentity) :
+                TimeLimited.isAllowed(path, params, signedRequest, 60, ipfs, adminIdentity);
         String username = core.getUsername(adminIdentity).join();
         if (! adminUsernames.contains(username))
             throw new IllegalStateException("User is not an admin on this instance!");
