@@ -48,4 +48,10 @@ public interface AccountProxy extends Account {
     CompletableFuture<Boolean> registerSecurityKeyComplete(Multihash targetServerId, String username, String keyName, MultiFactorAuthResponse resp, byte[] auth);
 
     CompletableFuture<Boolean> deleteSecondFactor(Multihash targetServerId, String username, byte[] credentialId, byte[] auth);
+
+    CompletableFuture<Boolean> registerAuthKey(Multihash targetServerId, String username, byte[] signedRegistration);
+
+    CompletableFuture<Boolean> revokeAuthKey(Multihash targetServerId, String username, byte[] keyId, byte[] auth);
+
+    CompletableFuture<Boolean> revokeAuthKeys(Multihash targetServerId, String username, byte[] signedRequest);
 }

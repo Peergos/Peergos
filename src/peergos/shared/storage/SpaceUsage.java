@@ -24,6 +24,10 @@ public interface SpaceUsage extends QuotaControl {
                 .thenCompose(signed -> setWriterQuota(identity.publicKeyHash, signed));
     }
 
+    String USAGE_PATH = Constants.SPACE_USAGE_URL + "usage";
+    String QUOTA_PATH = Constants.SPACE_USAGE_URL + "quota";
+    String PAYMENT_PROPERTIES_PATH = Constants.SPACE_USAGE_URL + "payment-properties";
+
     static String writerQuotasPath() {
         return Constants.SPACE_USAGE_URL + "writer-quotas";
     }

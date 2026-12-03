@@ -60,7 +60,9 @@ public class BatCaveHandler implements HttpHandler {
                     break;
                 case "getUserBats":
                     AggregatedMetrics.BATS_GET.inc();
-                    TimeLimited.isAllowed(path, auth, 300, ipfs, pki.getPublicKeyHash(username).join().get());
+                    // only the home server can check an auth key
+                    if (AuthKey.RequestAuth.parse(auth).isEmpty())
+                        TimeLimited.isAllowed(path, auth, 300, ipfs, pki.getPublicKeyHash(username).join().get());
                     List<BatWithId> userBats = bats.getUserBats(username, auth).join();
                     result = new CborObject.CborList(userBats);
                     break;

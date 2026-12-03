@@ -74,7 +74,8 @@ public class AccountHandler implements HttpHandler {
         String method = subComponents[0];
 
         Map<String, List<String>> params = HttpUtil.parseQuery(exchange.getRequestURI().getQuery());
-        byte[] auth = ArrayOps.hexToBytes(params.get("auth").get(0));
+        // the auth key calls carry their auth in the body
+        byte[] auth = params.containsKey("auth") ? ArrayOps.hexToBytes(params.get("auth").get(0)) : new byte[0];
         String username = "";
         try {
             if (! HttpUtil.allowedQuery(exchange, isPublicServer)) {
@@ -192,6 +193,28 @@ public class AccountHandler implements HttpHandler {
                     username = params.get("username").get(0);
                     byte[] credentialId = ArrayOps.hexToBytes(params.get("credid").get(0));
                     boolean res = account.deleteSecondFactor(username, credentialId, auth).join();
+                    dout.write(new CborObject.CborBoolean(res).serialize());
+                    break;
+                }
+                case "registerAuthKey": {
+                    username = params.get("username").get(0);
+                    byte[] signedRegistration = Serialize.readFully(din, 1024 + PublicSigningKey.MAX_SIGNATURE_BYTES);
+                    boolean res = account.registerAuthKey(username, signedRegistration).join();
+                    dout.write(new CborObject.CborBoolean(res).serialize());
+                    break;
+                }
+                case "revokeAuthKey": {
+                    username = params.get("username").get(0);
+                    byte[] keyId = ArrayOps.hexToBytes(params.get("keyid").get(0));
+                    byte[] keyAuth = Serialize.readFully(din, 1024 + PublicSigningKey.MAX_SIGNATURE_BYTES);
+                    boolean res = account.revokeAuthKey(username, keyId, keyAuth).join();
+                    dout.write(new CborObject.CborBoolean(res).serialize());
+                    break;
+                }
+                case "revokeAuthKeys": {
+                    username = params.get("username").get(0);
+                    byte[] signedRequest = Serialize.readFully(din, 1024 + PublicSigningKey.MAX_SIGNATURE_BYTES);
+                    boolean res = account.revokeAuthKeys(username, signedRequest).join();
                     dout.write(new CborObject.CborBoolean(res).serialize());
                     break;
                 }

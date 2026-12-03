@@ -146,4 +146,31 @@ public class ProxyingAccount implements Account {
                 () -> local.deleteSecondFactor(username, credentialId, auth),
                 target -> p2p.deleteSecondFactor(username, credentialId, auth)));
     }
+
+    @Override
+    public CompletableFuture<Boolean> registerAuthKey(String username, byte[] signedRegistration) {
+        return core.getPublicKeyHash(username).thenCompose(idOpt -> Proxy.redirectCall(core,
+                serverIds,
+                idOpt.get(),
+                () -> local.registerAuthKey(username, signedRegistration),
+                target -> p2p.registerAuthKey(target, username, signedRegistration)));
+    }
+
+    @Override
+    public CompletableFuture<Boolean> revokeAuthKey(String username, byte[] keyId, byte[] auth) {
+        return core.getPublicKeyHash(username).thenCompose(idOpt -> Proxy.redirectCall(core,
+                serverIds,
+                idOpt.get(),
+                () -> local.revokeAuthKey(username, keyId, auth),
+                target -> p2p.revokeAuthKey(target, username, keyId, auth)));
+    }
+
+    @Override
+    public CompletableFuture<Boolean> revokeAuthKeys(String username, byte[] signedRequest) {
+        return core.getPublicKeyHash(username).thenCompose(idOpt -> Proxy.redirectCall(core,
+                serverIds,
+                idOpt.get(),
+                () -> local.revokeAuthKeys(username, signedRequest),
+                target -> p2p.revokeAuthKeys(target, username, signedRequest)));
+    }
 }

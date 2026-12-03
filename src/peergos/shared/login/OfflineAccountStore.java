@@ -116,4 +116,19 @@ public class OfflineAccountStore implements Account {
     public CompletableFuture<BackupCodes> generateBackupCodes(String username, byte[] auth) {
         return target.generateBackupCodes(username, auth);
     }
+
+    @Override
+    public CompletableFuture<Boolean> registerAuthKey(String username, byte[] signedRegistration) {
+        return target.registerAuthKey(username, signedRegistration);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> revokeAuthKey(String username, byte[] keyId, byte[] auth) {
+        return target.revokeAuthKey(username, keyId, auth);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> revokeAuthKeys(String username, byte[] signedRequest) {
+        return target.revokeAuthKeys(username, signedRequest);
+    }
 }

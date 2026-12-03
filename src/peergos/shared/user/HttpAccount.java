@@ -322,4 +322,50 @@ public class HttpAccount implements AccountProxy {
                         + "&auth=" + ArrayOps.bytesToHex(auth))
                 .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
     }
+
+    @Override
+    public CompletableFuture<Boolean> registerAuthKey(String username, byte[] signedRegistration) {
+        return registerAuthKey(directUrlPrefix, direct, username, signedRegistration);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> registerAuthKey(Multihash targetServerId, String username, byte[] signedRegistration) {
+        return registerAuthKey(getProxyUrlPrefix(targetServerId), p2p, username, signedRegistration);
+    }
+
+    private CompletableFuture<Boolean> registerAuthKey(String urlPrefix, HttpPoster poster, String username, byte[] signedRegistration) {
+        return poster.postUnzip(urlPrefix + Constants.LOGIN_URL + "registerAuthKey?username=" + username, signedRegistration)
+                .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> revokeAuthKey(String username, byte[] keyId, byte[] auth) {
+        return revokeAuthKey(directUrlPrefix, direct, username, keyId, auth);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> revokeAuthKey(Multihash targetServerId, String username, byte[] keyId, byte[] auth) {
+        return revokeAuthKey(getProxyUrlPrefix(targetServerId), p2p, username, keyId, auth);
+    }
+
+    private CompletableFuture<Boolean> revokeAuthKey(String urlPrefix, HttpPoster poster, String username, byte[] keyId, byte[] auth) {
+        return poster.postUnzip(urlPrefix + Constants.LOGIN_URL + "revokeAuthKey?username=" + username
+                        + "&keyid=" + ArrayOps.bytesToHex(keyId), auth)
+                .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> revokeAuthKeys(String username, byte[] signedRequest) {
+        return revokeAuthKeys(directUrlPrefix, direct, username, signedRequest);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> revokeAuthKeys(Multihash targetServerId, String username, byte[] signedRequest) {
+        return revokeAuthKeys(getProxyUrlPrefix(targetServerId), p2p, username, signedRequest);
+    }
+
+    private CompletableFuture<Boolean> revokeAuthKeys(String urlPrefix, HttpPoster poster, String username, byte[] signedRequest) {
+        return poster.postUnzip(urlPrefix + Constants.LOGIN_URL + "revokeAuthKeys?username=" + username, signedRequest)
+                .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
+    }
 }

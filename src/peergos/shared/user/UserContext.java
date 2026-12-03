@@ -64,6 +64,7 @@ public class UserContext {
     @JsProperty
     public final String username;
     public final SigningPrivateKeyAndPublicHash signer;
+    private final RequestAuthoriser authoriser;
     private final BoxingKeyPair boxer;
     @JsProperty
     private final SymmetricKey rootKey;
@@ -111,6 +112,7 @@ public class UserContext {
                        Optional<BatWithId> mirrorBat) {
         this.username = username;
         this.signer = signer;
+        this.authoriser = signer == null ? null : new RequestAuthoriser(username, signer, network, crypto);
         this.boxer = boxer;
         this.rootKey = rootKey;
         this.network = network;
@@ -2524,8 +2526,8 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<List<SpaceUsage.LabelledSignedSpaceRequest>> getPendingSpaceRequests() {
-        return TimeLimitedClient.signNow(signer.secret)
-                .thenCompose(signedTime -> network.dhtClient.id()
+        return authoriser.withSignedTime(Constants.ADMIN_URL + HttpInstanceAdmin.PENDING,
+                signedTime -> network.dhtClient.id()
                         .thenCompose(id -> network.instanceAdmin.getPendingSpaceRequests(signer.publicKeyHash, id, signedTime)));
     }
 
@@ -2535,9 +2537,8 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<List<String>> listSignupTokens() {
-        return new TimeLimitedClient.SignedRequest(Constants.ADMIN_URL + HttpInstanceAdmin.LIST_TOKENS, System.currentTimeMillis())
-                .sign(signer.secret)
-                .thenCompose(signedRequest -> network.instanceAdmin.listSignupTokens(signer.publicKeyHash, signedRequest));
+        return authoriser.withSignedRequest(Constants.ADMIN_URL + HttpInstanceAdmin.LIST_TOKENS,
+                signedRequest -> network.instanceAdmin.listSignupTokens(signer.publicKeyHash, signedRequest));
     }
 
     /**
@@ -2558,9 +2559,8 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<Boolean> isAdmin() {
-        return new TimeLimitedClient.SignedRequest(Constants.ADMIN_URL + HttpInstanceAdmin.IS_ADMIN, System.currentTimeMillis())
-                .sign(signer.secret)
-                .thenCompose(signedRequest -> network.instanceAdmin.isAdmin(signer.publicKeyHash, signedRequest));
+        return authoriser.withSignedRequest(Constants.ADMIN_URL + HttpInstanceAdmin.IS_ADMIN,
+                signedRequest -> network.instanceAdmin.isAdmin(signer.publicKeyHash, signedRequest));
     }
 
     /**
@@ -2615,8 +2615,8 @@ public class UserContext {
 
     @JsMethod
     public CompletableFuture<PaymentProperties> getPaymentProperties(boolean newClientSecret) {
-        return TimeLimitedClient.signNow(signer.secret)
-                .thenCompose(signedTime -> network.spaceUsage.getPaymentProperties(signer.publicKeyHash, newClientSecret, signedTime));
+        return authoriser.withSignedTime(SpaceUsage.PAYMENT_PROPERTIES_PATH,
+                signedTime -> network.spaceUsage.getPaymentProperties(signer.publicKeyHash, newClientSecret, signedTime));
     }
 
     /**
@@ -2625,8 +2625,8 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<Long> getQuota() {
-        return TimeLimitedClient.signNow(signer.secret)
-                .thenCompose(signedTime -> network.spaceUsage.getQuota(signer.publicKeyHash, signedTime));
+        return authoriser.withSignedTime(SpaceUsage.QUOTA_PATH,
+                signedTime -> network.spaceUsage.getQuota(signer.publicKeyHash, signedTime));
     }
 
     /**
@@ -2635,8 +2635,8 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<Long> getSpaceUsage(boolean localUsage) {
-        return TimeLimitedClient.signNow(signer.secret)
-                .thenCompose(signedTime -> network.spaceUsage.getUsage(signer.publicKeyHash, signedTime, localUsage));
+        return authoriser.withSignedTime(SpaceUsage.USAGE_PATH,
+                signedTime -> network.spaceUsage.getUsage(signer.publicKeyHash, signedTime, localUsage));
     }
 
     /**
@@ -2782,8 +2782,22 @@ public class UserContext {
             // a new generated identity independent of the password
             SecretGenerationAlgorithm newAlgorithm = SecretGenerationAlgorithm.withNewSalt(alg, crypto.random).withoutBoxerOrIdentity();
             // set claim expiry to two months from now
-            return changePassword(oldPassword, newPassword, alg, newAlgorithm, LocalDate.now().plusMonths(2), mfa);
+            return changePassword(oldPassword, newPassword, alg, newAlgorithm, LocalDate.now().plusMonths(2), mfa)
+                    .thenCompose(UserContext::revokeOtherSessions);
         });
+    }
+
+    /** Auth keys of other sessions stop working; this one registers a new key when it next needs one */
+    private static CompletableFuture<UserContext> revokeOtherSessions(UserContext context) {
+        return Futures.asyncExceptionally(
+                () -> new TimeLimitedClient.SignedRequest(Account.REVOKE_AUTH_KEYS_PATH, System.currentTimeMillis())
+                        .sign(context.signer.secret)
+                        .thenCompose(signed -> context.network.account.revokeAuthKeys(context.username, signed))
+                        .thenApply(done -> context),
+                t -> {
+                    LOG.log(Level.INFO, "Couldn't revoke auth keys: " + t.getMessage());
+                    return Futures.of(context);
+                });
     }
 
     public CompletableFuture<UserContext> changePassword(String oldPassword,
@@ -4095,15 +4109,23 @@ public class UserContext {
     @JsMethod
     public CompletableFuture<WriterUsageInfo> getWriteShareQuota(Path path) {
         return getWriteShareRoot(path)
-                .thenCompose(file -> network.spaceUsage.getWriterUsage(signer.publicKeyHash, file.writer(), signer.secret));
+                .thenCompose(file -> authoriser.withSignedRequest(SpaceUsage.writerUsagePath(signer.publicKeyHash, file.writer()),
+                        signedRequest -> network.spaceUsage.getWriterUsage(signer.publicKeyHash, file.writer(), signedRequest)));
     }
 
     /**
      * @return every writing space of ours with a limit on its space
      */
     @JsMethod
+    public CompletableFuture<List<MultiFactorAuthMethod>> getSecondAuthMethods() {
+        return authoriser.withSignedRequest(Constants.LOGIN_URL + "listMfa",
+                signedRequest -> network.account.getSecondAuthMethods(username, signedRequest));
+    }
+
+    @JsMethod
     public CompletableFuture<List<WriterUsageInfo>> getWriteShareQuotas() {
-        return network.spaceUsage.getWriterQuotas(signer);
+        return authoriser.withSignedRequest(SpaceUsage.writerQuotasPath(),
+                signedRequest -> network.spaceUsage.getWriterQuotas(signer.publicKeyHash, signedRequest));
     }
 
     /** For someone we have shared a folder with, with write access.
@@ -4557,8 +4579,8 @@ public class UserContext {
     }
 
     public CompletableFuture<List<BlindFollowRequest>> getFollowRequests() {
-        return TimeLimitedClient.signNow(signer.secret)
-                .thenCompose(auth -> network.social.getFollowRequests(signer.publicKeyHash, auth)).thenApply(reqs -> {
+        return authoriser.withSignedTime(SocialNetwork.FOLLOW_REQUESTS_PATH,
+                auth -> network.social.getFollowRequests(signer.publicKeyHash, auth)).thenApply(reqs -> {
                     CborObject cbor = CborObject.fromByteArray(reqs);
                     if (!(cbor instanceof CborObject.CborList))
                         throw new IllegalStateException("Invalid cbor for list of follow requests: " + cbor);
@@ -5685,12 +5707,14 @@ public class UserContext {
 
     public void logout() {
         entrie = TrieNodeImpl.empty();
+        if (authoriser != null)
+            authoriser.revoke().exceptionally(t -> false);
     }
 
     @JsMethod
     public CompletableFuture<List<ServerMessage>> getNewMessages() {
         //get all messages not dismissed
-        return network.serverMessager.getMessages(username, signer.secret);
+        return authoriser.withSignedRequest(Constants.SERVER_MESSAGE_URL + "retrieve", auth -> network.serverMessager.getMessages(username, auth));
     }
 
     @JsMethod
@@ -5698,7 +5722,7 @@ public class UserContext {
         if (this.username == null) {
             return Futures.of(Collections.emptyList());
         }
-        return network.serverMessager.getMessages(username, signer.secret).thenApply(ServerConversation::combine);
+        return authoriser.withSignedRequest(Constants.SERVER_MESSAGE_URL + "retrieve", auth -> network.serverMessager.getMessages(username, auth)).thenApply(ServerConversation::combine);
     }
 
     @JsMethod

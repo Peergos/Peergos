@@ -6,6 +6,7 @@ import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.crypto.random.*;
 import peergos.shared.io.ipfs.Multihash;
+import peergos.server.util.*;
 import peergos.shared.storage.*;
 import peergos.shared.storage.controller.*;
 import peergos.shared.util.*;
@@ -41,6 +42,9 @@ public interface QuotaAdmin extends QuotaControl {
     boolean removeToken(String token);
 
     default void setPki(CoreNode core) {}
+
+    /** How to check the time-limited auth of quota and payment property reads, where they are checked here */
+    default void setTimeLimitedAuth(TimeLimitedAuth auth) {}
 
     default String generateToken(SafeRandom rnd) {
         String token = ArrayOps.bytesToHex(rnd.randomBytes(32));

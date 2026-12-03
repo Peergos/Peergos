@@ -133,4 +133,19 @@ public class LocalOnlyAccount implements Account {
     public CompletableFuture<Boolean> deleteSecondFactor(String username, byte[] credentialId, byte[] auth) {
         return target.deleteSecondFactor(username, credentialId, auth);
     }
+
+    @Override
+    public CompletableFuture<Boolean> registerAuthKey(String username, byte[] signedRegistration) {
+        return target.registerAuthKey(username, signedRegistration);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> revokeAuthKey(String username, byte[] keyId, byte[] auth) {
+        return target.revokeAuthKey(username, keyId, auth);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> revokeAuthKeys(String username, byte[] signedRequest) {
+        return target.revokeAuthKeys(username, signedRequest);
+    }
 }

@@ -1020,6 +1020,8 @@ public class Main extends Builder {
             Origin origin = new Origin(publicHostname.map(host -> (isLanIP(host) ? "http://" : "https://") + host).orElse("http://localhost:" + webPort));
             String rpId = publicHostname.orElse("localhost");
             JdbcAccount rawAccount = new JdbcAccount(getDBConnector(a, "account-sql-file", dbConnectionPool), sqlCommands, origin, rpId);
+            AuthKeyStore authKeys = new AuthKeyStore(getDBConnector(a, "account-sql-file", dbConnectionPool), sqlCommands);
+            TimeLimitedAuth timeLimitedAuth = new TimeLimitedAuth(authKeys, hasher);
             Account account = new AccountWithStorage(localStorageForLinks, localPointers, rawAccount);
             AccountProxy accountProxy = new HttpAccount(p2pHttpProxy, pkiServerNodeId);
 
@@ -1037,6 +1039,7 @@ public class Main extends Builder {
                     rawSocial, usageStore, userQuotas, rawAccount, batStore, account, linkCounts, crypto);
             localStorage.setPki(core);
             userQuotas.setPki(core);
+            userQuotas.setTimeLimitedAuth(timeLimitedAuth);
 
             boolean useS3 = S3Config.useS3(a);
             // without a local ipfs an S3 blockstore is gc'd separately
@@ -1089,7 +1092,7 @@ public class Main extends Builder {
             if (a.getBoolean("update-usage", true))
                 new Thread(() -> SpaceCheckingKeyFilter.update(usageStore, userQuotas, core, localPointers, localStorage, hasher)).start();
             SpaceCheckingKeyFilter spaceChecker = new SpaceCheckingKeyFilter(core, localPointers, localStorage,
-                    hasher, userQuotas, usageStore, a.getLong(QUOTA_UPLOAD_LIMIT_SECONDS.name, 3600));
+                    hasher, userQuotas, usageStore, a.getLong(QUOTA_UPLOAD_LIMIT_SECONDS.name, 3600), timeLimitedAuth);
             CorenodeEventPropagator corePropagator = new CorenodeEventPropagator(signupFilter);
             corePropagator.addListener(spaceChecker::accept);
             MutableEventPropagator localMutable = new MutableEventPropagator(localPointers);
@@ -1160,7 +1163,7 @@ public class Main extends Builder {
 
             SocialNetworkProxy httpSocial = new HttpSocialNetwork(p2pHttpProxy, p2pHttpProxy);
 
-            SocialNetwork local = UserRepository.build(localStorage, rawSocial, hasher);
+            SocialNetwork local = UserRepository.build(localStorage, rawSocial, hasher, timeLimitedAuth);
             SocialNetwork p2pSocial = new ProxyingSocialNetwork(nodeIds, core, local, httpSocial);
 
             Set<String> adminUsernames = Arrays.asList(a.getArg("admin-usernames", "").split(","))
@@ -1168,19 +1171,21 @@ public class Main extends Builder {
                     .filter(n -> ! n.isEmpty())
                     .collect(Collectors.toSet());
             boolean enableWaitlist = a.getBoolean("enable-wait-list", false);
-            Admin storageAdmin = new Admin(adminUsernames, userQuotas, core, localStorage, enableWaitlist);
+            Admin storageAdmin = new Admin(adminUsernames, userQuotas, core, localStorage, enableWaitlist, timeLimitedAuth);
             ProxyingSpaceUsage p2pSpaceUsage = new ProxyingSpaceUsage(nodeIds, corePropagator, spaceChecker, httpSpaceUsage);
 
             Account p2pAccount = new ProxyingAccount(nodeIds, core, account, accountProxy, weMirror);
             boolean isPublicServer = a.getBoolean("public-server", false);
             boolean allowExternalLogin = a.getBoolean("allow-external-login", !isPublicServer);
-            LocalOnlyAccount verifyingAccount = new LocalOnlyAccount(new VerifyingAccount(p2pAccount, core, localStorage), userQuotas, core, nodeIds, allowExternalLogin);
+            LocalOnlyAccount verifyingAccount = new LocalOnlyAccount(new VerifyingAccount(p2pAccount, core, localStorage, nodeIds, Optional.of(authKeys), timeLimitedAuth), userQuotas, core, nodeIds, allowExternalLogin);
             ContentAddressedStorage cachingStorage = new AuthedCachingStorage(p2pDht, blockAuth, hasher, blockCacheSize, maxCachedBlockSize);
             ContentAddressedStorage p2pInboundCachingStorage = new AuthedCachingStorage(p2pInboundStorage, blockAuth, hasher, blockCacheSize, maxCachedBlockSize);
 
-            ProxyingBatCave p2pBats = new ProxyingBatCave(nodeIds, core, batStore, new HttpBatCave(p2pHttpProxy, p2pHttpProxy));
+            ProxyingBatCave p2pBats = new ProxyingBatCave(nodeIds, core,
+                    new VerifyingBatCave(batStore, core, localStorage, timeLimitedAuth), new HttpBatCave(p2pHttpProxy, p2pHttpProxy));
             ServerMessageStore serverMessages = new ServerMessageStore(getDBConnector(a, "server-messages-sql-file", dbConnectionPool),
                     sqlCommands, core, p2pDht);
+            serverMessages.setTimeLimitedAuth(timeLimitedAuth);
             SyncRunner.ThreadBased syncer = new SyncRunner.ThreadBased(a, cachingStorage, p2mMutable, corePropagator, crypto);
 
             Path jsonSyncConfig = a.getPeergosDir().resolve(SyncConfigHandler.SYNC_CONFIG_FILENAME);

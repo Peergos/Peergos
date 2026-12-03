@@ -2,6 +2,7 @@ package peergos.server.messages;
 
 import peergos.server.sql.*;
 import peergos.server.util.Logging;
+import peergos.server.util.TimeLimitedAuth;
 import peergos.shared.cbor.*;
 import peergos.shared.corenode.*;
 import peergos.shared.crypto.asymmetric.*;
@@ -35,6 +36,8 @@ public class ServerMessageStore implements ServerMessager {
     private final ContentAddressedStorage ipfs;
     private volatile boolean isClosed;
 
+    private TimeLimitedAuth auth = TimeLimitedAuth.IDENTITY_ONLY;
+
     public ServerMessageStore(Supplier<Connection> conn, SqlSupplier commands, CoreNode pki, ContentAddressedStorage ipfs) {
         this.conn = conn;
         this.commands = commands;
@@ -65,8 +68,15 @@ public class ServerMessageStore implements ServerMessager {
         }
     }
 
+    public void setTimeLimitedAuth(TimeLimitedAuth auth) {
+        this.auth = auth;
+    }
+
     @Override
-    public CompletableFuture<List<ServerMessage>> getMessages(String username, byte[] auth) {
+    public CompletableFuture<List<ServerMessage>> getMessages(String username, byte[] signedRequest) {
+        PublicKeyHash identity = pki.getPublicKeyHash(username).join()
+                .orElseThrow(() -> new IllegalStateException("Unknown user " + username));
+        auth.isAllowed(Constants.SERVER_MESSAGE_URL + "retrieve", signedRequest, 300, ipfs, identity);
         List<ServerMessage> all = getMessages(username);
         List<ServerConversation> allConvs = ServerConversation.combine(all);
         List<ServerMessage> live = allConvs.stream()

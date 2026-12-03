@@ -40,6 +40,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
     private final QuotaAdmin quotaAdmin;
     private final UsageStore usageStore;
     private final WriterQuotas writerQuotas;
+    private final TimeLimitedAuth auth;
     private static final ExecutorService VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
     private final AtomicBoolean isRunning = new AtomicBoolean(true);
     private final BlockingQueue<MutableEvent> mutableQueue = new ArrayBlockingQueue<>(1000);
@@ -63,6 +64,18 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                                   QuotaAdmin quotaAdmin,
                                   UsageStore usageStore,
                                   long quotaUploadLimitSeconds) {
+        this(core, mutable, dht, hasher, quotaAdmin, usageStore, quotaUploadLimitSeconds, TimeLimitedAuth.IDENTITY_ONLY);
+    }
+
+    public SpaceCheckingKeyFilter(CoreNode core,
+                                  MutablePointers mutable,
+                                  DeletableContentAddressedStorage dht,
+                                  Hasher hasher,
+                                  QuotaAdmin quotaAdmin,
+                                  UsageStore usageStore,
+                                  long quotaUploadLimitSeconds,
+                                  TimeLimitedAuth auth) {
+        this.auth = auth;
         this.core = core;
         this.mutable = mutable;
         this.dht = dht;
@@ -552,7 +565,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
 
     @Override
     public CompletableFuture<Long> getUsage(PublicKeyHash owner, byte[] signedTime, boolean local) {
-        TimeLimited.isAllowedTime(signedTime, 300, dht, owner);
+        auth.isAllowedTime(USAGE_PATH, signedTime, 300, dht, owner);
         String user = usageStore.getOwner(owner);
         UserUsage usage = usageStore.getUsage(user);
         if (usage == null)
@@ -567,7 +580,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
 
     @Override
     public CompletableFuture<Long> getQuota(PublicKeyHash owner, byte[] signedTime) {
-        TimeLimited.isAllowedTime(signedTime, 24*3600, dht, owner);
+        auth.isAllowedTime(QUOTA_PATH, signedTime, 24*3600, dht, owner);
         String user = usageStore.getOwner(owner);
         return quotaAdmin.getQuota(user, owner, signedTime);
     }
@@ -600,7 +613,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
 
     @Override
     public CompletableFuture<List<WriterUsageInfo>> getWriterQuotas(PublicKeyHash owner, byte[] signedRequest) {
-        TimeLimited.isAllowed(SpaceUsage.writerQuotasPath(), signedRequest, 300, dht, owner);
+        auth.isAllowed(SpaceUsage.writerQuotasPath(), signedRequest, 300, dht, owner);
         String username = usageStore.getOwner(owner);
         List<WriterUsageInfo> res = usageStore.getWriterQuotas(username).keySet().stream()
                 .map(this::getWriterUsage)
@@ -613,12 +626,12 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
         PublicSigningKey writerKey = dht.getSigningKey(owner, writer).join()
                 .orElseThrow(() -> new IllegalStateException("Couldn't retrieve writer key!"));
         String path = SpaceUsage.writerUsagePath(owner, writer);
-        try {
+        if (writer.equals(owner))
+            auth.isAllowed(path, signedRequest, 300, dht, owner);
+        else try {
             TimeLimited.isAllowed(path, signedRequest, 300, writerKey);
         } catch (Exception e) {
-            if (writer.equals(owner))
-                throw e;
-            TimeLimited.isAllowed(path, signedRequest, 300, dht, owner);
+            auth.isAllowed(path, signedRequest, 300, dht, owner);
         }
         String username = usageStore.getOwner(owner);
         if (! username.equals(usageStore.getOwner(writer)))

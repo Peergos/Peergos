@@ -44,17 +44,19 @@ public class UserRepository implements SocialNetwork, MutablePointers {
     private final JdbcIpnsAndSocial store;
     private final List<Multihash> us;
     private final Hasher hasher;
+    private final TimeLimitedAuth auth;
 
-    public UserRepository(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial store, Hasher hasher) {
+    public UserRepository(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial store, Hasher hasher, TimeLimitedAuth auth) {
         this.ipfs = ipfs;
         this.store = store;
         this.us = List.of(ipfs.id().join());
         this.hasher = hasher;
+        this.auth = auth;
     }
 
     @Override
     public CompletableFuture<byte[]> getFollowRequests(PublicKeyHash owner, byte[] signedTime) {
-        TimeLimited.isAllowedTime(signedTime, 300, ipfs, owner);
+        auth.isAllowedTime(FOLLOW_REQUESTS_PATH, signedTime, 300, ipfs, owner);
         return store.getFollowRequests(owner);
     }
 
@@ -165,6 +167,10 @@ public class UserRepository implements SocialNetwork, MutablePointers {
     }
 
     public static UserRepository build(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial sqlNode, Hasher h) {
-        return new UserRepository(ipfs, sqlNode, h);
+        return new UserRepository(ipfs, sqlNode, h, TimeLimitedAuth.IDENTITY_ONLY);
+    }
+
+    public static UserRepository build(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial sqlNode, Hasher h, TimeLimitedAuth auth) {
+        return new UserRepository(ipfs, sqlNode, h, auth);
     }
 }

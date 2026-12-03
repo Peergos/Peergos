@@ -23,7 +23,8 @@ public enum SigningDomain {
     IPNS("ipns"),
     LOGIN("login"),
     IDENTITY_LINK("identity-link"),
-    FOLLOW_REQUEST_REMOVAL("follow-request-removal");
+    FOLLOW_REQUEST_REMOVAL("follow-request-removal"),
+    AUTH_KEY("auth-key");
 
     public final String label;
 

@@ -58,8 +58,8 @@ public class ServerMessageHandler implements HttpHandler {
 
             switch (method) {
                 case "retrieve": {
+                    // checked by the store
                     byte[] auth = ArrayOps.hexToBytes(last.apply("auth"));
-                    TimeLimited.isAllowed(path, auth, 300, ipfs, pki.getPublicKeyHash(username).join().get());
                     result = new CborObject.CborList(store.getMessages(username, auth).join()
                             .stream()
                             .map(Cborable::toCbor)

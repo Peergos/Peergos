@@ -150,4 +150,30 @@ public interface Account {
                 .thenCompose(auth -> deleteSecondFactor(username, credentialId, auth));
     }
 
+
+    String REVOKE_AUTH_KEY_PATH = Constants.LOGIN_URL + "revokeAuthKey";
+    String REVOKE_AUTH_KEYS_PATH = Constants.LOGIN_URL + "revokeAuthKeys";
+
+    /** Register an auth key with the user's home server, for their time-limited reads
+     *
+     * @param signedRegistration an AuthKey.Registration signed by the identity
+     */
+    default CompletableFuture<Boolean> registerAuthKey(String username, byte[] signedRegistration) {
+        throw new IllegalStateException("Unsupported operation!");
+    }
+
+    /**
+     * @param auth for REVOKE_AUTH_KEY_PATH, from one of the identity's auth keys, or the identity
+     */
+    default CompletableFuture<Boolean> revokeAuthKey(String username, byte[] keyId, byte[] auth) {
+        throw new IllegalStateException("Unsupported operation!");
+    }
+
+    /** Revoke all of the identity's auth keys
+     *
+     * @param signedRequest a TimeLimitedClient.SignedRequest for REVOKE_AUTH_KEYS_PATH, signed by the identity
+     */
+    default CompletableFuture<Boolean> revokeAuthKeys(String username, byte[] signedRequest) {
+        throw new IllegalStateException("Unsupported operation!");
+    }
 }

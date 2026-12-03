@@ -1,10 +1,13 @@
 package peergos.shared.social;
 
 import peergos.shared.crypto.hash.*;
+import peergos.shared.util.*;
 
 import java.util.concurrent.*;
 
 public interface SocialNetwork {
+
+    String FOLLOW_REQUESTS_PATH = Constants.SOCIAL_URL + "getFollowRequests";
 
     int MAX_PENDING_FOLLOWERS = 100;
 

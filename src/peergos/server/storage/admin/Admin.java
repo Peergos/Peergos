@@ -28,6 +28,7 @@ public class Admin implements InstanceAdmin {
     private final QuotaAdmin quotas;
     private final CoreNode core;
     private final ContentAddressedStorage ipfs;
+    private final TimeLimitedAuth auth;
     private final AtomicLong lastPendingRequestTime = new AtomicLong(System.currentTimeMillis());
     private final AtomicLong lastTokenRequestTime = new AtomicLong(System.currentTimeMillis());
     private final AtomicLong lastTokenListTime = new AtomicLong(System.currentTimeMillis());
@@ -41,7 +42,9 @@ public class Admin implements InstanceAdmin {
                  QuotaAdmin quotas,
                  CoreNode core,
                  ContentAddressedStorage ipfs,
-                 boolean enableWaitList) {
+                 boolean enableWaitList,
+                 TimeLimitedAuth auth) {
+        this.auth = auth;
         this.adminUsernames = adminUsernames;
         this.quotas = quotas;
         this.core = core;
@@ -73,7 +76,7 @@ public class Admin implements InstanceAdmin {
         String username = core.getUsername(adminIdentity).join();
         if (! adminUsernames.contains(username))
             return Futures.of(Collections.emptyList());
-        long time = TimeLimited.isAllowedTime(signedTime, 60, ipfs, adminIdentity);
+        long time = auth.isAllowedTime(Constants.ADMIN_URL + HttpInstanceAdmin.PENDING, signedTime, 60, ipfs, adminIdentity);
         if (lastPendingRequestTime.get() >= time)
             throw new IllegalStateException("Replay attack? Stale auth time for getPendingSpaceRequests");
         lastPendingRequestTime.set(time);
@@ -94,7 +97,7 @@ public class Admin implements InstanceAdmin {
 
     @Override
     public CompletableFuture<Boolean> isAdmin(PublicKeyHash identity, byte[] signedRequest) {
-        TimeLimited.isAllowed(Constants.ADMIN_URL + HttpInstanceAdmin.IS_ADMIN, signedRequest, 60, ipfs, identity);
+        auth.isAllowed(Constants.ADMIN_URL + HttpInstanceAdmin.IS_ADMIN, signedRequest, 60, ipfs, identity);
         return core.getUsername(identity).thenApply(adminUsernames::contains);
     }
 
@@ -106,7 +109,7 @@ public class Admin implements InstanceAdmin {
                                                                            Multihash instanceIdentity,
                                                                            byte[] signedRequest,
                                                                            int count) {
-        spendAdminRequest(Constants.ADMIN_URL + HttpInstanceAdmin.TOKENS, signedRequest, adminIdentity, lastTokenRequestTime);
+        spendAdminRequest(Constants.ADMIN_URL + HttpInstanceAdmin.TOKENS, signedRequest, adminIdentity, lastTokenRequestTime, false);
         if (count < 1 || count > MAX_SIGNUP_TOKENS_PER_REQUEST)
             throw new IllegalArgumentException("Signup tokens are created 1 to " + MAX_SIGNUP_TOKENS_PER_REQUEST + " at a time");
         List<String> tokens = new ArrayList<>();
@@ -117,21 +120,23 @@ public class Admin implements InstanceAdmin {
 
     @Override
     public synchronized CompletableFuture<List<String>> listSignupTokens(PublicKeyHash adminIdentity, byte[] signedRequest) {
-        spendAdminRequest(Constants.ADMIN_URL + HttpInstanceAdmin.LIST_TOKENS, signedRequest, adminIdentity, lastTokenListTime);
+        spendAdminRequest(Constants.ADMIN_URL + HttpInstanceAdmin.LIST_TOKENS, signedRequest, adminIdentity, lastTokenListTime, true);
         return Futures.of(quotas.listTokens());
     }
 
     /** The token is part of the signed path, so a request to withdraw one cannot withdraw another. */
     @Override
     public synchronized CompletableFuture<Boolean> revokeSignupToken(PublicKeyHash adminIdentity, String token, byte[] signedRequest) {
-        spendAdminRequest(Constants.ADMIN_URL + HttpInstanceAdmin.REVOKE_TOKEN + "/" + token, signedRequest, adminIdentity, lastTokenRevokeTime);
+        spendAdminRequest(Constants.ADMIN_URL + HttpInstanceAdmin.REVOKE_TOKEN + "/" + token, signedRequest, adminIdentity, lastTokenRevokeTime, false);
         return Futures.of(quotas.removeToken(token));
     }
 
     /** Checks a request is fresh, signed by an admin for this path, and newer than the last one to
-     *  this call, which it then becomes. */
-    private void spendAdminRequest(String path, byte[] signedRequest, PublicKeyHash adminIdentity, AtomicLong lastTime) {
-        long time = TimeLimited.isAllowed(path, signedRequest, 60, ipfs, adminIdentity);
+     *  this call, which it then becomes. Only a read can be authed by an auth key. */
+    private void spendAdminRequest(String path, byte[] signedRequest, PublicKeyHash adminIdentity, AtomicLong lastTime, boolean isRead) {
+        long time = isRead ?
+                auth.isAllowed(path, signedRequest, 60, ipfs, adminIdentity) :
+                TimeLimited.isAllowed(path, signedRequest, 60, ipfs, adminIdentity);
         String username = core.getUsername(adminIdentity).join();
         if (! adminUsernames.contains(username))
             throw new IllegalStateException("User is not an admin on this instance!");
