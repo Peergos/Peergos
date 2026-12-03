@@ -564,12 +564,21 @@ public class UserContext {
     public CompletableFuture<Boolean> rotateIdentity(String password,
                                                      Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
                                                      Consumer<String> progressCallback) {
-        return (previousIdentity.isPresent() ? Futures.of(true) : canMoveOwnedKeys()).thenCompose(can -> {
-            if (! can) {
-                LOG.info("Not replacing the identity of " + username + ", which owns keys other than its home's writer");
+        // one started is finished, as its home took the first step
+        if (previousIdentity.isPresent())
+            return rotateIdentityChecked(password, mfa, progressCallback);
+        return authoriser.homeAcceptsAuthKeys().thenCompose(newEnough -> {
+            if (! newEnough) {
+                LOG.info("Not replacing the identity of " + username + ", as our home server can't take an SLH-DSA identity's signatures");
                 return Futures.of(false);
             }
-            return rotateIdentityChecked(password, mfa, progressCallback);
+            return canMoveOwnedKeys().thenCompose(can -> {
+                if (! can) {
+                    LOG.info("Not replacing the identity of " + username + ", which owns keys other than its home's writer");
+                    return Futures.of(false);
+                }
+                return rotateIdentityChecked(password, mfa, progressCallback);
+            });
         });
     }
 
@@ -1501,6 +1510,36 @@ public class UserContext {
                                                                Crypto crypto,
                                                                SecretGenerationAlgorithm algorithm,
                                                                Consumer<String> progressCallback) {
+        if (existingIdentity.isPresent() || ! SigningKeyPair.SLHDSA_IDENTITIES)
+            return signUpOnce(username, password, token, existingIdentity, tmpIdentityStore, addCard, expiry, initialNetwork,
+                    crypto, algorithm, progressCallback);
+        // A server older than SLH-DSA identities refuses their signup as too big, as it reads the request, so before
+        // anything is stored. The account starts with an Ed25519 identity there, which a later login replaces once
+        // its server can take an SLH-DSA one's signatures.
+        return Futures.asyncExceptionally(
+                () -> signUpOnce(username, password, token, Optional.of(SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa)),
+                        tmpIdentityStore, addCard, expiry, initialNetwork, crypto, algorithm, progressCallback),
+                t -> {
+                    String message = Exceptions.getRootCause(t).getMessage();
+                    if (message == null || ! message.contains("too big"))
+                        return Futures.errored(t);
+                    LOG.info("Signing up with an Ed25519 identity, as our server refused an SLH-DSA one's signup");
+                    return signUpOnce(username, password, token, Optional.of(SigningKeyPair.random(crypto.random, crypto.signer)),
+                            tmpIdentityStore, addCard, expiry, initialNetwork, crypto, algorithm, progressCallback);
+                });
+    }
+
+    private static CompletableFuture<UserContext> signUpOnce(String username,
+                                                             String password,
+                                                             String token,
+                                                             Optional<SigningKeyPair> existingIdentity,
+                                                             Consumer<String> tmpIdentityStore,
+                                                             Optional<BiFunction<PaymentProperties, SigningPrivateKeyAndPublicHash, CompletableFuture<byte[]>>> addCard,
+                                                             LocalDate expiry,
+                                                             NetworkAccess initialNetwork,
+                                                             Crypto crypto,
+                                                             SecretGenerationAlgorithm algorithm,
+                                                             Consumer<String> progressCallback) {
         // Using a local OpLog that doesn't commit anything allows us to group all the updates into a single atomic call
         OpLog opLog = new OpLog(new ArrayList<>(), null, Optional.empty());
         BufferedNetworkAccess network = NetworkAccess.nonCommittingForSignup(opLog, opLog, opLog, opLog, crypto.hasher);
@@ -3028,14 +3067,12 @@ public class UserContext {
                                 }
                                 // upgrading a legacy account to new style
                                 BoxingKeyPair newBoxingKeypair = newAlgorithm.generateBoxerAndIdentity() ? updatedLogin.getBoxingPair() : boxer;
-                                SigningKeyPair newIdentityPair = SigningKeyPair.randomIdentity(crypto);
-                                PublicSigningKey newIdentityPub = newIdentityPair.publicSigningKey;
-                                return existingLoginSecret.signMessage(newIdentityPub.serialize(), SigningDomain.SIGNING_KEY)
+                                return legacyUpgradeIdentity().thenCompose(newIdentityPair -> existingLoginSecret.signMessage(newIdentityPair.publicSigningKey.serialize(), SigningDomain.SIGNING_KEY)
                                         .thenCompose(signed -> IpfsTransaction.call(existingOwner,
                                                 tid -> network.dhtClient.putSigningKey(
                                                         signed,
                                                         existingOwner,
-                                                        newIdentityPub,
+                                                        newIdentityPair.publicSigningKey,
                                                         tid),
                                                 network.dhtClient
                                         )).thenCompose(newIdentityHash -> {
@@ -3078,9 +3115,19 @@ public class UserContext {
                                                             });
                                                 });
                                             });
-                                        });
+                                        }));
                             });
                 });
+    }
+
+    /** A legacy account's new identity: SLH-DSA if we make those and our home server can take its signatures */
+    private CompletableFuture<SigningKeyPair> legacyUpgradeIdentity() {
+        if (! SigningKeyPair.SLHDSA_IDENTITIES)
+            return Futures.of(SigningKeyPair.random(crypto.random, crypto.signer));
+        return authoriser.homeAcceptsAuthKeys()
+                .thenApply(newEnough -> newEnough ?
+                        SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa) :
+                        SigningKeyPair.random(crypto.random, crypto.signer));
     }
 
     private static CompletableFuture<TrieNode> createEntryDirectory(SigningPrivateKeyAndPublicHash owner,

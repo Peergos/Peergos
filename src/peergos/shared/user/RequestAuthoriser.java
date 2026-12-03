@@ -120,7 +120,11 @@ public class RequestAuthoriser {
                                 home.orElseThrow(() -> new IllegalStateException("No home server for " + username)),
                                 identity.secret))
                         .thenCompose(signed -> network.account.registerAuthKey(username, signed))
-                        .thenApply(done -> Optional.of(k)),
+                        .thenApply(done -> {
+                            if (! done)
+                                throw new IllegalStateException("Auth key refused");
+                            return Optional.of(k);
+                        }),
                 t -> {
                     LOG.log(Level.INFO, "Couldn't register an auth key: " + t.getMessage());
                     synchronized (this) {
@@ -128,6 +132,12 @@ public class RequestAuthoriser {
                     }
                     return Futures.of(Optional.empty());
                 });
+    }
+
+    /** Whether our home server holds an auth key of ours. The releases that take them are those that take
+     *  signatures too big for a url, as an SLH-DSA identity's are, in request bodies. */
+    public CompletableFuture<Boolean> homeAcceptsAuthKeys() {
+        return getKey().thenApply(Optional::isPresent);
     }
 
     /** Stop this session's key working, as at logout */

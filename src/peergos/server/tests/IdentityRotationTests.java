@@ -285,6 +285,87 @@ public class IdentityRotationTests {
         upload(upgraded, "b.bin");
     }
 
+    /** A home server older than auth keys can't take an SLH-DSA identity's signatures, which go in request bodies */
+    @Test
+    public void anIdentityIsOnlyReplacedOnceItsHomeServerCanTakeIt() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword();
+        UserContext user = ensureSignedUp(username, password, network.clear(), crypto);
+        byte[] data = upload(user, "a.bin");
+
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+        UserContext onOld = UserContext.signIn(username, password, UserTests::noMfa, withAccount(noAuthKeys()), crypto).join();
+        Assert.assertEquals(user.signer.publicKeyHash, onOld.signer.publicKeyHash);
+        Assert.assertEquals(user.signer.publicKeyHash, chainTail(username));
+        Assert.assertFalse(entryPoints(username, password, user.signer.publicKeyHash).previousIdentity.isPresent());
+
+        UserContext updated = signIn(username, password, true);
+        Assert.assertEquals(PublicSigningKey.Type.SlhdsaSha2_128f, identityType(updated));
+        assertWorks(updated, PathUtil.get(username, "a.bin"), data);
+    }
+
+    @Test
+    public void aLegacyAccountKeepsEd25519OnAnOldHomeServer() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword(), newPassword = generatePassword();
+        UserContext.signUpGeneral(username, password, "", Optional.empty(), id -> {}, Optional.empty(),
+                java.time.LocalDate.now().plusMonths(2), network.clear(), crypto,
+                SecretGenerationAlgorithm.getLegacy(crypto.random), x -> {}).join();
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+        UserContext legacy = UserContext.signIn(username, password, UserTests::noMfa, withAccount(noAuthKeys()), crypto).join();
+        legacy.changePassword(password, newPassword, UserTests::noMfa).join();
+        // still on the old server, so not replaced at this login either
+        UserContext upgraded = UserContext.signIn(username, newPassword, UserTests::noMfa, withAccount(noAuthKeys()), crypto).join();
+        Assert.assertNotEquals(legacy.signer.publicKeyHash, upgraded.signer.publicKeyHash);
+        Assert.assertEquals(upgraded.signer.publicKeyHash, chainTail(username));
+        Assert.assertEquals(PublicSigningKey.Type.Ed25519, identityType(upgraded));
+    }
+
+    /** A server older than SLH-DSA identities refuses their signup as too big, before storing anything */
+    @Test
+    public void aSignupOnAnOldServerFallsBackToEd25519() {
+        CoreNode old = proxy(CoreNode.class, service.coreNode, (m, a) -> m.getName().equals("signup")
+                && ! ((UserPublicKeyLink) a[1]).owner.isEd25519() ?
+                Optional.of(Futures.errored(new IllegalStateException("byte array of size 82083 too big."))) :
+                Optional.empty());
+        NetworkAccess onOld = NetworkAccess.buildBuffered(service.storage, service.bats, old, service.account,
+                service.mutable, 0, service.social, service.controller, service.usage, service.serverMessages,
+                crypto.hasher, Arrays.asList("peergos"), false);
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+        String username = generateUsername(random), password = generatePassword();
+        UserContext user = ensureSignedUp(username, password, onOld, crypto);
+        Assert.assertEquals(PublicSigningKey.Type.Ed25519, identityType(user));
+        Assert.assertEquals(user.signer.publicKeyHash, chainTail(username));
+        upload(user, "a.bin");
+    }
+
+    private static Account noAuthKeys() {
+        return proxy(Account.class, service.account, (m, a) -> m.getName().equals("registerAuthKey") ?
+                Optional.of(Futures.errored(new IllegalStateException("Unimplemented"))) :
+                Optional.empty());
+    }
+
+    private static NetworkAccess withAccount(Account account) {
+        return NetworkAccess.buildBuffered(service.storage, service.bats, service.coreNode, account,
+                service.mutable, 0, service.social, service.controller, service.usage, service.serverMessages,
+                crypto.hasher, Arrays.asList("peergos"), false);
+    }
+
+    /** The target, except for the calls the override answers */
+    @SuppressWarnings("unchecked")
+    private static <T> T proxy(Class<T> type, T target, java.util.function.BiFunction<java.lang.reflect.Method, Object[], Optional<Object>> override) {
+        return (T) java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class[]{type}, (p, m, a) -> {
+            Optional<Object> answer = override.apply(m, a);
+            if (answer.isPresent())
+                return answer.get();
+            try {
+                return m.invoke(target, a);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                throw e.getCause();
+            }
+        });
+    }
+
     private static UserStaticData.EntryPoints entryPoints(String username, String password, PublicKeyHash identity) {
         SecretGenerationAlgorithm algorithm = WriterData.getWriterData(identity, identity, network.mutable, network.dhtClient)
                 .join().props.get().generationAlgorithm.get();
