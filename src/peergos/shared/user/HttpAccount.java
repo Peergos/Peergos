@@ -68,9 +68,8 @@ public class HttpAccount implements AccountProxy {
                                                     LoginData login,
                                                     byte[] auth,
                                                     boolean forceLocal) {
-        return poster.postUnzip(urlPrefix + Constants.LOGIN_URL + "setLogin?username=" + login.username
-                + "&auth=" + ArrayOps.bytesToHex(auth)
-                + "&local=" + forceLocal, login.serialize()).thenApply(res -> {
+        return AuthTransport.sendWithBody(poster, urlPrefix + Constants.LOGIN_URL + "setLogin?username=" + login.username
+                + "&local=" + forceLocal, "auth", auth, login.serialize(), true).thenApply(res -> {
             DataInputStream din = new DataInputStream(new ByteArrayInputStream(res));
             try {
                 return din.readBoolean();
@@ -170,8 +169,7 @@ public class HttpAccount implements AccountProxy {
                                                                                 HttpPoster poster,
                                                                                 String username,
                                                                                 byte[] auth) {
-        return poster.get(urlPrefix + Constants.LOGIN_URL + "listMfa?username=" + username
-                        + "&auth=" + ArrayOps.bytesToHex(auth))
+        return AuthTransport.send(poster, urlPrefix + Constants.LOGIN_URL + "listMfa?username=" + username, "auth", auth)
                 .thenApply(res -> ((CborObject.CborList)CborObject.fromByteArray(res)).map(MultiFactorAuthMethod::fromCbor));
     }
 
@@ -186,8 +184,7 @@ public class HttpAccount implements AccountProxy {
     }
 
     private CompletableFuture<TotpKey> addTotpFactor(String urlPrefix, HttpPoster poster, String username, byte[] auth) {
-        return poster.get(urlPrefix + Constants.LOGIN_URL + "addTotp?username=" + username
-                        + "&auth=" + ArrayOps.bytesToHex(auth))
+        return AuthTransport.send(poster, urlPrefix + Constants.LOGIN_URL + "addTotp?username=" + username, "auth", auth)
                 .thenApply(res -> TotpKey.fromString(new String(res)));
     }
 
@@ -202,9 +199,8 @@ public class HttpAccount implements AccountProxy {
     }
 
     private CompletableFuture<TotpKey> addMountFactor(String urlPrefix, HttpPoster poster, String username, String name, byte[] auth) {
-        return poster.get(urlPrefix + Constants.LOGIN_URL + "addMount?username=" + username
-                        + "&name=" + encode(name) // mount names have spaces in them
-                        + "&auth=" + ArrayOps.bytesToHex(auth))
+        return AuthTransport.send(poster, urlPrefix + Constants.LOGIN_URL + "addMount?username=" + username
+                        + "&name=" + encode(name), "auth", auth) // mount names have spaces in them
                 .thenApply(res -> TotpKey.fromString(new String(res)));
     }
 
@@ -224,10 +220,9 @@ public class HttpAccount implements AccountProxy {
                                                          byte[] credentialId,
                                                          String code,
                                                          byte[] auth) {
-        return poster.get(urlPrefix + Constants.LOGIN_URL + "enableMount?username=" + username
+        return AuthTransport.send(poster, urlPrefix + Constants.LOGIN_URL + "enableMount?username=" + username
                         + "&credid=" + ArrayOps.bytesToHex(credentialId)
-                        + "&auth=" + ArrayOps.bytesToHex(auth)
-                        + "&code=" + code)
+                        + "&code=" + code, "auth", auth)
                 .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
     }
 
@@ -242,8 +237,7 @@ public class HttpAccount implements AccountProxy {
     }
 
     private CompletableFuture<BackupCodes> generateBackupCodes(String urlPrefix, HttpPoster poster, String username, byte[] auth) {
-        return poster.get(urlPrefix + Constants.LOGIN_URL + "genBackupCodes?username=" + username
-                        + "&auth=" + ArrayOps.bytesToHex(auth))
+        return AuthTransport.send(poster, urlPrefix + Constants.LOGIN_URL + "genBackupCodes?username=" + username, "auth", auth)
                 .thenApply(res -> BackupCodes.fromCbor(CborObject.fromByteArray(res)));
     }
 
@@ -258,8 +252,7 @@ public class HttpAccount implements AccountProxy {
     }
 
     private CompletableFuture<byte[]> registerSecurityKeyStart(String urlPrefix, HttpPoster poster, String username, byte[] auth) {
-        return poster.get(urlPrefix + Constants.LOGIN_URL + "registerWebauthnStart?username=" + username
-                + "&auth=" + ArrayOps.bytesToHex(auth));
+        return AuthTransport.send(poster, urlPrefix + Constants.LOGIN_URL + "registerWebauthnStart?username=" + username, "auth", auth);
     }
 
     @Override
@@ -273,9 +266,8 @@ public class HttpAccount implements AccountProxy {
     }
 
     private CompletableFuture<Boolean> registerSecurityKeyComplete(String urlPrefix, HttpPoster poster, String username, String keyName, MultiFactorAuthResponse resp, byte[] auth) {
-        return poster.post(urlPrefix + Constants.LOGIN_URL + "registerWebauthnComplete?username=" + username
-                        + "&keyname=" + keyName
-                        + "&auth=" + ArrayOps.bytesToHex(auth), resp.serialize(), true)
+        return AuthTransport.sendWithBody(poster, urlPrefix + Constants.LOGIN_URL + "registerWebauthnComplete?username=" + username
+                        + "&keyname=" + keyName, "auth", auth, resp.serialize(), true)
                 .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
     }
 
@@ -295,10 +287,9 @@ public class HttpAccount implements AccountProxy {
                                                         byte[] credentialId,
                                                         String code,
                                                         byte[] auth) {
-        return poster.get(urlPrefix + Constants.LOGIN_URL + "enableTotp?username=" + username
+        return AuthTransport.send(poster, urlPrefix + Constants.LOGIN_URL + "enableTotp?username=" + username
                         + "&credid=" + ArrayOps.bytesToHex(credentialId)
-                        + "&auth=" + ArrayOps.bytesToHex(auth)
-                        + "&code=" + code)
+                        + "&code=" + code, "auth", auth)
                 .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
     }
 
@@ -317,9 +308,8 @@ public class HttpAccount implements AccountProxy {
                                                           String username,
                                                           byte[] credentialId,
                                                           byte[] auth) {
-        return poster.get(urlPrefix + Constants.LOGIN_URL + "deleteMfa?username=" + username
-                        + "&credid=" + ArrayOps.bytesToHex(credentialId)
-                        + "&auth=" + ArrayOps.bytesToHex(auth))
+        return AuthTransport.send(poster, urlPrefix + Constants.LOGIN_URL + "deleteMfa?username=" + username
+                        + "&credid=" + ArrayOps.bytesToHex(credentialId), "auth", auth)
                 .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
     }
 

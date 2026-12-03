@@ -64,8 +64,7 @@ public class HttpSocialNetwork implements SocialNetworkProxy {
 
     private CompletableFuture<byte[]> getFollowRequests(String urlPrefix, HttpPoster poster, PublicKeyHash owner, byte[] signedTime)
     {
-        return poster.get(urlPrefix + Constants.SOCIAL_URL + "getFollowRequests?owner=" + encode(owner.toString())
-                + "&auth=" + ArrayOps.bytesToHex(signedTime)).thenApply(res -> {
+        return AuthTransport.send(poster, urlPrefix + Constants.SOCIAL_URL + "getFollowRequests?owner=" + encode(owner.toString()), "auth", signedTime).thenApply(res -> {
             DataInputStream din = new DataInputStream(new ByteArrayInputStream(res));
             try {
                 return CoreNodeUtils.deserializeByteArray(din);

@@ -50,13 +50,13 @@ public class SpaceHandler implements HttpHandler {
 
             switch (method) {
                 case "payment-properties": {
-                    byte[] signedTime = ArrayOps.hexToBytes(last.apply("auth"));
+                    byte[] signedTime = HttpUtil.signature(exchange, params, "auth");
                     boolean newClientSecret = Boolean.parseBoolean(last.apply("new-client-secret"));
                     result = spaceUsage.getPaymentProperties(owner, newClientSecret, signedTime).join().toCbor();
                     break;
                 }
                 case "usage": {
-                    byte[] signedTime = ArrayOps.hexToBytes(last.apply("auth"));
+                    byte[] signedTime = HttpUtil.signature(exchange, params, "auth");
                     boolean localUsage = params.containsKey("local") ?
                             Boolean.parseBoolean(last.apply("local")) :
                             false;
@@ -65,30 +65,28 @@ public class SpaceHandler implements HttpHandler {
                     break;
                 }
                 case "quota": {
-                    byte[] signedTime = ArrayOps.hexToBytes(last.apply("auth"));
+                    byte[] signedTime = HttpUtil.signature(exchange, params, "auth");
                     long quota = spaceUsage.getQuota(owner, signedTime).join();
                     result = new CborObject.CborLong(quota);
                     break;
                 }
                 case "request": {
-                    byte[] signedReq = ArrayOps.hexToBytes(last.apply("req"));
+                    byte[] signedReq = HttpUtil.signature(exchange, params, "req");
                     result = spaceUsage.requestQuota(owner, signedReq,  0).join();
                     break;
                 }
                 case "set-writer-quota": {
-                    byte[] signedReq = ArrayOps.hexToBytes(last.apply("req"));
+                    byte[] signedReq = HttpUtil.signature(exchange, params, "req");
                     result = new CborObject.CborBoolean(spaceUsage.setWriterQuota(owner, signedReq).join());
                     break;
                 }
                 case "writer-quotas": {
-                    byte[] signedRequest = ArrayOps.hexToBytes(last.apply("auth"));
+                    byte[] signedRequest = HttpUtil.signature(exchange, params, "auth");
                     result = new CborObject.CborList(spaceUsage.getWriterQuotas(owner, signedRequest).join());
                     break;
                 }
                 case "writer-usage": {
-                    byte[] signedRequest = params.containsKey("auth") ?
-                            ArrayOps.hexToBytes(last.apply("auth")) :
-                            Serialize.readFully(exchange.getRequestBody(), 16 * 1024 + PublicSigningKey.MAX_SIGNATURE_BYTES);
+                    byte[] signedRequest = HttpUtil.signature(exchange, params, "auth");
                     PublicKeyHash writer = PublicKeyHash.fromString(last.apply("writer"));
                     result = spaceUsage.getWriterUsage(owner, writer, signedRequest).join();
                     break;

@@ -42,10 +42,9 @@ public class HttpSpaceUsage implements SpaceUsageProxy {
     }
 
     private CompletableFuture<Long> getUsage(String urlPrefix, HttpPoster poster, PublicKeyHash owner, byte[] signedTime, boolean local) {
-        return poster.get(urlPrefix + Constants.SPACE_USAGE_URL
+        return AuthTransport.send(poster, urlPrefix + Constants.SPACE_USAGE_URL
                 + "usage?owner=" + encode(owner.toString())
-                + "&local=" + local
-                + "&auth=" + ArrayOps.bytesToHex(signedTime)).thenApply(res -> {
+                + "&local=" + local, "auth", signedTime).thenApply(res -> {
             return ((CborObject.CborLong)CborObject.fromByteArray(res)).value;
         });
     }
@@ -62,9 +61,8 @@ public class HttpSpaceUsage implements SpaceUsageProxy {
 
     private CompletableFuture<PaymentProperties> getPaymentProperties(String urlPrefix, HttpPoster poster, PublicKeyHash owner, boolean newClientSecret, byte[] signedTime)
     {
-        return poster.get(urlPrefix + Constants.SPACE_USAGE_URL + "payment-properties?owner=" + encode(owner.toString())
-                + "&new-client-secret=" + newClientSecret
-                + "&auth=" + ArrayOps.bytesToHex(signedTime))
+        return AuthTransport.send(poster, urlPrefix + Constants.SPACE_USAGE_URL + "payment-properties?owner=" + encode(owner.toString())
+                + "&new-client-secret=" + newClientSecret, "auth", signedTime)
                 .thenApply(res -> PaymentProperties.fromCbor(CborObject.fromByteArray(res)));
     }
 
@@ -80,8 +78,7 @@ public class HttpSpaceUsage implements SpaceUsageProxy {
 
     private CompletableFuture<Long> getQuota(String urlPrefix, HttpPoster poster, PublicKeyHash owner, byte[] signedTime)
     {
-        return poster.get(urlPrefix + Constants.SPACE_USAGE_URL + "quota?owner=" + encode(owner.toString())
-                + "&auth=" + ArrayOps.bytesToHex(signedTime)).thenApply(res -> {
+        return AuthTransport.send(poster, urlPrefix + Constants.SPACE_USAGE_URL + "quota?owner=" + encode(owner.toString()), "auth", signedTime).thenApply(res -> {
             return ((CborObject.CborLong)CborObject.fromByteArray(res)).value;
         });
     }
@@ -97,8 +94,7 @@ public class HttpSpaceUsage implements SpaceUsageProxy {
     }
 
     public CompletableFuture<PaymentProperties> requestSpace(String urlPrefix, HttpPoster poster, PublicKeyHash owner, byte[] signedRequest) {
-        return poster.get(urlPrefix + Constants.SPACE_USAGE_URL + "request?owner=" + encode(owner.toString())
-                + "&req=" + ArrayOps.bytesToHex(signedRequest)).thenApply(res -> {
+        return AuthTransport.send(poster, urlPrefix + Constants.SPACE_USAGE_URL + "request?owner=" + encode(owner.toString()), "req", signedRequest).thenApply(res -> {
             return PaymentProperties.fromCbor(CborObject.fromByteArray(res));
         });
     }
@@ -114,8 +110,7 @@ public class HttpSpaceUsage implements SpaceUsageProxy {
     }
 
     private CompletableFuture<Boolean> setWriterQuota(String urlPrefix, HttpPoster poster, PublicKeyHash owner, byte[] signedRequest) {
-        return poster.get(urlPrefix + Constants.SPACE_USAGE_URL + "set-writer-quota?owner=" + encode(owner.toString())
-                + "&req=" + ArrayOps.bytesToHex(signedRequest))
+        return AuthTransport.send(poster, urlPrefix + Constants.SPACE_USAGE_URL + "set-writer-quota?owner=" + encode(owner.toString()), "req", signedRequest)
                 .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
     }
 
@@ -130,8 +125,7 @@ public class HttpSpaceUsage implements SpaceUsageProxy {
     }
 
     private CompletableFuture<List<WriterUsageInfo>> getWriterQuotas(String urlPrefix, HttpPoster poster, PublicKeyHash owner, byte[] signedRequest) {
-        return poster.get(urlPrefix + Constants.SPACE_USAGE_URL + "writer-quotas?owner=" + encode(owner.toString())
-                + "&auth=" + ArrayOps.bytesToHex(signedRequest))
+        return AuthTransport.send(poster, urlPrefix + Constants.SPACE_USAGE_URL + "writer-quotas?owner=" + encode(owner.toString()), "auth", signedRequest)
                 .thenApply(res -> ((CborObject.CborList)CborObject.fromByteArray(res)).map(WriterUsageInfo::fromCbor));
     }
 

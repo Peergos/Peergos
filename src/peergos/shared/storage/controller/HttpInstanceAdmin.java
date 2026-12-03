@@ -40,46 +40,41 @@ public class HttpInstanceAdmin implements InstanceAdmin {
             PublicKeyHash adminIdentity,
             Multihash instanceIdentity,
             byte[] signedTime) {
-        return poster.get(Constants.ADMIN_URL + PENDING
+        return AuthTransport.send(poster, Constants.ADMIN_URL + PENDING
                 + "?admin=" + encode(adminIdentity.toString())
-                + "&instance=" + encode(instanceIdentity.toString())
-                + "&auth=" + ArrayOps.bytesToHex(signedTime))
+                + "&instance=" + encode(instanceIdentity.toString()), "auth", signedTime)
                 .thenApply(raw -> ((CborObject.CborList)CborObject.fromByteArray(raw))
                         .map(QuotaControl.LabelledSignedSpaceRequest::fromCbor));
     }
 
     @Override
     public CompletableFuture<Boolean> approveSpaceRequest(PublicKeyHash adminIdentity, Multihash instanceIdentity, byte[] signedRequest) {
-        return poster.get(Constants.ADMIN_URL + APPROVE
+        return AuthTransport.send(poster, Constants.ADMIN_URL + APPROVE
                 + "?admin=" + encode(adminIdentity.toString())
-                + "&instance=" + encode(instanceIdentity.toString())
-                + "&req=" + ArrayOps.bytesToHex(signedRequest))
+                + "&instance=" + encode(instanceIdentity.toString()), "req", signedRequest)
                 .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
     }
 
     @Override
     public CompletableFuture<Boolean> isAdmin(PublicKeyHash identity, byte[] signedRequest) {
-        return poster.get(Constants.ADMIN_URL + IS_ADMIN
-                + "?admin=" + encode(identity.toString())
-                + "&auth=" + ArrayOps.bytesToHex(signedRequest))
+        return AuthTransport.send(poster, Constants.ADMIN_URL + IS_ADMIN
+                + "?admin=" + encode(identity.toString()), "auth", signedRequest)
                 .thenApply(raw -> ((CborObject.CborBoolean)CborObject.fromByteArray(raw)).value);
     }
 
     @Override
     public CompletableFuture<List<String>> listSignupTokens(PublicKeyHash adminIdentity, byte[] signedRequest) {
-        return poster.get(Constants.ADMIN_URL + LIST_TOKENS
-                + "?admin=" + encode(adminIdentity.toString())
-                + "&auth=" + ArrayOps.bytesToHex(signedRequest))
+        return AuthTransport.send(poster, Constants.ADMIN_URL + LIST_TOKENS
+                + "?admin=" + encode(adminIdentity.toString()), "auth", signedRequest)
                 .thenApply(raw -> ((CborObject.CborList)CborObject.fromByteArray(raw))
                         .map(c -> ((CborObject.CborString) c).value));
     }
 
     @Override
     public CompletableFuture<Boolean> revokeSignupToken(PublicKeyHash adminIdentity, String token, byte[] signedRequest) {
-        return poster.get(Constants.ADMIN_URL + REVOKE_TOKEN
+        return AuthTransport.send(poster, Constants.ADMIN_URL + REVOKE_TOKEN
                 + "?admin=" + encode(adminIdentity.toString())
-                + "&token=" + encode(token)
-                + "&auth=" + ArrayOps.bytesToHex(signedRequest))
+                + "&token=" + encode(token), "auth", signedRequest)
                 .thenApply(raw -> ((CborObject.CborBoolean)CborObject.fromByteArray(raw)).value);
     }
 
@@ -88,11 +83,10 @@ public class HttpInstanceAdmin implements InstanceAdmin {
                                                               Multihash instanceIdentity,
                                                               byte[] signedRequest,
                                                               int count) {
-        return poster.get(Constants.ADMIN_URL + TOKENS
+        return AuthTransport.send(poster, Constants.ADMIN_URL + TOKENS
                 + "?admin=" + encode(adminIdentity.toString())
                 + "&instance=" + encode(instanceIdentity.toString())
-                + "&auth=" + ArrayOps.bytesToHex(signedRequest)
-                + "&count=" + count)
+                + "&count=" + count, "auth", signedRequest)
                 .thenApply(raw -> ((CborObject.CborList)CborObject.fromByteArray(raw))
                         .map(c -> ((CborObject.CborString) c).value));
     }

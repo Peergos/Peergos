@@ -63,7 +63,7 @@ public class SocialHandler implements HttpHandler {
                     break;
                 case "getFollowRequests":
                     AggregatedMetrics.GET_FOLLOW_REQUEST_COUNTER.inc();
-                    byte[] signedTime = ArrayOps.hexToBytes(last.apply("auth"));
+                    byte[] signedTime = HttpUtil.signature(exchange, params, "auth");
                     byte[] res = social.getFollowRequests(owner, signedTime).get();
                     Serialize.serialize(res, dout);
                     break;

@@ -182,4 +182,9 @@ public class HttpQuotaAdmin implements QuotaAdmin {
     @Override
     public void removeSpaceRequest(String username, byte[] unsigned) {}
 
+
+    @Override
+    public boolean acceptsAuthKeys() {
+        return false;
+    }
 }

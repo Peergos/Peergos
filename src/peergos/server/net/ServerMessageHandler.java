@@ -59,7 +59,7 @@ public class ServerMessageHandler implements HttpHandler {
             switch (method) {
                 case "retrieve": {
                     // checked by the store
-                    byte[] auth = ArrayOps.hexToBytes(last.apply("auth"));
+                    byte[] auth = HttpUtil.signature(exchange, params, "auth");
                     result = new CborObject.CborList(store.getMessages(username, auth).join()
                             .stream()
                             .map(Cborable::toCbor)

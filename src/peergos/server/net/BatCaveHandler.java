@@ -40,13 +40,13 @@ public class BatCaveHandler implements HttpHandler {
 
         Map<String, List<String>> params = HttpUtil.parseQuery(exchange.getRequestURI().getQuery());
         Function<String, String> last = key -> params.get(key).get(params.get(key).size() - 1);
-        byte[] auth = ArrayOps.hexToBytes(last.apply("auth"));
         String username = last.apply("username");
         try {
             if (! HttpUtil.allowedQuery(exchange, isPublicServer)) {
                 exchange.sendResponseHeaders(405, 0);
                 return;
             }
+            byte[] auth = HttpUtil.signature(exchange, params, "auth");
 
             Cborable result;
             switch (method) {

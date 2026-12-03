@@ -60,6 +60,9 @@ public class AccountHandler implements HttpHandler {
         return Either.b(new MultiFactorAuthRequest(filtered, req.challenge));
     }
 
+    // these always carry their auth in the body
+    private static final Set<String> AUTH_KEY_METHODS = Set.of("registerAuthKey", "revokeAuthKey", "revokeAuthKeys");
+
     public void handle(HttpExchange exchange) throws IOException {
         long t1 = System.currentTimeMillis();
         DataInputStream din = new DataInputStream(exchange.getRequestBody());
@@ -74,13 +77,22 @@ public class AccountHandler implements HttpHandler {
         String method = subComponents[0];
 
         Map<String, List<String>> params = HttpUtil.parseQuery(exchange.getRequestURI().getQuery());
-        // the auth key calls carry their auth in the body
         byte[] auth = params.containsKey("auth") ? ArrayOps.hexToBytes(params.get("auth").get(0)) : new byte[0];
         String username = "";
         try {
             if (! HttpUtil.allowedQuery(exchange, isPublicServer)) {
                 exchange.sendResponseHeaders(405, 0);
                 return;
+            }
+            // auth too big for the url is in the body, with the request's own body if it has one
+            if (! params.containsKey("auth") && ! AUTH_KEY_METHODS.contains(method)) {
+                if (method.equals("setLogin") || method.equals("registerWebauthnComplete")) {
+                    Pair<byte[], byte[]> authAndBody = AuthTransport.unwrap(
+                            Serialize.readFully(din, 16384 + 3 * PublicSigningKey.MAX_SIGNATURE_BYTES));
+                    auth = authAndBody.left;
+                    din = new DataInputStream(new ByteArrayInputStream(authAndBody.right));
+                } else
+                    auth = Serialize.readFully(din, 1024 + PublicSigningKey.MAX_SIGNATURE_BYTES);
             }
 
             switch (method) {
