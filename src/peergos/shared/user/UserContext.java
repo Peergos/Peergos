@@ -564,6 +564,34 @@ public class UserContext {
     public CompletableFuture<Boolean> rotateIdentity(String password,
                                                      Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
                                                      Consumer<String> progressCallback) {
+        return (previousIdentity.isPresent() ? Futures.of(true) : canMoveOwnedKeys()).thenCompose(can -> {
+            if (! can) {
+                LOG.info("Not replacing the identity of " + username + ", which owns keys other than its home's writer");
+                return Futures.of(false);
+            }
+            return rotateIdentityChecked(password, mfa, progressCallback);
+        });
+    }
+
+    /** Whether our identity owns only our home's writer, which is all a rotation can give the new identity. One that
+     *  owns more, as the peergos user owns the pki key, which every server finds through its identity, mustn't start
+     *  one it can't finish.
+     */
+    private CompletableFuture<Boolean> canMoveOwnedKeys() {
+        PublicKeyHash identity = signer.publicKeyHash;
+        return WriterData.getWriterData(identity, identity, network.mutable, network.dhtClient)
+                .thenCompose(cwd -> getUserRoot().thenCompose(home -> {
+                    WriterData wd = cwd.props.get();
+                    if (! wd.namedOwnedKeys.isEmpty())
+                        return Futures.of(false);
+                    return wd.directOwnedKeys(identity, network.dhtClient, crypto.hasher)
+                            .thenApply(owned -> owned.stream().allMatch(k -> k.equals(home.writer())));
+                }));
+    }
+
+    private CompletableFuture<Boolean> rotateIdentityChecked(String password,
+                                                             Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                             Consumer<String> progressCallback) {
         progressCallback.accept(UPGRADING_MESSAGE);
         return WriterData.getWriterData(signer.publicKeyHash, signer.publicKeyHash, network.mutable, network.dhtClient)
                 .thenCompose(cwd -> UserUtil.generateUser(username, password, crypto, cwd.props.flatMap(wd -> wd.generationAlgorithm)
@@ -3000,7 +3028,7 @@ public class UserContext {
                                 }
                                 // upgrading a legacy account to new style
                                 BoxingKeyPair newBoxingKeypair = newAlgorithm.generateBoxerAndIdentity() ? updatedLogin.getBoxingPair() : boxer;
-                                SigningKeyPair newIdentityPair = SigningKeyPair.random(crypto.random, crypto.signer);
+                                SigningKeyPair newIdentityPair = SigningKeyPair.randomIdentity(crypto);
                                 PublicSigningKey newIdentityPub = newIdentityPair.publicSigningKey;
                                 return existingLoginSecret.signMessage(newIdentityPub.serialize(), SigningDomain.SIGNING_KEY)
                                         .thenCompose(signed -> IpfsTransaction.call(existingOwner,

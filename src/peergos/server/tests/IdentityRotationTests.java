@@ -203,6 +203,98 @@ public class IdentityRotationTests {
         assertWorks(finished, PathUtil.get(username, "a.bin"), data);
     }
 
+    /** Stopped once the chain names the new identity, before our entry points drop the old one: the next login signs
+     *  as the new identity, and finishes */
+    @Test
+    public void aRotationStoppedAfterTheChainUpdateIsFinished() throws Exception {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword();
+        UserContext user = ensureSignedUp(username, password, network.clear(), crypto);
+        byte[] data = upload(user, "a.bin");
+        PublicKeyHash old = user.signer.publicKeyHash;
+
+        // the entry points can't be written by the new identity, which is the last step
+        Account refusing = (Account) java.lang.reflect.Proxy.newProxyInstance(Account.class.getClassLoader(), new Class[]{Account.class},
+                (proxy, m, a) -> {
+                    if (m.getName().equals("setLoginData") && a[1] instanceof SigningPrivateKeyAndPublicHash
+                            && ! ((SigningPrivateKeyAndPublicHash) a[1]).publicKeyHash.isEd25519())
+                        return Futures.errored(new IllegalStateException("Stopped"));
+                    try {
+                        return m.invoke(service.account, a);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        NetworkAccess stopping = NetworkAccess.buildBuffered(service.storage, service.bats, service.coreNode, refusing,
+                service.mutable, 0, service.social, service.controller, service.usage, service.serverMessages,
+                crypto.hasher, Arrays.asList("peergos"), false);
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+        UserContext stopped = UserContext.signIn(username, password, UserTests::noMfa, stopping, crypto).join();
+        Assert.assertEquals("the stopped login goes on as the old identity", old, stopped.signer.publicKeyHash);
+        PublicKeyHash next = chainTail(username);
+        Assert.assertNotEquals(old, next);
+        Assert.assertTrue(entryPoints(username, password, next).previousIdentity.isPresent());
+
+        UserContext finished = signIn(username, password, false);
+        Assert.assertEquals(next, finished.signer.publicKeyHash);
+        Assert.assertEquals(PublicSigningKey.Type.SlhdsaSha2_128f, identityType(finished));
+        Assert.assertFalse(finished.needsIdentityRotation());
+        Assert.assertFalse(entryPoints(username, password, next).previousIdentity.isPresent());
+        assertWorks(finished, PathUtil.get(username, "a.bin"), data);
+    }
+
+    /** An identity that owns more than its home's writer, as the peergos user owns the pki key, which every server
+     *  finds through that identity, is left as it is: nothing is written for a rotation it couldn't finish */
+    @Test
+    public void anIdentityWithANamedKeyIsLeftAlone() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword();
+        UserContext user = ensureSignedUp(username, password, network.clear(), crypto);
+        SigningKeyPair pki = SigningKeyPair.random(crypto.random, crypto.signer);
+        user.addNamedOwnedKeyAndCommit("pki", new SigningPrivateKeyAndPublicHash(
+                ContentAddressedStorage.hashKey(pki.publicSigningKey), pki.secretSigningKey)).join();
+        byte[] data = upload(user, "a.bin");
+
+        UserContext again = signIn(username, password, true);
+        Assert.assertEquals(user.signer.publicKeyHash, again.signer.publicKeyHash);
+        Assert.assertEquals(user.signer.publicKeyHash, chainTail(username));
+        Assert.assertFalse(entryPoints(username, password, user.signer.publicKeyHash).previousIdentity.isPresent());
+        assertWorks(again, PathUtil.get(username, "a.bin"), data);
+    }
+
+    /** A legacy account's password change gives it a new identity, which is SLH-DSA */
+    @Test
+    public void aLegacyAccountsNewIdentityIsSlhdsa() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword(), newPassword = generatePassword();
+        UserContext legacy = UserContext.signUpGeneral(username, password, "", Optional.empty(), id -> {},
+                Optional.empty(), java.time.LocalDate.now().plusMonths(2), network.clear(), crypto,
+                SecretGenerationAlgorithm.getLegacy(crypto.random), x -> {}).join();
+        legacy = signIn(username, password, true);
+        Assert.assertFalse("a legacy account isn't rotated at login", legacy.needsIdentityRotation());
+        byte[] data = upload(legacy, "a.bin");
+
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+        legacy.changePassword(password, newPassword, UserTests::noMfa).join();
+        UserContext upgraded = signIn(username, newPassword, true);
+        Assert.assertNotEquals(legacy.signer.publicKeyHash, upgraded.signer.publicKeyHash);
+        Assert.assertEquals(PublicSigningKey.Type.SlhdsaSha2_128f, identityType(upgraded));
+        Assert.assertEquals(upgraded.signer.publicKeyHash, chainTail(username));
+        Assert.assertFalse(upgraded.needsIdentityRotation());
+        assertWorks(upgraded, PathUtil.get(username, "a.bin"), data);
+        upload(upgraded, "b.bin");
+    }
+
+    private static UserStaticData.EntryPoints entryPoints(String username, String password, PublicKeyHash identity) {
+        SecretGenerationAlgorithm algorithm = WriterData.getWriterData(identity, identity, network.mutable, network.dhtClient)
+                .join().props.get().generationAlgorithm.get();
+        UserWithRoot credentials = UserUtil.generateUser(username, password, crypto, algorithm).join();
+        return network.account.getLoginData(username, credentials.getUser().publicSigningKey,
+                        TimeLimitedClient.signNow(credentials.getUser().secretSigningKey).join(),
+                        Optional.empty(), Optional.empty(), false, false, false)
+                .join().resp.a().getData(credentials.getRoot());
+    }
+
     private static void assertWorks(UserContext user, Path file, byte[] data) {
         Assert.assertArrayEquals(data, read(user, file));
         Assert.assertTrue(user.getQuota().join() > 0);
