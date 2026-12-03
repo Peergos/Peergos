@@ -8,7 +8,9 @@ import peergos.shared.corenode.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.io.ipfs.*;
 import peergos.shared.login.*;
+import peergos.shared.mutable.*;
 import peergos.shared.storage.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
@@ -25,13 +27,14 @@ public class IdentityRotationTests {
     private static final Crypto crypto = Main.initCrypto();
     private static final Args args = UserTests.useMemoryDbs(UserTests.buildArgs()).with("useIPFS", "false");
     private static NetworkAccess network;
+    private static UserService service;
     private static final Random random = new Random(59);
     private static boolean before;
 
     @BeforeClass
     public static void init() {
         before = SigningKeyPair.SLHDSA_IDENTITIES;
-        UserService service = Main.PKI_INIT.main(args).localApi;
+        service = Main.PKI_INIT.main(args).localApi;
         network = NetworkAccess.buildBuffered(service.storage, service.bats, service.coreNode, service.account,
                 service.mutable, 0, service.social, service.controller, service.usage, service.serverMessages,
                 crypto.hasher, Arrays.asList("peergos"), false);
@@ -99,6 +102,75 @@ public class IdentityRotationTests {
         String laterLink = afterChange.createSecretLink("/" + laterFile, false, Optional.empty(), Optional.<Integer>empty(), "", false)
                 .join().toLinkString(afterChange.signer.publicKeyHash);
         Assert.assertArrayEquals(later, read(UserContext.fromSecretLinkV2(laterLink, () -> Futures.of(""), network.clear(), crypto).join(), laterFile));
+    }
+
+    /** With hybrid writers too, the identity moves first, so the writers' move sends our shares again under it */
+    @Test
+    public void theHybridWriterMoveFollowsTheNewIdentity() {
+        boolean hybridBefore = SigningKeyPair.HYBRID_WRITERS;
+        try {
+            SigningKeyPair.HYBRID_WRITERS = false;
+            SigningKeyPair.SLHDSA_IDENTITIES = false;
+            String username = generateUsername(random), password = generatePassword();
+            UserContext user = ensureSignedUp(username, password, network.clear(), crypto);
+            byte[] data = upload(user, "a.bin");
+            Path file = PathUtil.get(username, "a.bin");
+            String friendPassword = generatePassword();
+            UserContext friend = ensureSignedUp(generateUsername(random), friendPassword, network.clear(), crypto);
+            friendBetweenGroups(List.of(user), List.of(friend));
+            user.shareReadAccessWith(file, Set.of(friend.username)).join();
+            Assert.assertTrue(user.getUserRoot().join().writer().isEd25519());
+
+            SigningKeyPair.HYBRID_WRITERS = true;
+            UserContext moved = signIn(username, password, true);
+            Assert.assertEquals(PublicSigningKey.Type.SlhdsaSha2_128f, identityType(moved));
+            Assert.assertFalse(moved.getUserRoot().join().writer().isEd25519());
+            Assert.assertEquals(moved.signer.publicKeyHash, moved.getUserRoot().join().getPointer().capability.owner);
+            assertWorks(moved, file, data);
+
+            FileWrapper shared = signIn(friend.username, friendPassword, true).getByPath(file).join().get();
+            Assert.assertEquals(moved.signer.publicKeyHash, shared.getPointer().capability.owner);
+            Assert.assertFalse(shared.writer().isEd25519());
+        } finally {
+            SigningKeyPair.HYBRID_WRITERS = hybridBefore;
+        }
+    }
+
+    /** Once Ed25519 is broken anyone can sign as the old identity, so its pointer is frozen */
+    @Test
+    public void aSupersededIdentitysPointerIsFrozen() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword();
+        UserContext user = ensureSignedUp(username, password, network.clear(), crypto);
+        SigningPrivateKeyAndPublicHash old = user.signer;
+        Assert.assertTrue("an identity can write its pointer", rewrite(old));
+
+        UserContext rotated = signIn(username, password, true);
+        Assert.assertNotEquals(old.publicKeyHash, rotated.signer.publicKeyHash);
+        Assert.assertFalse("a superseded identity can't", rewrite(old));
+        Assert.assertTrue("its successor can", rewrite(rotated.signer));
+    }
+
+    /** Write an identity's pointer, at its WriterData with a new login salt, then back */
+    private static boolean rewrite(SigningPrivateKeyAndPublicHash identity) {
+        PublicKeyHash key = identity.publicKeyHash;
+        try {
+            PointerUpdate current = service.mutable.getPointerTarget(key, key, service.storage).join();
+            WriterData changed = WriterData.getWriterData(key, key, service.mutable, service.storage).join().props.get()
+                    .withAlgorithm(SecretGenerationAlgorithm.getDefault(crypto.random));
+            Cid target = IpfsTransaction.call(key, tid -> service.storage.put(key, identity, changed.serialize(), crypto.hasher, tid),
+                    service.storage).join();
+            PointerUpdate next = new PointerUpdate(current.updated, MaybeMultihash.of(target), PointerUpdate.increment(current.sequence));
+            PointerUpdate back = new PointerUpdate(next.updated, current.updated, PointerUpdate.increment(next.sequence));
+            return set(identity, next) && set(identity, back);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static boolean set(SigningPrivateKeyAndPublicHash identity, PointerUpdate update) {
+        byte[] signed = identity.secret.signMessage(update.serialize(), SigningDomain.POINTER).join();
+        return service.mutable.setPointer(identity.publicKeyHash, identity.publicKeyHash, signed).join();
     }
 
     /** Stopped once our entry points hold the new identity, before anything else: the next login, even by a client

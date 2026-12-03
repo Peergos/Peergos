@@ -407,6 +407,20 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                 .orElseThrow(() -> new IllegalStateException("No identity for owner " + owner));
     }
 
+    /** Whether a key was its user's identity, but the chain names another now. Its pointer is frozen: it is still
+     *  signed by its old key, which, once Ed25519 is broken, anyone can sign with. */
+    private boolean isSupersededIdentity(PublicKeyHash key) {
+        String username;
+        try {
+            username = usernameOf(key);
+        } catch (RuntimeException e) {
+            return false;
+        }
+        return core.getPublicKeyHash(username).join()
+                .map(current -> ! current.equals(key))
+                .orElse(false);
+    }
+
     /** Looked up once, and only if ownership has to be checked */
     private Supplier<PublicKeyHash> lazyIdentity(PublicKeyHash owner) {
         PublicKeyHash[] identity = new PublicKeyHash[1];
@@ -710,7 +724,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
         if (! isOwnedWriter(owner, update.writer))
             return false;
         if (update.writer.equals(owner))
-            return true;
+            return ! isSupersededIdentity(owner);
         long now = System.currentTimeMillis();
         List<ProvisionalWriter> creating = new ArrayList<>();
         for (ProvisionalWriter p : usageStore.getProvisional(update.writer)) {
