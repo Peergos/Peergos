@@ -1347,7 +1347,7 @@ public class UserContext {
                     boolean isLegacy = username.equals("peergos") || algorithm.generateBoxerAndIdentity();
                     SigningKeyPair identityPair = isLegacy ?
                             userWithRoot.getUser() :
-                            existingIdentity.orElseGet(() -> SigningKeyPair.random(crypto.random, crypto.signer));
+                            existingIdentity.orElseGet(() -> SigningKeyPair.randomIdentity(crypto));
                     if (addCard.isPresent())
                         tmpIdentityStore.accept(ArrayOps.bytesToHex(identityPair.serialize()));
                     PublicKeyHash identityHash = ContentAddressedStorage.hashKey(identityPair.publicSigningKey);

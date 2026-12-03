@@ -7,6 +7,7 @@ import peergos.server.util.*;
 import peergos.shared.cbor.*;
 import peergos.shared.corenode.*;
 import peergos.shared.crypto.*;
+import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.Multihash;
@@ -165,12 +166,15 @@ public class CoreNodeHandler implements HttpHandler
         dout.write(new CborObject.CborList(chain).serialize());
     }
 
+    // an SLH-DSA identity signs its login data, mirror BAT, pointer and each of its blocks: 7 signatures today
+    private static final int MAX_SIGNUP_OPS_SIZE = 64*1024 + 12 * PublicSigningKey.MAX_SIGNATURE_BYTES;
+
     void signup(DataInputStream din, DataOutputStream dout) throws Exception
     {
         String username = CoreNodeUtils.deserializeString(din);
         byte[] raw = Serialize.deserializeByteArray(din, 2 * UserPublicKeyLink.MAX_SIZE);
         UserPublicKeyLink res = UserPublicKeyLink.fromCbor(CborObject.fromByteArray(raw));
-        OpLog ops = OpLog.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, 64*1024)));
+        OpLog ops = OpLog.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, MAX_SIGNUP_OPS_SIZE)));
         ProofOfWork proof = ProofOfWork.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, 100)));
         String token = CoreNodeUtils.deserializeString(din);
         Optional<RequiredDifficulty> err = coreNode.signup(username, res, ops, proof, token).get();
@@ -197,7 +201,7 @@ public class CoreNodeHandler implements HttpHandler
         String username = CoreNodeUtils.deserializeString(din);
         byte[] raw = Serialize.deserializeByteArray(din, 2 * UserPublicKeyLink.MAX_SIZE);
         UserPublicKeyLink chain = UserPublicKeyLink.fromCbor(CborObject.fromByteArray(raw));
-        OpLog ops = OpLog.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, 64*1024)));
+        OpLog ops = OpLog.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, MAX_SIGNUP_OPS_SIZE)));
         ProofOfWork proof = ProofOfWork.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, 100)));
         byte[] signedSpaceRequest = Serialize.deserializeByteArray(din, 64 * 1024);
         return coreNode.completePaidSignup(username, chain, ops, signedSpaceRequest, proof);

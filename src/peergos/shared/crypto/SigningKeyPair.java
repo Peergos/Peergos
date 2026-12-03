@@ -98,6 +98,15 @@ public class SigningKeyPair implements Cborable
                 random(crypto.random, crypto.signer);
     }
 
+    /** Whether new accounts get SLH-DSA identities, rather than Ed25519 */
+    public static boolean SLHDSA_IDENTITIES = false;
+
+    public static SigningKeyPair randomIdentity(Crypto crypto) {
+        return SLHDSA_IDENTITIES ?
+                randomSlhdsa(crypto.random, crypto.slhdsa) :
+                random(crypto.random, crypto.signer);
+    }
+
     public static SigningKeyPair randomHybrid(SafeRandom random, Ed25519 signer, Mldsa mldsa) {
         SigningKeyPair ed25519 = random(random, signer);
         byte[] seed = new byte[Mldsa.SEED_BYTES];
