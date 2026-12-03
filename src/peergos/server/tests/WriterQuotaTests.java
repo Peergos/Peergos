@@ -706,10 +706,12 @@ public class WriterQuotaTests {
     private static void updateProcessed(PublicKeyHash owner, PublicKeyHash writer, MaybeMultihash from, UsageStore store) throws Exception {
         MaybeMultihash to = service.mutable.getPointerTarget(owner, writer, service.storage).join().updated;
         java.lang.reflect.Method process = SpaceCheckingKeyFilter.class.getDeclaredMethod("processMutablePointerEvent",
-                UsageStore.class, PublicKeyHash.class, PublicKeyHash.class, MaybeMultihash.class, MaybeMultihash.class,
+                UsageStore.class, PublicKeyHash.class, java.util.function.Supplier.class, PublicKeyHash.class,
+                MaybeMultihash.class, MaybeMultihash.class,
                 MutablePointers.class, QuotaAdmin.class, DeletableContentAddressedStorage.class, Hasher.class);
         process.setAccessible(true);
-        process.invoke(null, store, owner, writer, from, to, filterField("mutable"), filterField("quotaAdmin"),
+        java.util.function.Supplier<PublicKeyHash> identity = () -> owner;
+        process.invoke(null, store, owner, identity, writer, from, to, filterField("mutable"), filterField("quotaAdmin"),
                 filterField("dht"), filterField("hasher"));
     }
 
