@@ -353,7 +353,6 @@ public interface ContentAddressedStorage {
         return CompletableFuture.completedFuture(hashKey(newKey));
     }
 
-    /** Ed25519 keys are small enough to inline; any other key is referred to by the sha256 of its block. */
     /** Store a new signing key, authorised by an existing writer of the owner, and return its hash.
      *  Keys that are inlined in their hash need no block.
      */
@@ -373,9 +372,10 @@ public interface ContentAddressedStorage {
                 });
     }
 
+    /** Ed25519 and SLH-DSA keys are small enough to inline; any other key is referred to by the sha256 of its block. */
     static PublicKeyHash hashKey(PublicSigningKey key) {
         byte[] raw = key.serialize();
-        if (key.type() == PublicSigningKey.Type.Ed25519)
+        if (key.type() == PublicSigningKey.Type.Ed25519 || key.type() == PublicSigningKey.Type.SlhdsaSha2_128f)
             return new PublicKeyHash(new Cid(1, Cid.Codec.DagCbor, Multihash.Type.id, raw));
         Sha256 sha256 = new Sha256();
         sha256.update(raw);

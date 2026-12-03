@@ -28,6 +28,9 @@ public enum SigningDomain {
     public final String label;
 
     SigningDomain(String label) {
+        // SLH-DSA signs it as its FIPS 205 context
+        if (label.getBytes().length > 255)
+            throw new IllegalStateException("Signing domain label too long: " + label);
         this.label = label;
     }
 }

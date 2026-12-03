@@ -4,6 +4,7 @@ import com.sun.net.httpserver.*;
 import peergos.server.*;
 import peergos.server.social.*;
 import peergos.server.util.*;
+import peergos.shared.crypto.asymmetric.PublicSigningKey;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.social.*;
 import peergos.shared.util.*;
@@ -68,7 +69,7 @@ public class SocialHandler implements HttpHandler {
                     break;
                 case "removeFollowRequest":
                     AggregatedMetrics.REMOVE_FOLLOW_REQUEST_COUNTER.inc();
-                    byte[] signedFollowRequest = Serialize.readFully(din, 4096);
+                    byte[] signedFollowRequest = Serialize.readFully(din, 4096 + PublicSigningKey.MAX_SIGNATURE_BYTES);
                     boolean isRemoved = social.removeFollowRequest(owner, signedFollowRequest).get();
                     dout.writeBoolean(isRemoved);
                     break;

@@ -67,7 +67,7 @@ public class ServerMessageHandler implements HttpHandler {
                     break;
                 }
                 case "send": {
-                    byte[] signedReq = Serialize.readFully(exchange.getRequestBody(), 10*1024);
+                    byte[] signedReq = Serialize.readFully(exchange.getRequestBody(), 10*1024 + PublicSigningKey.MAX_SIGNATURE_BYTES);
                     store.sendMessage(username, signedReq).join();
                     result = new CborObject.CborBoolean(true);
                     break;

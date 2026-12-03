@@ -482,7 +482,7 @@ public class UserContext {
     public CompletableFuture<Boolean> hasEd25519Home() {
         if (! SigningKeyPair.HYBRID_WRITERS)
             return Futures.of(false);
-        return getUserRoot().thenApply(root -> root.writer().isIdentity());
+        return getUserRoot().thenApply(root -> root.writer().isEd25519());
     }
 
     /** A writing space nested in another, and the directory or link in the other holding its cap */
@@ -527,9 +527,9 @@ public class UserContext {
      */
     public CompletableFuture<Boolean> isMovingToHybridWriters() {
         Optional<EntryPoint> entry = homeEntryPoint();
-        if (entry.isEmpty() || ! entry.get().pointer.writer.isIdentity())
+        if (entry.isEmpty() || ! entry.get().pointer.writer.isEd25519())
             return Futures.of(false);
-        return getUserRoot().thenApply(home -> ! home.writer().isIdentity());
+        return getUserRoot().thenApply(home -> ! home.writer().isEd25519());
     }
 
     private Optional<EntryPoint> homeEntryPoint() {
@@ -594,7 +594,7 @@ public class UserContext {
                 (b, n) -> getSpace(n.cap).thenCompose(nested -> {
                     if (nested.isEmpty() || ! nested.get().isWritable())
                         return Futures.of(b);
-                    if (! n.cap.writer.isIdentity())
+                    if (! n.cap.writer.isEd25519())
                         return switchNestedSpaces(nested.get(), quotas, shared);
                     // found once, before it moves, as the move takes along the spaces in it that its writer owns, and
                     // the spaces in it are then moved from what was found

@@ -7,6 +7,7 @@ import peergos.shared.crypto.asymmetric.SecretSigningKey;
 import peergos.shared.crypto.asymmetric.SigningDomain;
 import peergos.shared.crypto.asymmetric.curve25519.*;
 import peergos.shared.crypto.asymmetric.mldsa.*;
+import peergos.shared.crypto.asymmetric.slhdsa.*;
 import peergos.shared.crypto.random.*;
 import peergos.shared.io.ipfs.bases.*;
 
@@ -104,6 +105,14 @@ public class SigningKeyPair implements Cborable
         return new SigningKeyPair(
                 new HybridEd25519MLDSAPublicKey((Ed25519PublicKey) ed25519.publicSigningKey, mldsa.publicKey(seed), mldsa),
                 new HybridEd25519MLDSASecretKey(ed25519.secretSigningKey, seed, mldsa));
+    }
+
+    /** An SLH-DSA-SHA2-128f key, for identities */
+    public static SigningKeyPair randomSlhdsa(SafeRandom random, Slhdsa slhdsa) {
+        byte[] seed = new byte[Slhdsa.SEED_BYTES];
+        random.randombytes(seed, 0, seed.length);
+        SlhdsaSecretKey secret = new SlhdsaSecretKey(seed, slhdsa);
+        return new SigningKeyPair(secret.publicKey(), secret);
     }
 
     private static SigningKeyPair random(byte[] secretSignBytes, byte[] publicSignBytes, Ed25519 signer) {

@@ -3,6 +3,7 @@ package peergos.server.net;
 import com.sun.net.httpserver.*;
 import peergos.server.util.*;
 import peergos.server.util.Logging;
+import peergos.shared.crypto.asymmetric.PublicSigningKey;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.storage.*;
@@ -87,7 +88,7 @@ public class SpaceHandler implements HttpHandler {
                 case "writer-usage": {
                     byte[] signedRequest = params.containsKey("auth") ?
                             ArrayOps.hexToBytes(last.apply("auth")) :
-                            Serialize.readFully(exchange.getRequestBody(), 16 * 1024);
+                            Serialize.readFully(exchange.getRequestBody(), 16 * 1024 + PublicSigningKey.MAX_SIGNATURE_BYTES);
                     PublicKeyHash writer = PublicKeyHash.fromString(last.apply("writer"));
                     result = spaceUsage.getWriterUsage(owner, writer, signedRequest).join();
                     break;

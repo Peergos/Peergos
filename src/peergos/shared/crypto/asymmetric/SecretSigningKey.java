@@ -4,6 +4,7 @@ import jsinterop.annotations.JsType;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.asymmetric.curve25519.*;
 import peergos.shared.crypto.asymmetric.mldsa.*;
+import peergos.shared.crypto.asymmetric.slhdsa.*;
 
 import java.util.concurrent.*;
 
@@ -40,6 +41,8 @@ public interface SecretSigningKey extends Cborable {
             case HybridEd25519MLDSA:
                 return HybridEd25519MLDSASecretKey.fromCbor(cbor, PublicSigningKey.PROVIDERS.get(PublicSigningKey.Type.Ed25519),
                         PublicSigningKey.MLDSA_PROVIDERS.get(t));
+            case SlhdsaSha2_128f:
+                return SlhdsaSecretKey.fromCbor(cbor, PublicSigningKey.SLHDSA_PROVIDERS.get(t));
             default: throw new IllegalStateException("Unknown Secret Signing Key type: "+t.name());
         }
     }

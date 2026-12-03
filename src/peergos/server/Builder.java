@@ -7,6 +7,7 @@ import peergos.server.corenode.*;
 import peergos.server.crypto.*;
 import peergos.server.crypto.asymmetric.curve25519.*;
 import peergos.server.crypto.asymmetric.mldsa.JdkMldsa;
+import peergos.server.crypto.asymmetric.slhdsa.JavaSlhdsa;
 import peergos.server.crypto.asymmetric.mlkem.JavaMlkem;
 import peergos.server.crypto.hash.*;
 import peergos.server.crypto.random.*;
@@ -60,7 +61,7 @@ public class Builder {
 
     public static Crypto initNativeCrypto(Salsa20Poly1305 symmetric, Ed25519 signer, Curve25519 boxer, Mlkem mlkem, Mldsa mldsa, Hasher h) {
         SafeRandomJava random = new SafeRandomJava();
-        return Crypto.init(() -> new Crypto(random, h, symmetric, signer, boxer, mlkem, mldsa));
+        return Crypto.init(() -> new Crypto(random, h, symmetric, signer, boxer, mlkem, mldsa, new JavaSlhdsa()));
     }
 
     public static Crypto initCrypto() {

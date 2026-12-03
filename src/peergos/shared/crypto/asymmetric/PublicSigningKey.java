@@ -4,6 +4,7 @@ import jsinterop.annotations.*;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.asymmetric.curve25519.*;
 import peergos.shared.crypto.asymmetric.mldsa.*;
+import peergos.shared.crypto.asymmetric.slhdsa.*;
 import peergos.shared.util.*;
 
 import java.util.*;
@@ -11,12 +12,15 @@ import java.util.concurrent.*;
 
 public interface PublicSigningKey extends Cborable {
     int MAX_SIZE = 10*1024*1024;
+    /** The largest signature of any key type: SLH-DSA's */
+    int MAX_SIGNATURE_BYTES = Slhdsa.SIGNATURE_BYTES;
 
     Map<Integer, Type> byValue = new HashMap<>();
     @JsType
     enum Type {
         Ed25519(0x1),
-        HybridEd25519MLDSA(0x2);
+        HybridEd25519MLDSA(0x2),
+        SlhdsaSha2_128f(0x3);
 
         public final int value;
 
@@ -44,6 +48,12 @@ public interface PublicSigningKey extends Cborable {
         MLDSA_PROVIDERS.put(t, provider);
     }
 
+    Map<Type, Slhdsa> SLHDSA_PROVIDERS = new HashMap<>();
+
+    static void addSlhdsaProvider(Type t, Slhdsa provider) {
+        SLHDSA_PROVIDERS.put(t, provider);
+    }
+
     Type type();
 
     @SuppressWarnings("unusable-by-js")
@@ -68,6 +78,8 @@ public interface PublicSigningKey extends Cborable {
                 return Ed25519PublicKey.fromCbor(cbor, PROVIDERS.get(t));
             case HybridEd25519MLDSA:
                 return HybridEd25519MLDSAPublicKey.fromCbor(cbor, PROVIDERS.get(Type.Ed25519), MLDSA_PROVIDERS.get(t));
+            case SlhdsaSha2_128f:
+                return SlhdsaPublicKey.fromCbor(cbor, SLHDSA_PROVIDERS.get(t));
             default:
                 throw new IllegalStateException("Unknown Public Signing Key type: " + t.name());
         }

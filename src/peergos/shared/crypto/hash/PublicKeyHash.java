@@ -2,6 +2,7 @@ package peergos.shared.crypto.hash;
 
 import jsinterop.annotations.JsType;
 import peergos.shared.cbor.*;
+import peergos.shared.crypto.asymmetric.PublicSigningKey;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.Multihash;
 
@@ -21,6 +22,16 @@ public class PublicKeyHash extends Cid implements Cborable {
 
     public static boolean isSafe(Multihash h) {
         return h.type == Type.sha2_256 || h.type == Type.id; // we can add other hashes later
+    }
+
+    /** Whether this inlines an Ed25519 key, as opposed to an SLH-DSA one or a hash */
+    public boolean isEd25519() {
+        if (! isIdentity())
+            return false;
+        Cborable key = CborObject.fromByteArray(getHash());
+        return key instanceof CborObject.CborList
+                && ((CborObject.CborList) key).value.get(0) instanceof CborObject.CborLong
+                && ((CborObject.CborLong) ((CborObject.CborList) key).value.get(0)).value == PublicSigningKey.Type.Ed25519.value;
     }
 
     @Override

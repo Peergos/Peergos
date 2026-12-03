@@ -7,6 +7,7 @@ import peergos.shared.*;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.asymmetric.mldsa.*;
+import peergos.shared.crypto.asymmetric.slhdsa.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.Multihash;
@@ -26,10 +27,17 @@ public class UserRepository implements SocialNetwork, MutablePointers {
 
     public static final int MAX_HYBRID_POINTER_SIZE = HybridEd25519MLDSAPublicKey.SIGNATURE_SIZE_BYTES + MAX_POINTER_PAYLOAD;
 
+    public static final int MAX_SLHDSA_POINTER_SIZE = Slhdsa.SIGNATURE_BYTES + MAX_POINTER_PAYLOAD;
+
+    /** The most any writer's signed pointer update can be */
+    public static final int MAX_SIGNED_POINTER_SIZE = Math.max(MAX_HYBRID_POINTER_SIZE, MAX_SLHDSA_POINTER_SIZE);
+
     public static int maxPointerSize(PublicSigningKey writer) {
-        return writer.type() == PublicSigningKey.Type.HybridEd25519MLDSA ?
-                MAX_HYBRID_POINTER_SIZE :
-                MAX_POINTER_SIZE;
+        switch (writer.type()) {
+            case HybridEd25519MLDSA: return MAX_HYBRID_POINTER_SIZE;
+            case SlhdsaSha2_128f: return MAX_SLHDSA_POINTER_SIZE;
+            default: return MAX_POINTER_SIZE;
+        }
     }
 
     private final DeletableContentAddressedStorage ipfs;
