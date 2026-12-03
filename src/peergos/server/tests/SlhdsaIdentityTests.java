@@ -10,6 +10,7 @@ import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
 import peergos.shared.util.*;
 
+import java.io.*;
 import java.net.*;
 import java.nio.file.*;
 import java.util.*;
@@ -51,6 +52,23 @@ public class SlhdsaIdentityTests {
     @Test
     public void anAccountWorksOverHttp() throws Exception {
         anAccountWorks(http);
+    }
+
+    @Test
+    public void anOversizedSignupIsRefused() throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URI("http://localhost:" + args.getArg("port") + "/" + Constants.CORE_URL + "signup")
+                .toURL().openConnection();
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        try (OutputStream out = conn.getOutputStream()) {
+            DataOutputStream dout = new DataOutputStream(out);
+            dout.writeInt(4);
+            dout.write("huge".getBytes());
+            // a chain within its own 4 MiB cap
+            dout.writeInt(1024 * 1024);
+            dout.write(new byte[1024 * 1024]);
+        }
+        Assert.assertNotEquals(200, conn.getResponseCode());
     }
 
     private static UserContext signUp(String username, String password, NetworkAccess network, boolean slh) {

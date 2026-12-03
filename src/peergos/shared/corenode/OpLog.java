@@ -1,6 +1,7 @@
 package peergos.shared.corenode;
 
 import peergos.shared.cbor.*;
+import peergos.shared.crypto.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.Cid;
@@ -213,12 +214,62 @@ public class OpLog implements Cborable, Account, MutablePointers, ContentAddress
     private CompletableFuture<Cid> put(PublicKeyHash writer, byte[] signedHash, byte[] block, boolean isRaw) {
         // a signed hash is signature || hash, whatever the signature scheme
         byte[] hash = Arrays.copyOfRange(signedHash, signedHash.length - SHA256_SIZE, signedHash.length);
-        Cid h = new Cid(1, isRaw ? Cid.Codec.Raw : Cid.Codec.DagCbor, Multihash.Type.sha2_256, hash);
+        return Futures.of(record(writer, new Cid(1, isRaw ? Cid.Codec.Raw : Cid.Codec.DagCbor, Multihash.Type.sha2_256, hash),
+                signedHash, block, isRaw));
+    }
+
+    private synchronized Cid record(PublicKeyHash writer, Cid h, byte[] signature, byte[] block, boolean isRaw) {
         if (! storage.containsKey(h)) {
             storage.put(h, block);
-            operations.add(Either.b(new BlockWrite(writer, signedHash, block, isRaw, Optional.empty())));
+            operations.add(Either.b(new BlockWrite(writer, signature, block, isRaw, Optional.empty())));
         }
-        return Futures.of(h);
+        return h;
+    }
+
+    // The server stores signup's blocks under their own hashes without checking a signature, and the signed chain and
+    // pointers are what authorise the account, so a block signature here would only add an SLH-DSA identity 17 KB.
+    private Cid putUnsigned(PublicKeyHash writer, byte[] block, boolean isRaw) {
+        Sha256 sha256 = new Sha256();
+        sha256.update(block);
+        return record(writer, new Cid(1, isRaw ? Cid.Codec.Raw : Cid.Codec.DagCbor, Multihash.Type.sha2_256, sha256.digest()),
+                new byte[0], block, isRaw);
+    }
+
+    private List<Cid> putUnsigned(PublicKeyHash writer, List<byte[]> blocks, boolean isRaw) {
+        return blocks.stream()
+                .map(b -> putUnsigned(writer, b, isRaw))
+                .collect(Collectors.toList());
+    }
+
+    @Override
+    public CompletableFuture<List<Cid>> putBatch(PublicKeyHash owner,
+                                                 SigningPrivateKeyAndPublicHash signer,
+                                                 List<byte[]> blocks,
+                                                 TransactionId tid,
+                                                 Hasher hasher) {
+        return Futures.of(putUnsigned(signer.publicKeyHash, blocks, false));
+    }
+
+    @Override
+    public CompletableFuture<List<Cid>> putRawBatch(PublicKeyHash owner,
+                                                    SigningPrivateKeyAndPublicHash signer,
+                                                    List<byte[]> blocks,
+                                                    TransactionId tid,
+                                                    ProgressConsumer<Long> progress,
+                                                    Hasher hasher) {
+        return Futures.of(putUnsigned(signer.publicKeyHash, blocks, true));
+    }
+
+    /** Each writer's blocks then its pointer, as a brand new writer's blocks need its parent's pointer first */
+    @Override
+    public synchronized CompletableFuture<List<Cid>> bulkCommit(PublicKeyHash owner, BulkCommit commit) {
+        List<Cid> written = new ArrayList<>();
+        for (WriterCommit w : commit.writers) {
+            written.addAll(putUnsigned(w.writer, w.cborBlocks, false));
+            written.addAll(putUnsigned(w.writer, w.rawBlocks, true));
+            w.pointer.ifPresent(p -> operations.add(Either.a(new PointerWrite(p.writer, p.signed))));
+        }
+        return Futures.of(written);
     }
 
     @Override
