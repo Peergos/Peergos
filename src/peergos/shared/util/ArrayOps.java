@@ -46,10 +46,23 @@ public class ArrayOps
 
     public static byte[] hexToBytes(String hex)
     {
+        if (hex.length() % 2 != 0)
+            throw new IllegalArgumentException("Hex string must have an even length: " + hex.length());
         byte[] res = new byte[hex.length()/2];
         for (int i=0; i < res.length; i++)
-            res[i] = (byte) Integer.parseInt(hex.substring(2*i, 2*i+2), 16);
+            res[i] = (byte) ((hexDigit(hex.charAt(2*i)) << 4) | hexDigit(hex.charAt(2*i+1)));
         return res;
+    }
+
+    // Integer.parseInt would also accept a sign and non-ASCII digits
+    private static int hexDigit(char c) {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F')
+            return c - 'A' + 10;
+        throw new IllegalArgumentException("Invalid hex character: '" + c + "'");
     }
 
     private static String[] HEX_DIGITS = new String[]{
