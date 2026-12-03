@@ -193,7 +193,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                             .filter(key -> !writerUsage.ownedKeys().contains(key))
                             .collect(Collectors.toList());
                     for (PublicKeyHash newOwnedKey : newOwnedKeys) {
-                        processMutablePointerEvent(store, owner, newOwnedKey, MaybeMultihash.empty(),
+                        processMutablePointerEvent(store, owner, () -> owner, newOwnedKey, MaybeMultihash.empty(),
                                 mutable.getPointerTarget(owner, newOwnedKey, dht).get().updated, mutable, quotas, dht, hasher);
                     }
                     HashSet<PublicKeyHash> removedOwnedKeys = new HashSet<>(writerUsage.ownedKeys());
@@ -278,7 +278,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
             usageStore.addWriter(username, writerKey);
             WriterUsage current = usageStore.getUsage(writerKey);
             MaybeMultihash updatedRoot = mutable.getPointerTarget(owner, writerKey, dht).join().updated;
-            processMutablePointerEvent(usageStore, owner, writerKey, current.target(), updatedRoot, mutable, quotaAdmin, dht, hasher);
+            processMutablePointerEvent(usageStore, owner, () -> owner, writerKey, current.target(), updatedRoot, mutable, quotaAdmin, dht, hasher);
         }
     }
 
@@ -359,9 +359,12 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
     }
 
     /** Whether a writer is still owned other than through the edge from this parent: by a chain of edges up to the
-     *  owner's identity, through writers of the same user. A key named under itself, or under keys it names in
+     *  user's current identity, through writers of the same user. A key named under itself, or under keys it names in
      *  turn, has no such chain, nor has one named by another user's writer. */
-    private static boolean ownedOtherwise(UsageStore state, PublicKeyHash owner, PublicKeyHash writer, PublicKeyHash parent) {
+    private static boolean ownedOtherwise(UsageStore state, PublicKeyHash identity, PublicKeyHash writer, PublicKeyHash parent) {
+        // whatever a superseded identity still names it under
+        if (writer.equals(identity))
+            return true;
         String username = state.getOwner(writer);
         Set<PublicKeyHash> seen = new HashSet<>(List.of(writer));
         Deque<PublicKeyHash> toVisit = new ArrayDeque<>(state.getParents(writer));
@@ -370,17 +373,34 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
             PublicKeyHash current = toVisit.poll();
             if (! seen.add(current) || ! username.equals(state.getOwner(current)))
                 continue;
-            if (current.equals(owner))
+            if (current.equals(identity))
                 return true;
             toVisit.addAll(state.getParents(current));
         }
         return false;
     }
 
-    /** Whether the owner's identity is reached from the writer by edges between the user's own keys: parents that
-     *  only name each other, or the writer itself, own nothing */
-    private static boolean owned(UsageStore state, PublicKeyHash owner, PublicKeyHash writer) {
-        return ownedOtherwise(state, owner, writer, writer);
+    /** Whether the user's current identity is reached from the writer by edges between the user's own keys: parents
+     *  that only name each other, or the writer itself, own nothing */
+    private static boolean owned(UsageStore state, PublicKeyHash identity, PublicKeyHash writer) {
+        return ownedOtherwise(state, identity, writer, writer);
+    }
+
+    /** The user's current identity. A cap names the identity its owner had when it was made, and a superseded one
+     *  can't root ownership: its WriterData is still signed by its old key. */
+    private PublicKeyHash currentIdentity(PublicKeyHash owner) {
+        return core.getPublicKeyHash(usernameOf(owner)).join()
+                .orElseThrow(() -> new IllegalStateException("No identity for owner " + owner));
+    }
+
+    /** Looked up once, and only if ownership has to be checked */
+    private Supplier<PublicKeyHash> lazyIdentity(PublicKeyHash owner) {
+        PublicKeyHash[] identity = new PublicKeyHash[1];
+        return () -> {
+            if (identity[0] == null)
+                identity[0] = currentIdentity(owner);
+            return identity[0];
+        };
     }
 
     private void processMutablePointerEvent(MutableEvent event) {
@@ -388,7 +408,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
             PointerUpdate pointerUpdate = dht.getSigningKey(event.owner, event.writer)
                     .thenApply(signer -> PointerUpdate.fromCbor(CborObject.fromByteArray(signer.get()
                             .unsignMessage(event.writerSignedBtreeRootHash, SigningDomain.POINTER).join()))).join();
-            processMutablePointerEvent(usageStore, event.owner, event.writer, pointerUpdate.original, pointerUpdate.updated,
+            processMutablePointerEvent(usageStore, event.owner, lazyIdentity(event.owner), event.writer, pointerUpdate.original, pointerUpdate.updated,
                     mutable, quotaAdmin, dht, hasher);
             // a writing space that is merely orphaned may have been moved, so only drop its cap once its pointer is empty
             if (! pointerUpdate.updated.isPresent() && writerQuotas.getQuota(event.writer).isPresent())
@@ -398,8 +418,10 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
         }
     }
 
+    /** @param identity the user's current identity, which ownership is rooted at */
     private static void processMutablePointerEvent(UsageStore state,
                                                    PublicKeyHash owner,
+                                                   Supplier<PublicKeyHash> identity,
                                                    PublicKeyHash writer,
                                                    MaybeMultihash existingRoot,
                                                    MaybeMultihash newRoot,
@@ -438,7 +460,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                         LOG.log(Level.WARNING, e.getMessage(), e);
                     }
                 }
-                processRemovedOwnedKeys(state, owner, writer, orphaned, mutable, quotaAdmin, dht, hasher);
+                processRemovedOwnedKeys(state, owner, identity, writer, orphaned, mutable, quotaAdmin, dht, hasher);
                 return;
             }
 
@@ -468,7 +490,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                 // only children the replaced root owned: a new writer's edge is recorded ahead of its parent's pointer
                 // update, and an earlier update of the parent still in the queue never named it
                 removedChildren.retainAll(namedBefore);
-                processRemovedOwnedKeys(state, owner, writer, removedChildren, mutable, quotaAdmin, dht, hasher);
+                processRemovedOwnedKeys(state, owner, identity, writer, removedChildren, mutable, quotaAdmin, dht, hasher);
                 HashSet<PublicKeyHash> addedOwnedKeys = new HashSet<>(ownedHere);
                 addedOwnedKeys.removeAll(current.ownedKeys());
                 boolean updated = state.updateWriterUsageAtomically(writer, current.target(), newRoot,
@@ -488,7 +510,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                     state.addWriter(current.owner, added);
                     WriterUsage currentAdded = state.getUsage(added);
                     MaybeMultihash updatedRoot = mutable.getPointerTarget(owner, added, dht).join().updated;
-                    processMutablePointerEvent(state, owner, added, currentAdded.target(), updatedRoot, mutable, quotaAdmin, dht, hasher);
+                    processMutablePointerEvent(state, owner, identity, added, currentAdded.target(), updatedRoot, mutable, quotaAdmin, dht, hasher);
                 }
                 LOG.info("Updated usage for (" + owner + ", " + writer + ") from " + current.directRetainedStorage() + ", adding " + changeInStorage);
             } catch (Exception e) {
@@ -499,6 +521,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
 
     private static void processRemovedOwnedKeys(UsageStore state,
                                                 PublicKeyHash owner,
+                                                Supplier<PublicKeyHash> identity,
                                                 PublicKeyHash parent,
                                                 Set<PublicKeyHash> removed,
                                                 MutablePointers mutable,
@@ -514,10 +537,10 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                 // a key that has been moved to another parent is still in use, not orphaned, as long as that parent
                 // is owned in turn: not by another user's writer, nor by the key itself, whatever edges an older
                 // version recorded
-                if (ownedOtherwise(state, owner, ownedKey, parent))
+                if (ownedOtherwise(state, identity.get(), ownedKey, parent))
                     continue;
                 MaybeMultihash currentTarget = mutable.getPointerTarget(owner, ownedKey, dht).get().updated;
-                processMutablePointerEvent(state, owner, ownedKey, currentTarget, MaybeMultihash.empty(), mutable, quotaAdmin, dht, hasher);
+                processMutablePointerEvent(state, owner, identity, ownedKey, currentTarget, MaybeMultihash.empty(), mutable, quotaAdmin, dht, hasher);
                 // Revoking write access leaves the old key with its signature intact but owned by nothing. Forgetting it
                 // means any further write with it has to prove it is owned, which it can't.
                 state.removeWriter(ownedKey);
@@ -738,7 +761,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                 }
                 if (! named)
                     usageStore.removeOwnedKey(p.parent(), p.writer());
-                if (! owned(usageStore, p.owner(), p.writer()))
+                if (! owned(usageStore, currentIdentity(p.owner()), p.writer()))
                     forgetWriter(usernameOf(p.owner()), p.owner(), p.writer());
                 usageStore.removeProvisional(p.writer(), p.parent());
                 return true;
@@ -968,7 +991,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                         try {
                             if (edgeAdded && ! namesWriter(owner, parent, writer))
                                 usageStore.removeOwnedKey(parent, writer);
-                            if ((newWriter || edgeAdded) && ! owned(usageStore, owner, writer))
+                            if ((newWriter || edgeAdded) && ! owned(usageStore, currentIdentity(owner), writer))
                                 forgetWriter(username, owner, writer);
                             // only once it is forgotten or kept, or a pointer of its could land in between
                             if (ownsRow)
@@ -1021,7 +1044,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
             return; // forgotten already, with its children, by an undo nested in this one
         }
         if (registered.target().isPresent())
-            processMutablePointerEvent(usageStore, owner, writer, registered.target(), MaybeMultihash.empty(),
+            processMutablePointerEvent(usageStore, owner, lazyIdentity(owner), writer, registered.target(), MaybeMultihash.empty(),
                     mutable, quotaAdmin, dht, hasher);
         usageStore.removeWriter(writer);
         for (PublicKeyHash child : registered.ownedKeys()) {
@@ -1031,7 +1054,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
             } catch (IllegalStateException gone) {
                 continue; // forgotten already, with the writer's own update just processed
             }
-            if (username.equals(childUser) && ! owned(usageStore, owner, child))
+            if (username.equals(childUser) && ! owned(usageStore, currentIdentity(owner), child))
                 forgetWriter(username, owner, child);
         }
     }
@@ -1087,15 +1110,18 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                 LOG.warning("Usage store is missing writer " + writer + " of local user " + username
                         + ", searching their ownership tree for it");
                 usageStore.addUserIfAbsent(username);
+                // from the current identity, whichever the write's cap names
+                PublicKeyHash identity = core.getPublicKeyHash(username).join()
+                        .orElseThrow(() -> new IllegalStateException("No identity for " + username));
                 Set<PublicKeyHash> known = usageStore.getAllWriters(username);
                 List<Multihash> us = List.of(ourId.bareMultihash());
                 Set<PublicKeyHash> visited = new HashSet<>();
                 Deque<PublicKeyHash> toVisit = new ArrayDeque<>();
-                toVisit.add(owner);
+                toVisit.add(identity);
                 List<PublicKeyHash> added = new ArrayList<>();
-                if (! known.contains(owner)) {
-                    usageStore.addWriter(username, owner);
-                    added.add(owner);
+                if (! known.contains(identity)) {
+                    usageStore.addWriter(username, identity);
+                    added.add(identity);
                 }
                 while (! toVisit.isEmpty()) {
                     PublicKeyHash current = toVisit.poll();
@@ -1128,7 +1154,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                 for (PublicKeyHash newWriter : added) {
                     try {
                         MaybeMultihash target = mutable.getPointerTarget(owner, newWriter, dht).join().updated;
-                        processMutablePointerEvent(usageStore, owner, newWriter, MaybeMultihash.empty(), target,
+                        processMutablePointerEvent(usageStore, owner, () -> identity, newWriter, MaybeMultihash.empty(), target,
                                 mutable, quotaAdmin, dht, hasher);
                     } catch (Exception e) {
                         LOG.log(Level.WARNING, "Couldn't account usage of missed writer " + newWriter, e);

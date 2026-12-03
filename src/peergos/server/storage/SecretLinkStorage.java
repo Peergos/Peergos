@@ -54,8 +54,11 @@ public class SecretLinkStorage extends DelegatingDeletableStorage {
 
     @Override
     public CompletableFuture<EncryptedCapability> getSecretLink(SecretLink link) {
-        PublicKeyHash owner = link.owner;
-        String username = pki.getUsername(owner).join();
+        String username = pki.getUsername(link.owner).join();
+        // A link names the identity the user had when they made it. A superseded identity's WriterData is still signed
+        // by its old key, so it can't be trusted to say where the link goes.
+        PublicKeyHash owner = pki.getPublicKeyHash(username).join()
+                .orElseThrow(() -> new IllegalStateException("No identity for " + username));
 
         WriterData wd = WriterData.getWriterData(owner, owner, pointers, target).join().props.get();
         if (wd.secretLinks.isEmpty())
