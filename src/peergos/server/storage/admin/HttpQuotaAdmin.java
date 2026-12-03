@@ -131,30 +131,28 @@ public class HttpQuotaAdmin implements QuotaAdmin {
 
     @Override
     public CompletableFuture<PaymentProperties> getPaymentProperties(PublicKeyHash owner, boolean newClientSecret, byte[] signedTime) {
-        return poster.get(QUOTA_URL + PAYMENT_PROPERTIES + "?owner="+owner
-                + "&new-client-secret=" + newClientSecret
-                + "&auth=" + ArrayOps.bytesToHex(signedTime))
+        return AuthTransport.send(poster, QUOTA_URL + PAYMENT_PROPERTIES + "?owner="+owner
+                + "&new-client-secret=" + newClientSecret, "auth", signedTime)
                 .thenApply(res -> PaymentProperties.fromCbor(CborObject.fromByteArray(res)));
     }
 
     @Override
     public CompletableFuture<PaymentProperties> getPaymentProperties(String username, PublicKeyHash owner, boolean newClientSecret, byte[] signedTime) {
-        return poster.get(QUOTA_URL + PAYMENT_PROPERTIES + "?owner="+owner
+        return AuthTransport.send(poster, QUOTA_URL + PAYMENT_PROPERTIES + "?owner="+owner
                         + "&username=" + enc(username)
-                        + "&new-client-secret=" + newClientSecret
-                        + "&auth=" + ArrayOps.bytesToHex(signedTime))
+                        + "&new-client-secret=" + newClientSecret, "auth", signedTime)
                 .thenApply(res -> PaymentProperties.fromCbor(CborObject.fromByteArray(res)));
     }
 
     @Override
     public CompletableFuture<Long> getQuota(PublicKeyHash owner, byte[] signedTime) {
-        return poster.get(QUOTA_URL + QUOTA_PUBLIC + "?owner="+owner + "&auth=" + ArrayOps.bytesToHex(signedTime))
+        return AuthTransport.send(poster, QUOTA_URL + QUOTA_PUBLIC + "?owner="+owner, "auth", signedTime)
                 .thenApply(res -> ((CborObject.CborLong)CborObject.fromByteArray(res)).value);
     }
 
     @Override
     public CompletableFuture<Long> getQuota(String username, PublicKeyHash owner, byte[] signedTime) {
-        return poster.get(QUOTA_URL + QUOTA_PUBLIC + "?owner="+owner + "&username=" + enc(username) + "&auth=" + ArrayOps.bytesToHex(signedTime))
+        return AuthTransport.send(poster, QUOTA_URL + QUOTA_PUBLIC + "?owner="+owner + "&username=" + enc(username), "auth", signedTime)
                 .thenApply(res -> ((CborObject.CborLong)CborObject.fromByteArray(res)).value);
     }
 
@@ -164,10 +162,9 @@ public class HttpQuotaAdmin implements QuotaAdmin {
                                                              byte[] signedRequest,
                                                              long usage,
                                                              boolean pendingSignup) {
-        return poster.get(QUOTA_URL + REQUEST_QUOTA + "?owner="+owner
-                        + "&username=" + enc(username)
-                        + "&req=" + ArrayOps.bytesToHex(signedRequest) + "&usage=" + usage
-                        + (pendingSignup ? "&signup=true" : ""))
+        return AuthTransport.send(poster, QUOTA_URL + REQUEST_QUOTA + "?owner="+owner
+                        + "&username=" + enc(username) + "&usage=" + usage
+                        + (pendingSignup ? "&signup=true" : ""), "req", signedRequest)
                 .thenApply(res -> PaymentProperties.fromCbor(CborObject.fromByteArray(res)));
     }
 
