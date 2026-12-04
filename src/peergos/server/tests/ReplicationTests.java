@@ -26,6 +26,21 @@ public class ReplicationTests {
         return SigningKeyPair.random(crypto.random, crypto.signer);
     }
 
+    /** How many pages a node's log of one kind is served in, which depends on its records' sizes. */
+    private static int pagesOf(Node n, int kind) {
+        int pages = 0;
+        Optional<Reconciliation.Cursor> after = Optional.of(Reconciliation.Cursor.START);
+        while (after.isPresent()) {
+            after = n.routing.page(kind, after.get(), RoutingNode.PAGE).next;
+            pages++;
+        }
+        return pages;
+    }
+
+    private static SigningKeyPair identityKey() {
+        return SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa);
+    }
+
     /** Nodes reach each other directly, each call carrying the caller's id as an authenticated transport would. */
     private static class Network {
         final Map<Multihash, Node> nodes = new ConcurrentHashMap<>();
@@ -118,7 +133,7 @@ public class ReplicationTests {
         final Subject subject = Subject.server(peerId);
 
         IdentityInception admit(SigningKeyPair identity) {
-            IdentityInception inc = IdentityInception.build(identity, List.of(peerId), key().publicSigningKey, crypto.hasher).join();
+            IdentityInception inc = IdentityInception.build(identity, List.of(peerId), identityKey().publicSigningKey, crypto.hasher).join();
             return inc.withAdmission(Admission.build(identity.publicSigningKey, GOOD_PROOF, key.secretSigningKey).join());
         }
     }
@@ -140,7 +155,7 @@ public class ReplicationTests {
         b.syncWith(a);
         b.syncWith(c);
         Server x = new Server();
-        IdentityInception alice = x.admit(key());
+        IdentityInception alice = x.admit(identityKey());
         Subject aliceSubject = Subject.identity(alice.identityHash());
 
         a.replica.add(x.subject, x.inception);
@@ -159,7 +174,7 @@ public class ReplicationTests {
         a.replica.add(x.subject, x.inception);
         List<Subject> identities = new ArrayList<>();
         for (int i = 0; i < 150; i++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             Subject s = Subject.identity(inc.identityHash());
             a.replica.add(s, inc);
             identities.add(s);
@@ -179,18 +194,18 @@ public class ReplicationTests {
         a.replica.add(x.subject, x.inception);
         b.replica.add(x.subject, x.inception);
         for (int i = 0; i < 300; i++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             Subject s = Subject.identity(inc.identityHash());
             a.replica.add(s, inc);
             b.replica.add(s, inc);
         }
-        SigningKeyPair moved = key();
+        SigningKeyPair moved = identityKey();
         IdentityInception movedInception = x.admit(moved);
         Subject movedSubject = Subject.identity(movedInception.identityHash());
         a.replica.add(movedSubject, movedInception);
         b.replica.add(movedSubject, movedInception);
         a.replica.add(movedSubject, IdentityMove.build(moved, List.of(x.peerId), 1).join());
-        IdentityInception extra = x.admit(key());
+        IdentityInception extra = x.admit(identityKey());
         Subject extraSubject = Subject.identity(extra.identityHash());
         a.replica.add(extraSubject, extra);
 
@@ -230,7 +245,7 @@ public class ReplicationTests {
         List<Subject> signups = new ArrayList<>();
         long start = System.currentTimeMillis();
         for (int i = 0; i < 300; i++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             signups.add(Subject.identity(inc.identityHash()));
             a.replica.add(signups.get(i), inc);
         }
@@ -252,7 +267,7 @@ public class ReplicationTests {
             a.replica.add(x.subject, x.inception);
             all.add(x.subject);
             for (int j = 0; j < 300; j++) {
-                IdentityInception inc = x.admit(key());
+                IdentityInception inc = x.admit(identityKey());
                 all.add(Subject.identity(inc.identityHash()));
                 a.replica.add(all.get(all.size() - 1), inc);
             }
@@ -279,13 +294,14 @@ public class ReplicationTests {
             Assert.assertArrayEquals(a.replica.stateHash(s), b.replica.stateHash(s));
         for (int kind : new int[]{Subject.SERVER, Subject.IDENTITY})
             Assert.assertEquals(a.replica.store().summary(kind, Reconciliation.Range.ALL), b.replica.store().summary(kind, Reconciliation.Range.ALL));
-        Assert.assertEquals("a page of servers and two of identities", 3, pages.get());
+        int expected = pagesOf(a, Subject.SERVER) + pagesOf(a, Subject.IDENTITY);
+        Assert.assertEquals("a page of servers and the identities' pages", expected, pages.get());
         Assert.assertEquals("nothing is fetched a subject at a time", 0, fetches.get());
         Assert.assertEquals("each admission is checked once, with the rest of its page", 1200, b.replica.admissionChecks());
         Assert.assertEquals("far more than the day's rate, as from any configured peer when starting", 0, b.routing.waitingInceptions());
         Assert.assertEquals(0, b.routing.syncRound());
         Assert.assertTrue(b.routing.isSynced());
-        Assert.assertEquals("it isn't read again", 3, pages.get());
+        Assert.assertEquals("it isn't read again", expected, pages.get());
     }
 
     @Test
@@ -297,7 +313,7 @@ public class ReplicationTests {
         provider.replica.add(x.subject, x.inception);
         archival.replica.add(x.subject, x.inception);
         for (int j = 0; j < 2500; j++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             provider.replica.add(Subject.identity(inc.identityHash()), inc);
             archival.replica.add(Subject.identity(inc.identityHash()), inc);
         }
@@ -332,7 +348,8 @@ public class ReplicationTests {
         });
         b.routing.setConfigured(List.of(compact.id, archival.id));
         b.routing.syncRound();
-        Assert.assertEquals("a page of servers and three of identities", 4, archivalPages.get());
+        Assert.assertEquals("a page of servers and the identities' pages",
+                pagesOf(archival, Subject.SERVER) + pagesOf(archival, Subject.IDENTITY), archivalPages.get());
         Assert.assertEquals(all, b.replica.store().summary(Subject.IDENTITY, Reconciliation.Range.ALL));
     }
 
@@ -345,7 +362,7 @@ public class ReplicationTests {
         provider.replica.add(x.subject, x.inception);
         archival.replica.add(x.subject, x.inception);
         for (int j = 0; j < 2500; j++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             provider.replica.add(Subject.identity(inc.identityHash()), inc);
             archival.replica.add(Subject.identity(inc.identityHash()), inc);
         }
@@ -384,7 +401,7 @@ public class ReplicationTests {
         archivalPages.set(0);
         b.routing.setConfigured(List.of(compact.id, archival.id));
         b.routing.syncRound();
-        Assert.assertEquals("the two pages of identities left", 2, archivalPages.get());
+        Assert.assertEquals("the pages of identities left", pagesOf(archival, Subject.IDENTITY) - 1, archivalPages.get());
     }
 
     @Test
@@ -395,7 +412,7 @@ public class ReplicationTests {
         a.replica.add(x.subject, x.inception);
         b.replica.add(x.subject, x.inception);
         for (int i = 0; i < 1500; i++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             Subject s = Subject.identity(inc.identityHash());
             a.replica.add(s, inc);
             b.replica.add(s, inc);
@@ -429,7 +446,7 @@ public class ReplicationTests {
 
         Set<Subject> added = new HashSet<>();
         for (int i = 0; i < 3; i++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             added.add(Subject.identity(inc.identityHash()));
             a.replica.add(Subject.identity(inc.identityHash()), inc);
         }
@@ -449,7 +466,7 @@ public class ReplicationTests {
         b.replica.add(x.subject, x.inception);
         Set<Subject> lacking = new HashSet<>();
         for (int i = 0; i < 1200; i++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             Subject s = Subject.identity(inc.identityHash());
             a.replica.add(s, inc);
             if (i % 2 == 0)
@@ -505,7 +522,7 @@ public class ReplicationTests {
         for (Node n : List.of(a, b, c))
             n.replica.add(x.subject, x.inception);
         for (int i = 0; i < 300; i++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             Subject s = Subject.identity(inc.identityHash());
             a.replica.add(s, inc);
             c.replica.add(s, inc);
@@ -529,7 +546,7 @@ public class ReplicationTests {
             n.replica.add(x.subject, x.inception);
         Set<Subject> both = new HashSet<>();
         for (int i = 0; i < 600; i++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             Subject s = Subject.identity(inc.identityHash());
             a.replica.add(s, inc);
             // the rest only one peer holds, so this node takes them at their bucket's rate, which never refills here
@@ -566,7 +583,7 @@ public class ReplicationTests {
         a.replica.add(x.subject, x.inception);
         b.replica.add(x.subject, x.inception);
         for (int i = 0; i < 800; i++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             a.replica.add(Subject.identity(inc.identityHash()), inc);
         }
         b.routing.peerRoundMillis(100);
@@ -644,7 +661,7 @@ public class ReplicationTests {
         Network net = new Network();
         Node a = net.node(100), b = net.node(100);
         Server x = new Server();
-        SigningKeyPair id = key();
+        SigningKeyPair id = identityKey();
         IdentityInception inc = x.admit(id);
         Subject s = Subject.identity(inc.identityHash());
         for (Node n : List.of(a, b)) {
@@ -670,7 +687,7 @@ public class ReplicationTests {
         Network net = new Network();
         Node a = net.node(100), b = net.node(100), c = net.node(100);
         Server x = new Server();
-        SigningKeyPair id = key();
+        SigningKeyPair id = identityKey();
         IdentityInception inc = x.admit(id);
         Subject s = Subject.identity(inc.identityHash());
         for (Node n : List.of(a, b, c)) {
@@ -692,7 +709,7 @@ public class ReplicationTests {
         Node a = net.node(100), b = net.node(100);
         Server x = new Server();
         a.replica.add(x.subject, x.inception);
-        IdentityInception signup = IdentityInception.build(key(), List.of(x.peerId), key().publicSigningKey, crypto.hasher).join();
+        IdentityInception signup = IdentityInception.build(identityKey(), List.of(x.peerId), identityKey().publicSigningKey, crypto.hasher).join();
         Subject s = Subject.identity(signup.identityHash());
         a.replica.add(s, signup);
 
@@ -706,7 +723,7 @@ public class ReplicationTests {
     private static List<SignedRecord> chain(Server admitter, int rotations) {
         List<SigningKeyPair> keys = new ArrayList<>();
         for (int i = 0; i < rotations + 2; i++)
-            keys.add(key());
+            keys.add(identityKey());
         List<SignedRecord> res = new ArrayList<>();
         res.add(IdentityInception.build(keys.get(0), List.of(admitter.peerId), keys.get(1).publicSigningKey, crypto.hasher).join()
                 .withAdmission(Admission.build(keys.get(0).publicSigningKey, GOOD_PROOF, admitter.key.secretSigningKey).join()));
@@ -729,7 +746,7 @@ public class ReplicationTests {
         Assert.assertTrue(a.routing.lookup(s).isEmpty());
         Assert.assertEquals(0, a.routing.waitingInceptions());
 
-        SigningKeyPair owner = key();
+        SigningKeyPair owner = identityKey();
         IdentityInception held = x.admit(owner);
         Subject h = Subject.identity(held.identityHash());
         a.replica.add(h, held);
@@ -764,7 +781,7 @@ public class ReplicationTests {
         Node a = net.node(100), sender = net.node(100);
         sender.routing.syncRound();
         Server madeUp = new Server();
-        IdentityInception inc = madeUp.admit(key());
+        IdentityInception inc = madeUp.admit(identityKey());
         Subject s = Subject.identity(inc.identityHash());
         // it waits only while the sender is asked for the server it names
         Assert.assertNotEquals(Outcome.Added, a.routing.offered(sender.id, s, List.of(inc)));
@@ -775,7 +792,7 @@ public class ReplicationTests {
 
         Server real = new Server();
         sender.replica.add(real.subject, real.inception);
-        IdentityInception signup = real.admit(key());
+        IdentityInception signup = real.admit(identityKey());
         Subject u = Subject.identity(signup.identityHash());
         sender.replica.add(u, signup);
         a.routing.offered(sender.id, u, List.of(signup));
@@ -788,7 +805,7 @@ public class ReplicationTests {
         Network net = new Network();
         Node source = net.node(100), victim = net.node(100);
         Server x = new Server();
-        IdentityInception alice = x.admit(key());
+        IdentityInception alice = x.admit(identityKey());
         Subject aliceSubject = Subject.identity(alice.identityHash());
         source.replica.add(x.subject, x.inception);
         source.replica.add(aliceSubject, alice);
@@ -979,7 +996,7 @@ public class ReplicationTests {
         Network net = new Network();
         Node victim = net.node(100), evil = net.node(100);
         Server x = new Server();
-        SigningKeyPair stolen = key();
+        SigningKeyPair stolen = identityKey();
         IdentityInception first = x.admit(stolen);
         Subject s = Subject.identity(first.identityHash());
         victim.replica.add(x.subject, x.inception);
@@ -1038,7 +1055,7 @@ public class ReplicationTests {
         for (Node n : List.of(a, b))
             n.replica.add(x.subject, x.inception);
         for (int i = 0; i < RoutingNode.CHECK_BACKLOG + 1; i++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             Subject s = Subject.identity(inc.identityHash());
             a.replica.add(s, inc);
             b.routing.offered(a.id, s, a.routing.records(s));
@@ -1125,7 +1142,7 @@ public class ReplicationTests {
         a.replica.add(x.subject, x.inception);
         b.replica.add(x.subject, x.inception);
         for (int i = 0; i < 20; i++) {
-            IdentityInception inc = x.admit(key());
+            IdentityInception inc = x.admit(identityKey());
             all.add(Subject.identity(inc.identityHash()));
             a.replica.add(all.get(all.size() - 1), inc);
             b.replica.add(all.get(all.size() - 1), inc);
@@ -1231,7 +1248,7 @@ public class ReplicationTests {
         Network net = new Network();
         Node full = net.node(1), node = net.node(1);
         Server x = new Server();
-        SigningKeyPair aliceKey = key();
+        SigningKeyPair aliceKey = identityKey();
         IdentityInception alice = x.admit(aliceKey);
         full.replica.add(x.subject, x.inception);
         full.replica.add(Subject.identity(alice.identityHash()), alice);
@@ -1252,7 +1269,7 @@ public class ReplicationTests {
         Network net = new Network();
         Node honest = net.node(1), withholding = net.node(1), node = net.node(1);
         Server x = new Server();
-        SigningKeyPair aliceKey = key();
+        SigningKeyPair aliceKey = identityKey();
         IdentityInception alice = x.admit(aliceKey);
         Subject s = Subject.identity(alice.identityHash());
         for (Node f : List.of(honest, withholding)) {
@@ -1263,7 +1280,7 @@ public class ReplicationTests {
         honest.replica.add(s, IdentityMove.build(aliceKey, List.of(x.peerId), 2).join());
 
         Server y = new Server();
-        IdentityInception bob = y.admit(key());
+        IdentityInception bob = y.admit(identityKey());
         honest.replica.add(y.subject, y.inception);
         honest.replica.add(Subject.identity(bob.identityHash()), bob);
         LightLookup lookup = light(net, node, ServerKeys.peerId(key().publicSigningKey), 0.0, withholding, honest);
@@ -1278,7 +1295,7 @@ public class ReplicationTests {
         Network net = new Network();
         Node full = net.node(100), node = net.node(100);
         Server x = new Server();
-        IdentityInception bob = x.admit(key());
+        IdentityInception bob = x.admit(identityKey());
         Subject bobSubject = Subject.identity(bob.identityHash());
         LightLookup lookup = light(net, node, x.peerId, 1.0, full);
         node.replica.onChange(lookup::publish);
@@ -1291,7 +1308,7 @@ public class ReplicationTests {
         Assert.assertTrue(full.replica.log(x.subject).exists());
 
         Server other = new Server();
-        IdentityInception carol = other.admit(key());
+        IdentityInception carol = other.admit(identityKey());
         Subject carolSubject = Subject.identity(carol.identityHash());
         node.replica.add(other.subject, other.inception);
         node.replica.add(carolSubject, carol);
@@ -1317,7 +1334,7 @@ public class ReplicationTests {
         Server x = new Server();
         Node provider = net.node(100, x.peerId), compact = net.node(100), archival = net.node(100);
         compact.replica.compact(compact.id);
-        SigningKeyPair aliceKey = key();
+        SigningKeyPair aliceKey = identityKey();
         IdentityInception alice = x.admit(aliceKey);
         Subject aliceSubject = Subject.identity(alice.identityHash());
         provider.replica.add(x.subject, x.inception);
@@ -1364,7 +1381,7 @@ public class ReplicationTests {
         Server x = new Server();
         Node provider = net.node(100, x.peerId), compact = net.node(100);
         compact.replica.compact(compact.id);
-        IdentityInception alice = x.admit(key()), bob = x.admit(key());
+        IdentityInception alice = x.admit(identityKey()), bob = x.admit(identityKey());
         Subject aliceSubject = Subject.identity(alice.identityHash()), bobSubject = Subject.identity(bob.identityHash());
         provider.replica.add(x.subject, x.inception);
         provider.replica.add(aliceSubject, alice);
@@ -1415,7 +1432,7 @@ public class ReplicationTests {
         Server x = new Server(), y = new Server();
         Node compact = net.node(100, x.peerId);
         compact.replica.compact(compact.id);
-        IdentityInception hosted = x.admit(key()), elsewhere = y.admit(key());
+        IdentityInception hosted = x.admit(identityKey()), elsewhere = y.admit(identityKey());
         Subject hostedSubject = Subject.identity(hosted.identityHash()), elsewhereSubject = Subject.identity(elsewhere.identityHash());
         Assert.assertEquals(Outcome.Added, compact.replica.add(x.subject, x.inception));
         Assert.assertEquals(Outcome.Added, compact.replica.add(y.subject, y.inception));
@@ -1436,7 +1453,7 @@ public class ReplicationTests {
         Network net = new Network();
         Node victim = net.node(100), evil = net.node(100);
         Server x = new Server();
-        IdentityInception alice = x.admit(key());
+        IdentityInception alice = x.admit(identityKey());
         Subject aliceSubject = Subject.identity(alice.identityHash());
         for (int i = 0; i < 3; i++) {
             Node honest = net.node(100);
@@ -1499,7 +1516,7 @@ public class ReplicationTests {
         }
         Map<Subject, List<SignedRecord>> orphans = new HashMap<>();
         for (int i = 0; i < 40; i++) {
-            IdentityInception orphan = new Server().admit(key());
+            IdentityInception orphan = new Server().admit(identityKey());
             orphans.put(Subject.identity(orphan.identityHash()), List.of(orphan));
         }
         List<JdbcRoutingStore.State> claimed = orphans.entrySet().stream()
@@ -1558,8 +1575,8 @@ public class ReplicationTests {
         Network net = new Network();
         Node a = net.node(100), b = net.node(100), lonely = net.node(100);
         Server x = new Server();
-        IdentityInception alice = x.admit(key());
-        Subject aliceSubject = Subject.identity(alice.identityHash()), unknown = Subject.identity(x.admit(key()).identityHash());
+        IdentityInception alice = x.admit(identityKey());
+        Subject aliceSubject = Subject.identity(alice.identityHash()), unknown = Subject.identity(x.admit(identityKey()).identityHash());
         a.replica.add(x.subject, x.inception);
         a.replica.add(aliceSubject, alice);
         b.syncWith(a);

@@ -23,6 +23,10 @@ public class RoutingLogTests {
         return SigningKeyPair.random(crypto.random, crypto.signer);
     }
 
+    private static SigningKeyPair identityKey() {
+        return SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa);
+    }
+
     private static Multihash server() {
         return ServerKeys.peerId(key().publicSigningKey);
     }
@@ -77,7 +81,7 @@ public class RoutingLogTests {
 
         Identity(int n) {
             for (int i = 0; i < n; i++)
-                keys.add(key());
+                keys.add(identityKey());
         }
 
         IdentityInception inception(List<Multihash> providers) {
@@ -167,9 +171,9 @@ public class RoutingLogTests {
     public void rotationToAnUncommittedKeyIsRejected() {
         Identity id = new Identity(3);
         IdentityLog log = apply(id.empty(), Arrays.asList(verified(id.inception(Arrays.asList(server())))));
-        SigningKeyPair thief = key();
+        SigningKeyPair thief = identityKey();
         IdentityRotation forged = IdentityRotation.build(id.keys.get(0).publicSigningKey, thief, Arrays.asList(server()),
-                key().publicSigningKey, crypto.hasher).join();
+                identityKey().publicSigningKey, crypto.hasher).join();
         Assert.assertEquals(Outcome.Rejected, log.add(verified(forged)).outcome);
     }
 
@@ -274,7 +278,7 @@ public class RoutingLogTests {
         Assert.assertFalse("a 900 kB admission signature",
                 valid(inc.withAdmission(new Admission(GOOD_PROOF, new byte[900_000]))));
         Assert.assertFalse("a signature with more after it",
-                valid(new IdentityInception(inc.identity, inc.providers, inc.next, Arrays.copyOf(inc.signature, 65), Optional.empty())));
+                valid(new IdentityInception(inc.identity, inc.providers, inc.next, Arrays.copyOf(inc.signature, inc.signature.length + 1), Optional.empty())));
 
         ServerInception server = ServerInception.build(srv, key().publicSigningKey, crypto.hasher).join();
         Assert.assertTrue(valid(server.withProof(GOOD_PROOF)));
@@ -380,6 +384,25 @@ public class RoutingLogTests {
                 Arrays.asList(a2), Collections.emptyList(), ServerAddresses.Mode.Light, false, 1).join())).log;
         Assert.assertEquals("the endpoint key can stay when the server key rotates", s0.publicSigningKey, log.addresses().get().endpoint);
         Assert.assertEquals(Arrays.asList(a2), log.addresses().get().addrs);
+    }
+
+    @Test
+    public void identitiesAreSlhdsaAndServersEd25519() {
+        SigningKeyPair ed = key(), next = identityKey();
+        IdentityInception edIdentity = IdentityInception.build(ed, Arrays.asList(server()), next.publicSigningKey, crypto.hasher).join();
+        Assert.assertFalse("an Ed25519 identity", valid(edIdentity));
+        Identity id = new Identity(3);
+        IdentityRotation toEd = IdentityRotation.build(id.keys.get(0).publicSigningKey, ed, Arrays.asList(server()),
+                next.publicSigningKey, crypto.hasher).join();
+        Assert.assertFalse("a rotation to an Ed25519 key", valid(toEd));
+        boolean slhdsaServer;
+        try {
+            slhdsaServer = valid(ServerInception.build(identityKey(), key().publicSigningKey, crypto.hasher).join());
+        } catch (RuntimeException e) {
+            slhdsaServer = false;
+        }
+        Assert.assertFalse("an SLH-DSA server", slhdsaServer);
+        Assert.assertTrue(valid(id.inception(Arrays.asList(server()))));
     }
 
     @Test

@@ -36,6 +36,10 @@ public class RoutingReplicaTests {
         return SigningKeyPair.random(crypto.random, crypto.signer);
     }
 
+    private static SigningKeyPair identityKey() {
+        return SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa);
+    }
+
     private static void waitFor(Callable<Boolean> condition) throws Exception {
         long end = System.currentTimeMillis() + 60_000;
         while (! condition.call()) {
@@ -90,8 +94,8 @@ public class RoutingReplicaTests {
         List<SigningKeyPair> owners = new ArrayList<>();
         List<Subject> subjects = new ArrayList<>();
         for (int i = 0; i < 300; i++) {
-            SigningKeyPair owner = key();
-            IdentityInception inception = IdentityInception.build(owner, List.of(server), key().publicSigningKey, crypto.hasher).join();
+            SigningKeyPair owner = identityKey();
+            IdentityInception inception = IdentityInception.build(owner, List.of(server), identityKey().publicSigningKey, crypto.hasher).join();
             owners.add(owner);
             subjects.add(Subject.identity(inception.identityHash()));
             Assert.assertEquals(Outcome.Added, replica.add(subjects.get(i), inception));
@@ -131,7 +135,7 @@ public class RoutingReplicaTests {
     public void stateSurvivesARestart() {
         JdbcRoutingStore store = store();
         RoutingReplica replica = replica(store);
-        List<SigningKeyPair> keys = List.of(key(), key(), key());
+        List<SigningKeyPair> keys = List.of(identityKey(), identityKey(), identityKey());
         Multihash server = ServerKeys.peerId(key().publicSigningKey);
         IdentityInception inception = IdentityInception.build(keys.get(0), List.of(server), keys.get(1).publicSigningKey, crypto.hasher).join();
         Subject s = Subject.identity(inception.identityHash());
@@ -184,14 +188,14 @@ public class RoutingReplicaTests {
         Subject self = Subject.server(routing.peerId);
         Assert.assertTrue(store.nextKey(routing.peerId).isPresent());
 
-        List<SigningKeyPair> keys = List.of(key(), key());
+        List<SigningKeyPair> keys = List.of(identityKey(), identityKey());
         IdentityInception signup = IdentityInception.build(keys.get(0), List.of(routing.peerId), keys.get(1).publicSigningKey, crypto.hasher).join();
         Subject user = Subject.identity(signup.identityHash());
         Assert.assertEquals(Outcome.Added, routing.admissions.submit(signup));
         Assert.assertTrue("usable at once", routing.replica.identity(user).isPresent());
 
-        IdentityInception elsewhere = IdentityInception.build(key(), List.of(ServerKeys.peerId(key().publicSigningKey)),
-                key().publicSigningKey, crypto.hasher).join();
+        IdentityInception elsewhere = IdentityInception.build(identityKey(), List.of(ServerKeys.peerId(key().publicSigningKey)),
+                identityKey().publicSigningKey, crypto.hasher).join();
         Assert.assertEquals(Outcome.Rejected, routing.admissions.submit(elsewhere));
 
         waitFor(() -> proven.contains(self) && proven.contains(user));
@@ -212,7 +216,7 @@ public class RoutingReplicaTests {
         SigningKeyPair serverKey = key();
         RoutingReplica replica = replica(store);
         Multihash peerId = ServerKeys.peerId(serverKey.publicSigningKey);
-        IdentityInception signup = IdentityInception.build(key(), List.of(peerId), key().publicSigningKey, crypto.hasher).join();
+        IdentityInception signup = IdentityInception.build(identityKey(), List.of(peerId), identityKey().publicSigningKey, crypto.hasher).join();
         Subject user = Subject.identity(signup.identityHash());
         replica.add(user, signup);
         store.addPending(user);
@@ -274,8 +278,8 @@ public class RoutingReplicaTests {
         SigningKeyPair serverKey = key();
         ServerRouting routing = ServerRouting.start(store, serverKey, Optional.empty(), crypto, WORK, WORK, 1, r -> {}, s -> {});
         try {
-            SigningKeyPair identity = key();
-            IdentityInception probe = IdentityInception.build(identity, List.of(routing.peerId), key().publicSigningKey, crypto.hasher).join();
+            SigningKeyPair identity = identityKey();
+            IdentityInception probe = IdentityInception.build(identity, List.of(routing.peerId), identityKey().publicSigningKey, crypto.hasher).join();
             SigningKeyPair next = RecoveryKey.derive("Abandon-Ability-Able ", probe.identityHash(), crypto).join().nextIdentity;
             Assert.assertEquals(next.publicSigningKey,
                     RecoveryKey.derive("abandon-ability-able", probe.identityHash(), crypto).join().nextIdentity.publicSigningKey);
@@ -391,8 +395,8 @@ public class RoutingReplicaTests {
         Assert.assertEquals(Outcome.Added, replica.add(Subject.server(peerA), serverA));
         Assert.assertEquals(Optional.of(peer(peerA)), RoutedCoreNode.currentPeerId(RoutingLookup.full(replica), peerA));
 
-        SigningKeyPair first = key();
-        IdentityInception inception = IdentityInception.build(first, List.of(peerA), key().publicSigningKey, crypto.hasher).join();
+        SigningKeyPair first = identityKey();
+        IdentityInception inception = IdentityInception.build(first, List.of(peerA), identityKey().publicSigningKey, crypto.hasher).join();
         PublicKeyHash owner = inception.identityHash();
         Assert.assertEquals("the PKI answers until the identity commits", Optional.empty(), RoutedCoreNode.providers(RoutingLookup.full(replica), owner));
         Assert.assertEquals(Outcome.Added, replica.add(Subject.identity(owner), inception));

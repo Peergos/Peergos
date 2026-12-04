@@ -31,10 +31,12 @@ public class RoutingNode {
      */
     public static final int MAX_FETCHING_PER_PEER = 1024, FETCH_BATCH = 256;
     public static final int UNPROVEN_CACHE = 1000, MAX_OFFERS_PER_SERVER = 1000;
-    /** What one peer may add to this node a day outside catch-up: at least this, and a byte per identity held, so
-     *  one honest peer can bring the whole network's changes.
+    /** What one peer may add to this node a day outside catch-up: at least this, and BYTES_PER_IDENTITY for each
+     *  identity held, so one honest peer can bring the whole network's changes. An identity record carries a 17 KB
+     *  SLH-DSA signature, so this is some thirty thousand of them.
      */
-    public static final long MAX_BYTES_PER_PEER = 64 * 1024 * 1024;
+    public static final long MAX_BYTES_PER_PEER = 512 * 1024 * 1024;
+    public static final long BYTES_PER_IDENTITY = 64;
     private static final int CHARGE_UNIT = 64;
     private volatile long maxBytesPerPeer = MAX_BYTES_PER_PEER;
     /** Records new to this node taken for one subject at once, unless most of its sync peers hold them: what a
@@ -933,7 +935,7 @@ public class RoutingNode {
     }
 
     private static RateLimits.Rate chargeRate(long minBytes, long identities) {
-        return RateLimits.Rate.perDay((int) Math.min(Integer.MAX_VALUE, Math.max(minBytes, identities) / CHARGE_UNIT));
+        return RateLimits.Rate.perDay((int) Math.min(Integer.MAX_VALUE, Math.max(minBytes, identities * BYTES_PER_IDENTITY) / CHARGE_UNIT));
     }
 
     public void maxBytesPerPeer(long bytes) {

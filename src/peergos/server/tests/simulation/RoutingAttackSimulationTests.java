@@ -68,8 +68,8 @@ public class RoutingAttackSimulationTests {
 
     /** An identity admitted by a server, offered by another to one node. The admitter, its home, holds it or not. */
     private static Subject offerAdmitted(Net net, SimNode admitter, boolean holds, SimNode deliverer, SimNode to) {
-        SigningKeyPair identity = key();
-        IdentityInception inc = IdentityInception.build(identity, List.of(admitter.id), key().publicSigningKey, crypto.hasher).join()
+        SigningKeyPair identity = identityKey();
+        IdentityInception inc = IdentityInception.build(identity, List.of(admitter.id), identityKey().publicSigningKey, crypto.hasher).join()
                 .withAdmission(Admission.build(identity.publicSigningKey, GOOD_PROOF, admitter.key.secretSigningKey).join());
         Subject s = Subject.identity(inc.identityHash());
         if (holds)
@@ -102,7 +102,7 @@ public class RoutingAttackSimulationTests {
         Set<SimNode> flagging = new HashSet<>(), flaggingHome = new HashSet<>();
         for (int step = 1; step <= steps; step++) {
             for (int i = 0; i < 2; i++)
-                born.put(home.admit(key()), step);
+                born.put(home.admit(identityKey()), step);
             for (SimNode n : good)
                 for (int i = 0; i < floodPerStep; i++)
                     flood.add(offerAdmitted(net, admitter, colluding, flooder, n));
@@ -224,7 +224,7 @@ public class RoutingAttackSimulationTests {
         int rounds = 30;
         for (int round = 1; round <= rounds; round++) {
             for (int i = 0; i < 4; i++) {
-                SigningKeyPair owner = key();
+                SigningKeyPair owner = identityKey();
                 Subject u = good.get(net.random.nextInt(good.size())).admit(owner);
                 born.put(u, round);
                 owners.put(u, owner);
@@ -282,7 +282,7 @@ public class RoutingAttackSimulationTests {
             Net net = new Net(12, 10_000);
             List<SimNode> all = fleet(net, 12, 12, b);
             List<SimNode> good = all.subList(0, 12), bad = all.subList(12, 24);
-            SigningKeyPair owner = key();
+            SigningKeyPair owner = identityKey();
             SimNode home = good.get(1);
             Subject target = home.admit(owner);
             net.step(10 * MINUTE);
@@ -320,7 +320,7 @@ public class RoutingAttackSimulationTests {
         SimNode admitting = bad.get(0);
         List<Subject> flood = new ArrayList<>();
         for (int i = 0; i < 1000; i++) {
-            Subject s = admitting.admit(key());
+            Subject s = admitting.admit(identityKey());
             flood.add(s);
             for (SimNode n : bad)
                 if (n != admitting)
@@ -346,11 +346,11 @@ public class RoutingAttackSimulationTests {
         Net net = new Net(14, 10_000);
         List<SimNode> good = honest(net, 10, 0);
         settle(net, good);
-        SigningKeyPair id = key();
+        SigningKeyPair id = identityKey();
         IdentityInception[] incs = new IdentityInception[2];
         for (int i = 0; i < 2; i++) {
             SimNode server = good.get(1 + i);
-            incs[i] = IdentityInception.build(id, List.of(server.id), key().publicSigningKey, crypto.hasher).join()
+            incs[i] = IdentityInception.build(id, List.of(server.id), identityKey().publicSigningKey, crypto.hasher).join()
                     .withAdmission(Admission.build(id.publicSigningKey, GOOD_PROOF, server.key.secretSigningKey).join());
         }
         Subject s = Subject.identity(incs[0].identityHash());
@@ -390,7 +390,7 @@ public class RoutingAttackSimulationTests {
             n.routing.addSyncPeer(new SimPeer(n.id, attacker.id, net));
         net.step(10 * MINUTE);
         SimNode relayed = net.node(Optional.empty(), ServerAddresses.Mode.Archival, Behaviour.HONEST).configure(good.get(0));
-        Subject user = relayed.admit(key());
+        Subject user = relayed.admit(identityKey());
         SimNode contact = good.get(5);
         boolean usable = contact.routing.pull(new SimPeer(contact.id, relayed.id, net), user).isPresent();
         int hours = -1;
@@ -434,7 +434,7 @@ public class RoutingAttackSimulationTests {
         SimNode relayed = net.node(Optional.empty(), ServerAddresses.Mode.Archival, Behaviour.HONEST)
                 .configure(good.get(0))
                 .relayedBy(relay, vouched);
-        Subject user = relayed.admit(key());
+        Subject user = relayed.admit(identityKey());
         net.tick(MINUTE);
         int minutes = good.stream().allMatch(n -> n.holds(relayed.subject) && n.holds(user)) ? 1 : -1;
         for (int step = 1; step <= 36 && minutes < 0; step++) {
@@ -479,7 +479,7 @@ public class RoutingAttackSimulationTests {
         for (int round = 1; round <= 12; round++) {
             List<Subject> fresh = new ArrayList<>();
             for (int i = 0; i < 4; i++)
-                fresh.add(good.get(net.random.nextInt(good.size())).admit(key()));
+                fresh.add(good.get(net.random.nextInt(good.size())).admit(identityKey()));
             users.addAll(fresh);
             int r = converge(net, good, fresh, 6);
             net.choosePeers();
@@ -497,7 +497,7 @@ public class RoutingAttackSimulationTests {
         Net net = new Net(17, 10_000);
         List<SimNode> all = honest(net, 16, 0);
         settle(net, all);
-        SigningKeyPair owner = key();
+        SigningKeyPair owner = identityKey();
         Subject both = all.get(3).admit(owner);
         net.step(10 * MINUTE);
         Assert.assertTrue(all.stream().allMatch(n -> n.holds(both)));
@@ -507,8 +507,8 @@ public class RoutingAttackSimulationTests {
         all.get(3).replica.add(both, IdentityMove.build(owner, List.of(all.get(3).id), 1).join());
         all.get(12).replica.add(both, IdentityMove.build(owner, List.of(all.get(12).id), 1).join());
         for (int round = 0; round < 36; round++) {
-            users.add(all.get(net.random.nextInt(8)).admit(key()));
-            users.add(all.get(8 + net.random.nextInt(8)).admit(key()));
+            users.add(all.get(net.random.nextInt(8)).admit(identityKey()));
+            users.add(all.get(8 + net.random.nextInt(8)).admit(identityKey()));
             net.step(10 * MINUTE);
             if (round % 3 == 0)
                 net.choosePeers();

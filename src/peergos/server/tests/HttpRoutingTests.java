@@ -29,6 +29,10 @@ public class HttpRoutingTests {
         return SigningKeyPair.random(crypto.random, crypto.signer);
     }
 
+    private static SigningKeyPair identityKey() {
+        return SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa);
+    }
+
     /** Routes /p2p/<target>/http/<path> to the target's port, as the caller. */
     private static class Proxy implements HttpPoster {
         final Multihash caller;
@@ -113,8 +117,8 @@ public class HttpRoutingTests {
         c.replica.add(xs, x);
         List<Subject> identities = new ArrayList<>();
         for (int i = 0; i < 40; i++) {
-            SigningKeyPair id = key();
-            IdentityInception inc = IdentityInception.build(id, List.of(x.peerId()), key().publicSigningKey, crypto.hasher).join()
+            SigningKeyPair id = identityKey();
+            IdentityInception inc = IdentityInception.build(id, List.of(x.peerId()), identityKey().publicSigningKey, crypto.hasher).join()
                     .withAdmission(Admission.build(id.publicSigningKey, GOOD_PROOF, serverKey.secretSigningKey).join());
             Subject s = Subject.identity(inc.identityHash());
             a.replica.add(s, inc);
@@ -128,8 +132,8 @@ public class HttpRoutingTests {
             Assert.assertArrayEquals(a.replica.stateHash(s), b.replica.stateHash(s));
 
         a.routing.addSyncPeer(a.peer(b));
-        SigningKeyPair id = key();
-        IdentityInception late = IdentityInception.build(id, List.of(x.peerId()), key().publicSigningKey, crypto.hasher).join()
+        SigningKeyPair id = identityKey();
+        IdentityInception late = IdentityInception.build(id, List.of(x.peerId()), identityKey().publicSigningKey, crypto.hasher).join()
                 .withAdmission(Admission.build(id.publicSigningKey, GOOD_PROOF, serverKey.secretSigningKey).join());
         a.replica.add(Subject.identity(late.identityHash()), late);
         long end = System.currentTimeMillis() + 10_000;

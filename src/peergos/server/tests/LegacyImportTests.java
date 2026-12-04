@@ -37,6 +37,10 @@ public class LegacyImportTests {
         return SigningKeyPair.random(crypto.random, crypto.signer);
     }
 
+    private static SigningKeyPair identityKey() {
+        return SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa);
+    }
+
     private static SigningPrivateKeyAndPublicHash signer(SigningKeyPair pair) {
         return new SigningPrivateKeyAndPublicHash(ContentAddressedStorage.hashKey(pair.publicSigningKey), pair.secretSigningKey);
     }
@@ -74,24 +78,26 @@ public class LegacyImportTests {
     @Test
     public void validChainsBecomeLegacyIdentities() {
         Multihash provider = peerId();
-        SigningKeyPair a = key(), b = key(), c = key();
-        LegacyIdentity single = LegacyImportValidate.of("alice", chain("alice", provider, a)).get();
-        Assert.assertEquals(List.of(ContentAddressedStorage.hashKey(a.publicSigningKey)), single.owners);
+        SigningKeyPair a = key(), b = key(), c = identityKey();
+        LegacyIdentity single = LegacyImportValidate.of("alice", chain("alice", provider, c)).get();
+        Assert.assertEquals(List.of(ContentAddressedStorage.hashKey(c.publicSigningKey)), single.owners);
         Assert.assertEquals(List.of(provider), single.providers.stream().map(Multihash::bareMultihash).toList());
 
-        LegacyIdentity rotated = LegacyImportValidate.of("bob", chain("bob", provider, a, b, c)).get();
-        Assert.assertEquals(3, rotated.owners.size());
-        Assert.assertEquals(c.publicSigningKey, rotated.currentKey);
-        Assert.assertEquals(ContentAddressedStorage.hashKey(a.publicSigningKey), rotated.identity());
+        LegacyIdentity migrated = LegacyImportValidate.of("bob", chain("bob", provider, a, b, c)).get();
+        Assert.assertEquals(3, migrated.owners.size());
+        Assert.assertEquals(c.publicSigningKey, migrated.currentKey);
+        Assert.assertEquals("named by the SLH-DSA key it migrated to", ContentAddressedStorage.hashKey(c.publicSigningKey), migrated.identity());
+
+        Assert.assertTrue("an account that never left Ed25519", LegacyImportValidate.of("carol", chain("carol", provider, a, b)).isEmpty());
     }
 
     @Test
     public void invalidChainsAreSkipped() {
         Multihash provider = peerId();
-        SigningKeyPair a = key(), b = key();
-        Assert.assertTrue("another username", LegacyImportValidate.of("mallory", chain("alice", provider, a)).isEmpty());
+        SigningKeyPair a = key(), b = identityKey();
+        Assert.assertTrue("another username", LegacyImportValidate.of("mallory", chain("alice", provider, b)).isEmpty());
         List<UserPublicKeyLink> spliced = new ArrayList<>(chain("alice", provider, a, b));
-        spliced.set(1, chain("alice", provider, key()).get(0));
+        spliced.set(1, chain("alice", provider, identityKey()).get(0));
         Assert.assertTrue("a key change to another key", LegacyImportValidate.of("alice", spliced).isEmpty());
     }
 
@@ -99,7 +105,7 @@ public class LegacyImportTests {
     public void importIsPinnedAndHappensOnce() {
         RoutingReplica replica = replica();
         Multihash provider = peerId();
-        Map<String, List<UserPublicKeyLink>> chains = Map.of("alice", chain("alice", provider, key()));
+        Map<String, List<UserPublicKeyLink>> chains = Map.of("alice", chain("alice", provider, identityKey()));
         byte[] state = raw(new LegacyState(PKI_ROOT, List.of()));
         byte[] other = raw(new LegacyState(Cid.buildCidV1(Cid.Codec.DagCbor, Multihash.Type.sha2_256, filled(1)), List.of()));
         Cid pinned = LegacyImport.hash(state, crypto);
@@ -118,15 +124,15 @@ public class LegacyImportTests {
         ServerRouting routing = ServerRouting.start(store, serverKey, Optional.empty(), crypto, WORK, WORK, 1, r -> {}, s -> {});
         RoutingReplica replica = routing.replica;
         Multihash oldProvider = peerId();
-        SigningKeyPair a = key(), b = key(), next = key();
+        SigningKeyPair a = key(), b = identityKey(), next = identityKey();
         Map<String, List<UserPublicKeyLink>> chains = Map.of("bob", chain("bob", oldProvider, a, b));
         byte[] state = raw(new LegacyState(PKI_ROOT, List.of()));
         LegacyImport.run(state, LegacyImport.hash(state, crypto), chains, KEYS, replica, crypto);
 
-        Subject first = Subject.identity(ContentAddressedStorage.hashKey(a.publicSigningKey));
-        Subject later = Subject.identity(ContentAddressedStorage.hashKey(b.publicSigningKey));
-        Assert.assertEquals(first, replica.canonical(later));
-        IdentityLog log = replica.identity(later).get();
+        Subject old = Subject.identity(ContentAddressedStorage.hashKey(a.publicSigningKey));
+        Subject first = Subject.identity(ContentAddressedStorage.hashKey(b.publicSigningKey));
+        Assert.assertEquals(first, replica.canonical(old));
+        IdentityLog log = replica.identity(old).get();
         Assert.assertTrue(log.isLegacy());
         Assert.assertEquals(b.publicSigningKey, log.currentKey().get());
         Assert.assertEquals(List.of(oldProvider), log.providers().stream().map(Multihash::bareMultihash).toList());
@@ -144,8 +150,8 @@ public class LegacyImportTests {
         Assert.assertEquals(0, held.admission.get().proof.length);
         Assert.assertEquals(List.of(routing.peerId), replica.identity(first).get().providers());
 
-        SigningKeyPair fresh = key();
-        IdentityInception unproven = IdentityInception.build(fresh, List.of(routing.peerId), key().publicSigningKey, crypto.hasher).join();
+        SigningKeyPair fresh = identityKey();
+        IdentityInception unproven = IdentityInception.build(fresh, List.of(routing.peerId), identityKey().publicSigningKey, crypto.hasher).join();
         Subject freshSubject = Subject.identity(unproven.identityHash());
         Admission noWork = Admission.build(fresh.publicSigningKey, new byte[0], serverKey.secretSigningKey).join();
         replica.add(freshSubject, unproven.withAdmission(noWork));
