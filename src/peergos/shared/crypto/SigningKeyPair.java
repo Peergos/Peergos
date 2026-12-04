@@ -10,6 +10,7 @@ import peergos.shared.crypto.asymmetric.mldsa.*;
 import peergos.shared.crypto.asymmetric.slhdsa.*;
 import peergos.shared.crypto.random.*;
 import peergos.shared.io.ipfs.bases.*;
+import jsinterop.annotations.*;
 
 import java.util.*;
 import java.util.concurrent.*;
@@ -100,6 +101,12 @@ public class SigningKeyPair implements Cborable
 
     /** Whether new accounts get SLH-DSA identities, rather than Ed25519 */
     public static boolean SLHDSA_IDENTITIES = false;
+
+    /** For the browser, which can't reach a static field */
+    @JsMethod
+    public static void setSlhdsaIdentities(boolean enabled) {
+        SLHDSA_IDENTITIES = enabled;
+    }
 
     public static SigningKeyPair randomIdentity(Crypto crypto) {
         return SLHDSA_IDENTITIES ?

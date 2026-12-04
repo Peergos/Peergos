@@ -36,8 +36,9 @@ public class JSPkiCache implements PkiCache {
     @Override
     public CompletableFuture<Boolean> setChain(String username, List<UserPublicKeyLink> chain) {
         String[] serialisedUserPublicKeyLinks = new String[chain.size()];
+        // base58 takes time quadratic in the length, which an SLH-DSA claim makes over 17 KB
         for(int i =0; i < chain.size(); i++) {
-            serialisedUserPublicKeyLinks[i] = Multibase.encode(Multibase.Base.Base58BTC, chain.get(i).serialize());
+            serialisedUserPublicKeyLinks[i] = Multibase.encode(Multibase.Base.Base64, chain.get(i).serialize());
         }
         PublicKeyHash owner = chain.get(chain.size() - 1).owner;
         String serialisedOwner = new String(Base64.getEncoder().encode(owner.serialize()));
