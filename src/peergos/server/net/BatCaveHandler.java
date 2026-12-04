@@ -52,8 +52,8 @@ public class BatCaveHandler implements HttpHandler {
             switch (method) {
                 case "addBat":
                     AggregatedMetrics.BAT_ADD.inc();
-                    TimeLimited.isAllowed(path, auth, 300, ipfs, pki.getPublicKeyHash(username).join().get());
                     BatId batid = new BatId(Cid.decode(last.apply("batid")));
+                    TimeLimited.isAllowed(path, BatCave.addBatParams(batid), auth, 300, ipfs, pki.getPublicKeyHash(username).join().get());
                     Bat bat = Bat.fromString(last.apply("bat"));
                     bats.addBat(username, batid, bat, auth);
                     result = new CborObject.CborBoolean(true);
