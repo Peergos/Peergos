@@ -88,7 +88,9 @@ public class LegacyImportTests {
         Assert.assertEquals(c.publicSigningKey, migrated.currentKey);
         Assert.assertEquals("named by the SLH-DSA key it migrated to", ContentAddressedStorage.hashKey(c.publicSigningKey), migrated.identity());
 
-        Assert.assertTrue("an account that never left Ed25519", LegacyImportValidate.of("carol", chain("carol", provider, a, b)).isEmpty());
+        LegacyIdentity onEd25519 = LegacyImportValidate.of("carol", chain("carol", provider, a, b)).get();
+        Assert.assertEquals("an account still on Ed25519 is named by its last key, until it migrates",
+                ContentAddressedStorage.hashKey(b.publicSigningKey), onEd25519.identity());
     }
 
     @Test

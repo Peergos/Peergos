@@ -187,6 +187,9 @@ public class RoutingReplica {
     private Outcome add(Subject s, SignedRecord record, Verified<? extends SignedRecord> v, Gate gate) {
         synchronized (lock(s)) {
             SubjectLog log = log(s);
+            boolean migration = record instanceof IdentityInception && ((IdentityInception) record).legacy.isPresent();
+            if (migration && ! admittedByItsServer(s, (IdentityInception) record, log))
+                return Outcome.Rejected;
             RecordLog.Change<? extends SubjectLog> c = log.add(v);
             SubjectLog updated = c.log;
             Outcome outcome = c.outcome;
@@ -200,8 +203,25 @@ public class RoutingReplica {
                 return Outcome.Limited;
             if (outcome == Outcome.Added)
                 save(s, updated);
+            if (outcome == Outcome.Added && migration) {
+                Subject key = Subject.identity(((IdentityInception) record).identityHash());
+                store.putAlias(key, s);
+                aliases.put(key, s);
+            }
             return outcome;
         }
+    }
+
+    /** Ed25519 alone proves nothing now, so a legacy identity migrates only with an admission from one of the
+     *  servers its last legacy claim names, which checks its user's password and second factor first.
+     */
+    private boolean admittedByItsServer(Subject s, IdentityInception migration, SubjectLog log) {
+        if (! (log instanceof IdentityLog) || ((IdentityLog) log).legacy.isEmpty())
+            return false;
+        Subject admitter = canonical(Subject.server(migration.admittingServer()));
+        boolean itsServer = ((IdentityLog) log).legacy.get().providers.stream()
+                .anyMatch(p -> canonical(Subject.server(p)).equals(admitter));
+        return itsServer && admittingKeyIndex(s, migration) >= 0;
     }
 
     public boolean holdsAll(Subject s, List<? extends SignedRecord> records) {
