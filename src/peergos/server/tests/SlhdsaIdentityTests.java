@@ -68,7 +68,12 @@ public class SlhdsaIdentityTests {
             dout.writeInt(1024 * 1024);
             dout.write(new byte[1024 * 1024]);
         }
-        Assert.assertNotEquals(200, conn.getResponseCode());
+        try {
+            Assert.assertNotEquals(200, conn.getResponseCode());
+        } catch (IOException refused) {
+            // the server stopped reading once over the cap, while the body was still being sent
+            Assert.assertTrue(refused.getMessage(), refused.getMessage().contains("Error writing to server"));
+        }
     }
 
     private static UserContext signUp(String username, String password, NetworkAccess network, boolean slh) {

@@ -113,9 +113,26 @@ public class UserContext {
                        IncomingCapCache capCache,
                        SharedWithCache sharedWithCache,
                        Optional<BatWithId> mirrorBat) {
+        this(username, signer, boxer, rootKey, network, crypto, userData, entrie, transactions, capCache, sharedWithCache,
+                mirrorBat, signer == null ? null : new RequestAuthoriser(username, signer, network, crypto));
+    }
+
+    private UserContext(String username,
+                        SigningPrivateKeyAndPublicHash signer,
+                        BoxingKeyPair boxer,
+                        SymmetricKey rootKey,
+                        NetworkAccess network,
+                        Crypto crypto,
+                        CommittedWriterData userData,
+                        TrieNode entrie,
+                        TransactionService transactions,
+                        IncomingCapCache capCache,
+                        SharedWithCache sharedWithCache,
+                        Optional<BatWithId> mirrorBat,
+                        RequestAuthoriser authoriser) {
         this.username = username;
         this.signer = signer;
-        this.authoriser = signer == null ? null : new RequestAuthoriser(username, signer, network, crypto);
+        this.authoriser = authoriser;
         this.boxer = boxer;
         this.rootKey = rootKey;
         this.network = network;
@@ -367,11 +384,13 @@ public class UserContext {
                                                         Crypto crypto,
                                                         Consumer<String> progressCallback) {
         try {
+            // registered first, so the mirror bat costs no identity signature, which for an SLH-DSA identity is slow
+            RequestAuthoriser authoriser = new RequestAuthoriser(username, signer, network, crypto);
             return createOurFileTreeOnly(username, staticData, userData, network)
                     .thenCompose(root -> TofuCoreNode.load(username, root, network, crypto)
                             .thenCompose(tofuCorenode -> {
                                 return buildTransactionService(root, username, network, crypto)
-                                        .thenCompose(transactions -> getMirrorBat(username, signer, login, network)
+                                        .thenCompose(transactions -> getMirrorBat(username, authoriser, login, network)
                                                 .thenCompose(mirrorBatId -> buildCapCache(root, username, mirrorBatId.map(BatWithId::id), network, crypto)
                                                         .thenCompose(capCache -> SharedWithCache.initOrBuild(root, username, network, crypto)
                                                                 .thenCompose(sharedWith -> {
@@ -386,7 +405,8 @@ public class UserContext {
                                                                             transactions,
                                                                             capCache,
                                                                             sharedWith,
-                                                                            mirrorBatId);
+                                                                            mirrorBatId,
+                                                                            authoriser);
                                                                     result.previousIdentity = staticData.previousIdentity;
                                                                     result.legacyAccount = userData.staticData.isPresent();
 
@@ -1619,21 +1639,27 @@ public class UserContext {
                     UserStaticData entryData = new UserStaticData(Collections.emptyList(), userWithRoot.getRoot(), loginDataIdentity, boxer);
                     progressCallback.accept("Registering username");
                     Bat mirror = Bat.random(crypto.random);
-                    return BatId.sha256(mirror, crypto.hasher)
-                            .thenCompose(batid -> opLog.addBat(username, batid, mirror, identity)
-                                    .thenCompose(b -> initialNetwork.dhtClient.id()
-                            .thenCompose(id -> UserPublicKeyLink.createInitial(identity, username, expiry, Arrays.asList(id)))
-                            .thenCompose(chain -> IpfsTransaction.call(identityHash, tid -> identityPair.secretSigningKey.signMessage(identityPair.publicSigningKey.serialize(), SigningDomain.SIGNING_KEY)
+                    PublicBoxingKey publicBoxingKey = userWithRoot.getBoxingPair().publicBoxingKey;
+                    // independent signatures, made at once: an SLH-DSA one takes a quarter of a second in a browser
+                    CompletableFuture<BatId> batIdF = BatId.sha256(mirror, crypto.hasher);
+                    CompletableFuture<byte[]> batAuthF = batIdF.thenCompose(batid ->
+                            TimeLimitedClient.SignedRequest.now(Constants.BATS_URL + "addBat", BatCave.addBatParams(batid)).sign(identity.secret));
+                    CompletableFuture<List<UserPublicKeyLink>> chainF = initialNetwork.dhtClient.id()
+                            .thenCompose(id -> UserPublicKeyLink.createInitial(identity, username, expiry, Arrays.asList(id)));
+                    CompletableFuture<byte[]> signedIdentityF = identityPair.secretSigningKey.signMessage(identityPair.publicSigningKey.serialize(), SigningDomain.SIGNING_KEY);
+                    CompletableFuture<byte[]> signedBoxerF = crypto.hasher.sha256(publicBoxingKey.serialize())
+                            .thenCompose(boxerHash -> identityPair.secretSigningKey.signMessage(boxerHash, SigningDomain.BOXING_KEY));
+                    return batIdF
+                            .thenCompose(batid -> batAuthF.thenCompose(auth -> opLog.addBat(username, batid, mirror, auth))
+                                    .thenCompose(b -> chainF)
+                            .thenCompose(chain -> IpfsTransaction.call(identityHash, tid -> signedIdentityF
                                     .thenCompose(signedIdentity -> network.dhtClient.putSigningKey(
                                     signedIdentity,
                                     identityHash,
-                                    identityPair.publicSigningKey, tid)).thenCompose(returnedIdentityHash -> {
-                                PublicBoxingKey publicBoxingKey = userWithRoot.getBoxingPair().publicBoxingKey;
-                                return crypto.hasher.sha256(publicBoxingKey.serialize())
-                                        .thenCompose(boxerHash -> identityPair.secretSigningKey.signMessage(boxerHash, SigningDomain.BOXING_KEY)
+                                    identityPair.publicSigningKey, tid)).thenCompose(returnedIdentityHash -> signedBoxerF
                                                 .thenCompose(signedBoxerHash -> network.dhtClient.putBoxingKey(identityHash,
-                                                        signedBoxerHash, publicBoxingKey, tid)));
-                                            }).thenCompose(boxerHash -> {
+                                                        signedBoxerHash, publicBoxingKey, tid)))
+                                            .thenCompose(boxerHash -> {
                                 progressCallback.accept("Creating filesystem");
                                 return WriterData.createIdentity(identityHash,
                                         identity,
@@ -1663,7 +1689,7 @@ public class UserContext {
                                                 .thenCompose(x -> network.commit(identityHash))
                                                 .thenCompose(c -> completeSignup(username, chain, identity, token, addCard, progressCallback, opLog, initialNetwork, crypto))
                                                 .thenCompose(y -> signIn(username, userWithRoot, mfa -> null, initialNetwork, crypto, progressCallback));
-                                    }))));
+                                    })));
                 }).exceptionally(Futures::logAndThrow);
     }
 
@@ -2720,12 +2746,12 @@ public class UserContext {
                 );
     }
 
-    public static CompletableFuture<Optional<BatWithId>> getMirrorBat(String username,
-                                                                      SigningPrivateKeyAndPublicHash identity,
-                                                                      SymmetricKey loginRoot,
-                                                                      NetworkAccess network) {
+    private static CompletableFuture<Optional<BatWithId>> getMirrorBat(String username,
+                                                                       RequestAuthoriser authoriser,
+                                                                       SymmetricKey loginRoot,
+                                                                       NetworkAccess network) {
         return Futures.asyncExceptionally(
-                        () -> network.batCave.getUserBats(username, identity)
+                        () -> authoriser.withSignedRequest(Constants.BATS_URL + "getUserBats", auth -> network.batCave.getUserBats(username, auth))
                                 .thenApply(bats -> {
                                     if (!bats.isEmpty() && network.batCache.isPresent())
                                         network.batCache.get().setUserBats(username, bats, loginRoot);
@@ -2744,7 +2770,7 @@ public class UserContext {
     }
 
     public CompletableFuture<Optional<BatWithId>> getMirrorBat() {
-        return getMirrorBat(username, signer, rootKey, network);
+        return getMirrorBat(username, authoriser, rootKey, network);
     }
 
     @JsMethod

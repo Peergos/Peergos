@@ -26,6 +26,8 @@ public class RequestAuthoriser {
     private final NetworkAccess network;
     private final Crypto crypto;
     private CompletableFuture<Optional<AuthKey>> key = null;
+    // what key came to, once it has: a future can't be joined in the browser, even once it is done
+    private Optional<AuthKey> settled = null;
     private long lastFailedRegistration = 0;
     // e.g. quota and payment properties checked again by a payment server, which can't check an auth key
     private final Set<String> identityOnlyPaths = new HashSet<>();
@@ -96,20 +98,30 @@ public class RequestAuthoriser {
     }
 
     private synchronized void forget(AuthKey k) {
-        if (key != null && key.isDone() && ! key.isCompletedExceptionally() && key.join().equals(Optional.of(k)))
+        if (settled != null && settled.equals(Optional.of(k))) {
             key = null;
+            settled = null;
+        }
+    }
+
+    private synchronized void settle(CompletableFuture<Optional<AuthKey>> registration, Optional<AuthKey> k) {
+        if (key == registration)
+            settled = k;
     }
 
     private synchronized CompletableFuture<Optional<AuthKey>> getKey() {
-        if (key != null && key.isDone()) {
-            Optional<AuthKey> current = key.join();
-            if (current.isPresent() && current.get().expiresWithin(RENEW_WITHIN_MILLIS))
+        if (key != null && settled != null) {
+            if (settled.isPresent() && settled.get().expiresWithin(RENEW_WITHIN_MILLIS))
                 key = null;
-            else if (current.isEmpty() && System.currentTimeMillis() - lastFailedRegistration > RETRY_REGISTRATION_MILLIS)
+            else if (settled.isEmpty() && System.currentTimeMillis() - lastFailedRegistration > RETRY_REGISTRATION_MILLIS)
                 key = null;
         }
-        if (key == null)
-            key = register();
+        if (key == null) {
+            settled = null;
+            CompletableFuture<Optional<AuthKey>> registration = register();
+            key = registration;
+            registration.thenAccept(k -> settle(registration, k));
+        }
         return key;
     }
 
@@ -146,6 +158,7 @@ public class RequestAuthoriser {
         synchronized (this) {
             current = key;
             key = Futures.of(Optional.empty());
+            settled = Optional.empty();
             lastFailedRegistration = Long.MAX_VALUE / 2;
         }
         if (current == null)
