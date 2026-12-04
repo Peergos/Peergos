@@ -532,10 +532,17 @@ public class MirrorCoreNode implements CoreNode {
             throw new IllegalStateException("User already exists!");
         usageStore.addUserIfAbsent(username);
         usageStore.addWriter(username, chain.owner);
-        long t0 = System.currentTimeMillis();
-        IpfsCoreNode.applyOpLog(username, chain.owner, setupOperations, ipfs, localPointers, account, batCave);
-        long t1 = System.currentTimeMillis();
-        writeTarget.completePaidSignup(username, chain, OpLog.empty(), new byte[0], proof).join();
+        // storage files the setup blocks under the owner's username, before the pki has the user
+        state.reverseLookup.putIfAbsent(chain.owner, username);
+        long t0 = System.currentTimeMillis(), t1;
+        try {
+            IpfsCoreNode.applyOpLog(username, chain.owner, setupOperations, ipfs, localPointers, account, batCave);
+            t1 = System.currentTimeMillis();
+            writeTarget.completePaidSignup(username, chain, OpLog.empty(), new byte[0], proof).join();
+        } catch (RuntimeException e) {
+            state.reverseLookup.remove(chain.owner, username);
+            throw e;
+        }
         long t2 = System.currentTimeMillis();
         LOG.info("Complete Paid signup timing - oplog: " + (t1-t0) + "ms, pki confirmation: " + (t2-t1) + "ms");
         state.usernames.add(username);
