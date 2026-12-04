@@ -1418,7 +1418,7 @@ public class Main extends Builder {
             InstanceAdmin.VersionInfo version = storageAdmin.getVersionInfo().join();
             System.out.println("Running version " + version);
             return new ServerProcesses(localAPI, p2pAPI, ipfsWrapper,
-                    core instanceof IpfsCoreNode ? Optional.of((IpfsCoreNode) core) : Optional.empty());
+                    pkiCore instanceof IpfsCoreNode ? Optional.of((IpfsCoreNode) pkiCore) : Optional.empty());
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
