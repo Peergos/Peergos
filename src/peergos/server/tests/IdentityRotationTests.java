@@ -1,6 +1,7 @@
 package peergos.server.tests;
 
 import org.junit.*;
+import java.time.*;
 import peergos.server.*;
 import peergos.server.util.*;
 import peergos.shared.*;
@@ -18,6 +19,7 @@ import peergos.shared.util.*;
 
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
 
 import static peergos.server.tests.PeergosNetworkUtils.*;
 
@@ -283,6 +285,50 @@ public class IdentityRotationTests {
         Assert.assertFalse(upgraded.needsIdentityRotation());
         assertWorks(upgraded, PathUtil.get(username, "a.bin"), data);
         upload(upgraded, "b.bin");
+    }
+
+    /** Whoever still holds the old Ed25519 key can't take the username back once the chain names the new one */
+    @Test
+    public void aForgedKeyChangeFromTheOldIdentityIsRejected() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword();
+        UserContext user = ensureSignedUp(username, password, network.clear(), crypto);
+        SigningPrivateKeyAndPublicHash oldId = user.signer;
+        UserContext rotated = signIn(username, password, true);
+        PublicKeyHash newId = rotated.signer.publicKeyHash;
+        Assert.assertEquals(newId, chainTail(username));
+        List<UserPublicKeyLink> before = network.coreNode.getChain(username).join();
+        List<Multihash> storage = before.get(before.size() - 1).claim.storageProviders;
+
+        SigningKeyPair attackerPair = SigningKeyPair.random(crypto.random, crypto.signer);
+        SigningPrivateKeyAndPublicHash attacker = new SigningPrivateKeyAndPublicHash(
+                ContentAddressedStorage.hashKey(attackerPair.publicSigningKey), attackerPair.secretSigningKey);
+        // the old key handing the username to another key, as if it were still the tail
+        List<UserPublicKeyLink> keyChange = UserPublicKeyLink.createChain(oldId, attacker, username,
+                LocalDate.now().plusMonths(2), storage).join();
+        // and the old key's claim renewed, as if the rotation never happened
+        List<UserPublicKeyLink> renewal = UserPublicKeyLink.createInitial(oldId, username,
+                LocalDate.now().plusMonths(3), storage).join();
+        List<UserPublicKeyLink> appended = new ArrayList<>(before.subList(0, before.size() - 1));
+        appended.addAll(keyChange);
+
+        for (List<UserPublicKeyLink> forged : List.of(keyChange, renewal, appended)) {
+            try {
+                UserContext.updateChainWithRetry(username, forged, "", crypto.hasher, network, x -> {}).join();
+                Assert.fail("Accepted a forged chain");
+            } catch (CompletionException e) {
+                String reason = peergos.shared.util.Exceptions.getRootCause(e).getMessage();
+                Assert.assertTrue(reason, reason.contains("Different keys in merge chains intersection")
+                        || reason.contains("Invalid key change attempt"));
+            }
+            Assert.assertEquals(newId, chainTail(username));
+        }
+        Assert.assertEquals(before, network.coreNode.getChain(username).join());
+        Assert.assertEquals(Optional.of(newId), network.coreNode.getPublicKeyHash(username).join());
+        try {
+            Assert.assertNotEquals(username, network.coreNode.getUsername(attacker.publicKeyHash).join());
+        } catch (Exception unknown) {}
+        signIn(username, password, true);
     }
 
     /** A home server older than auth keys can't take an SLH-DSA identity's signatures, which go in request bodies */
