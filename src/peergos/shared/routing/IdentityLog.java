@@ -34,8 +34,8 @@ public final class IdentityLog implements SubjectLog {
         if (r instanceof IdentityInception) {
             IdentityInception inception = (IdentityInception) r;
             boolean forThisIdentity = legacy.isPresent() ?
-                    inception.identity.equals(legacy.get().currentKey) :
-                    inception.identityHash().equals(identity);
+                    continuesLegacy(inception, legacy.get().currentKey) :
+                    inception.identityHash().equals(identity) || inception.subjectHash().equals(identity);
             if (! forThisIdentity)
                 return new RecordLog.Change<>(this, Outcome.Rejected);
             return wrap(records.addInception((Verified<IdentityInception>) v));
@@ -45,6 +45,15 @@ public final class IdentityLog implements SubjectLog {
         if (r instanceof IdentityMove)
             return wrap(records.addUpdate((Verified<IdentityMove>) v));
         return new RecordLog.Change<>(this, Outcome.Rejected);
+    }
+
+    /** A legacy identity already on SLH-DSA commits with that key; one still on Ed25519 migrates from it. Which of
+     *  its servers may admit a migration is the replica's to check, as only it knows them.
+     */
+    private static boolean continuesLegacy(IdentityInception inception, PublicSigningKey legacyKey) {
+        if (legacyKey.type() == Bounds.IDENTITY_KEY_TYPE)
+            return inception.legacy.isEmpty() && inception.identity.equals(legacyKey);
+        return inception.legacy.map(legacyKey::equals).orElse(false);
     }
 
     private RecordLog.Change<IdentityLog> wrap(RecordLog.Change<RecordLog<IdentityInception, IdentityRotation, IdentityMove>> c) {

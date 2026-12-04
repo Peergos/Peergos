@@ -6872,6 +6872,61 @@ public class UserContext {
         });
     }
 
+    /** Moves a legacy Ed25519 identity, in the routing log, to the SLH-DSA key it is being replaced by, committing to
+     *  a recovery key, which the user must have saved first. Ed25519 alone proves nothing now, so the identity's own
+     *  server admits it only after checking our password and any second factor, as a login does. The recovery key is
+     *  salted with the new identity, which our account is rooted at once it is replaced.
+     */
+    public CompletableFuture<Boolean> migrateIdentity(SigningKeyPair newIdentity,
+                                                      String password,
+                                                      String recoveryKey,
+                                                      Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa) {
+        if (entryPoints.isEmpty())
+            return Futures.errored(new IllegalStateException("Change your password to upgrade your account first"));
+        if (newIdentity.publicSigningKey.type() != Bounds.IDENTITY_KEY_TYPE)
+            return Futures.errored(new IllegalStateException("An identity migrates to SLH-DSA"));
+        PublicKeyHash identity = signer.publicKeyHash;
+        return network.identityRouting.status(identity).thenCompose(status -> {
+            if (! status.running || status.server.isEmpty())
+                return Futures.errored(new IllegalStateException("Your server doesn't run the routing log yet"));
+            return network.dhtClient.getInlineSigningKey(identity, identity).thenCompose(legacyKey -> {
+                SigningKeyPair legacy = new SigningKeyPair(legacyKey.get(), signer.secret);
+                return RecoveryKey.derive(recoveryKey, ContentAddressedStorage.hashKey(newIdentity.publicSigningKey), crypto)
+                        .thenCompose(derived -> BoxingKeyPair.randomHybrid(crypto)
+                                .thenCompose(recovery -> RecoveryCopy.build(entryPoints.get().withIdentity(Optional.of(newIdentity)),
+                                                recovery.publicBoxingKey, crypto)
+                                        .thenCompose(copy -> IdentityInception.migration(newIdentity, legacy,
+                                                        Collections.singletonList(status.server.get()), derived.nextIdentity.publicSigningKey, crypto.hasher)
+                                                .thenCompose(inception -> loginKey(password)
+                                                        .thenCompose(login -> TimeLimitedClient.signNow(login.secretSigningKey)
+                                                                .thenCompose(auth -> migrate(new IdentityRouting.Migration(inception,
+                                                                        RecoveryCopy.WrappedKey.wrap(recovery, derived.wrapKey), copy, username,
+                                                                        login.publicSigningKey, auth, Optional.empty()), login, mfa)))))));
+            });
+        });
+    }
+
+    private CompletableFuture<SigningKeyPair> loginKey(String password) {
+        return WriterData.getWriterData(signer.publicKeyHash, signer.publicKeyHash, network.mutable, network.dhtClient)
+                .thenCompose(cwd -> UserUtil.generateUser(username, password, crypto, cwd.props.flatMap(wd -> wd.generationAlgorithm)
+                        .orElseThrow(() -> new IllegalStateException("No login algorithm specified in user data!"))))
+                .thenApply(UserWithRoot::getUser);
+    }
+
+    private CompletableFuture<Boolean> migrate(IdentityRouting.Migration migration,
+                                               SigningKeyPair login,
+                                               Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa) {
+        return network.identityRouting.migrate(migration).thenCompose(secondFactor -> {
+            if (secondFactor.isEmpty())
+                return Futures.of(true);
+            if (migration.mfa.isPresent())
+                throw new IllegalStateException("Server rejected second factor auth");
+            return mfa.apply(secondFactor.get())
+                    .thenCompose(resp -> TimeLimitedClient.signNow(login.secretSigningKey)
+                            .thenCompose(auth -> migrate(migration.withAuth(auth, resp), login, mfa)));
+        });
+    }
+
     /** Keeps the home server's recovery copy of the login data current, once a recovery key is committed. */
     private static CompletableFuture<Boolean> writeRecoveryCopy(UserStaticData.EntryPoints entries,
                                                                 SigningPrivateKeyAndPublicHash identity,

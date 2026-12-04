@@ -99,6 +99,9 @@ public class IdentityRoutingHandler implements HttpHandler {
                             RecoveryCopy.WrappedKey.fromCbor(m.get("w")), RecoveryCopy.fromCbor(m.get("c"))).join());
                     break;
                 }
+                case "migrate":
+                    result = IdentityRouting.secondFactor(routing.migrate(IdentityRouting.Migration.fromCbor(body(exchange))).join());
+                    break;
                 case "copy":
                     result = new CborObject.CborBoolean(routing.addRecoveryCopy(identity(params),
                             Serialize.readFully(exchange.getRequestBody(), MAX_BODY)).join());
