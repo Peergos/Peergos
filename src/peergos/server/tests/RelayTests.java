@@ -9,10 +9,12 @@ import peergos.server.routing.*;
 import peergos.server.sql.*;
 import peergos.shared.*;
 import peergos.shared.crypto.*;
+import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.routing.*;
 
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.stream.*;
 
 public class RelayTests {
@@ -173,20 +175,46 @@ public class RelayTests {
     }
 
     @Test
-    public void aServerOnlyNowInTheReplicaIsProvenOnceTheRefusalLapses() {
+    public void aServerOnlyNowInTheReplicaIsProvenOnceTheRefusalLapses() throws Exception {
         RoutingReplica replica = replica();
         long[] now = {1_000_000};
         Relays relays = new Relays(List.of(), () -> now[0], new Random(1));
-        relays.start(RoutingLookup.full(replica), peer(key()));
-        SigningKeyPair k = key();
-        ServerInception inception = ServerInception.build(k, key().publicSigningKey, crypto.hasher).join()
-                .withProof(new CuckooSolver(WORK).solve(k.publicSigningKey.serialize(), 0, 100_000).get().serialize());
-        PeerId late = PeerId.fromBase58(inception.peerId().toBase58());
-        Assert.assertFalse(relays.mayReserve(late));
-        Assert.assertEquals(Outcome.Added, replica.add(Subject.server(inception.peerId()), inception));
-        Assert.assertFalse("the refusal is cached for a minute", relays.mayReserve(late));
-        now[0] += 60_001;
-        Assert.assertTrue(relays.mayReserve(late));
+        CountDownLatch lookingUp = new CountDownLatch(1), release = new CountDownLatch(1);
+        RoutingLookup full = RoutingLookup.full(replica);
+        // the background lookup would end the refusal early on finding the server, so hold it until the end
+        relays.start(new RoutingLookup() {
+            public Optional<IdentityLog> identity(PublicKeyHash identity) {
+                return full.identity(identity);
+            }
+
+            public Optional<ServerLog> server(Multihash peerId) {
+                lookingUp.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+                return full.server(peerId);
+            }
+
+            public RoutingReplica replica() {
+                return replica;
+            }
+        }, peer(key()));
+        try {
+            SigningKeyPair k = key();
+            ServerInception inception = ServerInception.build(k, key().publicSigningKey, crypto.hasher).join()
+                    .withProof(new CuckooSolver(WORK).solve(k.publicSigningKey.serialize(), 0, 100_000).get().serialize());
+            PeerId late = PeerId.fromBase58(inception.peerId().toBase58());
+            Assert.assertFalse(relays.mayReserve(late));
+            Assert.assertTrue(lookingUp.await(10, TimeUnit.SECONDS));
+            Assert.assertEquals(Outcome.Added, replica.add(Subject.server(inception.peerId()), inception));
+            Assert.assertFalse("the refusal is cached for a minute", relays.mayReserve(late));
+            now[0] += 60_001;
+            Assert.assertTrue(relays.mayReserve(late));
+        } finally {
+            release.countDown();
+        }
     }
 
     @Test
