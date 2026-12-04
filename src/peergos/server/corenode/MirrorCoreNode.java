@@ -348,18 +348,31 @@ public class MirrorCoreNode implements CoreNode {
         return CorenodeState.fromCbor(object);
     }
 
+    /** The peergos identity the chain we hold names after the configured one */
+    private PublicKeyHash currentPeergosIdentity() {
+        try {
+            return PeergosIdentity.current(pkiOwnerIdentity,
+                    state.chains.getOrDefault(PeergosIdentity.USERNAME, Collections.emptyList()), ipfs)
+                    .orTimeout(30, TimeUnit.SECONDS).join();
+        } catch (Exception e) {
+            Logging.LOG().log(Level.WARNING, "Couldn't follow the peergos chain: " + e.getMessage(), e);
+            return pkiOwnerIdentity;
+        }
+    }
+
     private Pair<CorenodeRoots, byte[]> getPkiState() {
-        byte[] pkiIdPointer = p2pMutable.getPointer(pkiPeerId, pkiOwnerIdentity, pkiOwnerIdentity)
+        PublicKeyHash peergos = currentPeergosIdentity();
+        byte[] pkiIdPointer = p2pMutable.getPointer(pkiPeerId, peergos, peergos)
                 .orTimeout(30, TimeUnit.SECONDS).join().get();
-        PointerUpdate fresh = MutablePointers.parsePointerTarget(pkiIdPointer, pkiOwnerIdentity, pkiOwnerIdentity, ipfs).join();
+        PointerUpdate fresh = MutablePointers.parsePointerTarget(pkiIdPointer, peergos, peergos, ipfs).join();
         MaybeMultihash newPeergosRoot = fresh.updated;
 
-        CommittedWriterData currentPeergosWd = IpfsCoreNode.getWriterData(List.of(pkiPeerId), pkiOwnerIdentity,
+        CommittedWriterData currentPeergosWd = IpfsCoreNode.getWriterData(List.of(pkiPeerId), peergos,
                 (Cid)newPeergosRoot.get(), fresh.sequence, ourNodeId, hasher, ipfs)
                 .orTimeout(30, TimeUnit.SECONDS).join();
         PublicKeyHash pkiKey = currentPeergosWd.props.get().namedOwnedKeys.get("pki").ownedKey;
         if (pkiKey == null)
-            throw new IllegalStateException("No pki key on owner: " + pkiOwnerIdentity);
+            throw new IllegalStateException("No pki key on owner: " + peergos);
 
         byte[] newPointer = p2pMutable.getPointer(pkiPeerId, pkiOwnerIdentity, pkiKey)
                 .orTimeout(30, TimeUnit.SECONDS).join().get();

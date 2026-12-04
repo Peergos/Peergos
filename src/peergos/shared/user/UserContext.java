@@ -586,6 +586,47 @@ public class UserContext {
      *  owns more, as the peergos user owns the pki key, which every server finds through its identity, mustn't start
      *  one it can't finish.
      */
+    /** Replace our identity with an SLH-DSA one although it owns keys besides our home's writer, given their
+     *  signers, as the peergos user owns the pki key. A legacy account gets the new identity its password change
+     *  would give it, with the same password.
+     *
+     * @return a context for the new identity
+     */
+    public CompletableFuture<UserContext> rotateIdentityWith(String password,
+                                                             Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                             Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
+        if (! SigningKeyPair.SLHDSA_IDENTITIES)
+            throw new IllegalStateException("SLH-DSA identities aren't enabled");
+        CompletableFuture<Boolean> covered = previousIdentity.isPresent() ?
+                Futures.of(true) : // checked before it started
+                uncoveredOwnedKeys(ownedSigners).thenApply(missing -> {
+                    if (! missing.isEmpty())
+                        throw new IllegalStateException("Our identity owns keys we have no signer for: " + missing);
+                    return true;
+                });
+        return covered.thenCompose(x -> legacyAccount ?
+                        getKeyGenAlgorithm().thenCompose(alg -> changePassword(password, password, alg,
+                                SecretGenerationAlgorithm.withNewSalt(alg, crypto.random).withoutBoxerOrIdentity(),
+                                LocalDate.now().plusMonths(2), mfa, ownedSigners)) :
+                        rotateIdentityChecked(password, mfa, p -> {}, ownedSigners)
+                                .thenCompose(done -> signIn(username, password, mfa, network, crypto)));
+    }
+
+    private CompletableFuture<Set<PublicKeyHash>> uncoveredOwnedKeys(Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
+        PublicKeyHash identity = signer.publicKeyHash;
+        return WriterData.getWriterData(identity, identity, network.mutable, network.dhtClient)
+                .thenCompose(cwd -> getUserRoot().thenCompose(home -> {
+                    WriterData wd = cwd.props.get();
+                    return wd.directOwnedKeys(identity, network.dhtClient, crypto.hasher).thenApply(direct -> {
+                        Set<PublicKeyHash> missing = new HashSet<>(direct);
+                        wd.namedOwnedKeys.values().forEach(p -> missing.add(p.ownedKey));
+                        missing.remove(home.writer());
+                        missing.removeAll(ownedSigners.keySet());
+                        return missing;
+                    });
+                }));
+    }
+
     private CompletableFuture<Boolean> canMoveOwnedKeys() {
         PublicKeyHash identity = signer.publicKeyHash;
         return WriterData.getWriterData(identity, identity, network.mutable, network.dhtClient)
@@ -601,6 +642,13 @@ public class UserContext {
     private CompletableFuture<Boolean> rotateIdentityChecked(String password,
                                                              Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
                                                              Consumer<String> progressCallback) {
+        return rotateIdentityChecked(password, mfa, progressCallback, Collections.emptyMap());
+    }
+
+    private CompletableFuture<Boolean> rotateIdentityChecked(String password,
+                                                             Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                             Consumer<String> progressCallback,
+                                                             Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
         progressCallback.accept(UPGRADING_MESSAGE);
         return WriterData.getWriterData(signer.publicKeyHash, signer.publicKeyHash, network.mutable, network.dhtClient)
                 .thenCompose(cwd -> UserUtil.generateUser(username, password, crypto, cwd.props.flatMap(wd -> wd.generationAlgorithm)
@@ -625,7 +673,7 @@ public class UserContext {
                                         return setEntryPoints(entries.rotated(), loginRoot, loginPub, newId);
                                     if (! tail.owner.equals(oldId.publicKeyHash))
                                         throw new IllegalStateException("Our chain names neither our identity nor the one replacing it");
-                                    return registerIdentity(oldId, newId)
+                                    return registerIdentity(oldId, newId, ownedSigners)
                                             .thenCompose(x -> UserPublicKeyLink.createChain(oldId, newId, username,
                                                     LocalDate.now().plusMonths(2), tail.claim.storageProviders))
                                             .thenCompose(claimChain -> updateChainWithRetry(username, claimChain, "", crypto.hasher, network, x -> {}))
@@ -658,10 +706,12 @@ public class UserContext {
     /** Give the new identity the old one's WriterData, with the keys the old one owns proved again as the new one's.
      *  The new identity is owned by the old until the chain names it, so the server takes its writes as ours.
      */
-    private CompletableFuture<Snapshot> registerIdentity(SigningPrivateKeyAndPublicHash oldId, SigningPrivateKeyAndPublicHash newId) {
+    private CompletableFuture<Snapshot> registerIdentity(SigningPrivateKeyAndPublicHash oldId,
+                                                         SigningPrivateKeyAndPublicHash newId,
+                                                         Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
         PublicKeyHash oldHash = oldId.publicKeyHash, newHash = newId.publicKeyHash;
         return getUserRoot().thenCompose(home -> {
-            Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> signers = new HashMap<>();
+            Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> signers = new HashMap<>(ownedSigners);
             signers.put(home.writer(), home.signingPair());
             Function<PublicKeyHash, CompletableFuture<OwnerProof>> reprove = owned -> {
                 SigningPrivateKeyAndPublicHash ownedSigner = signers.get(owned);
@@ -3017,8 +3067,22 @@ public class UserContext {
                                                          SecretGenerationAlgorithm newAlgorithm,
                                                          LocalDate expiry,
                                                          Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa) {
+        return changePassword(oldPassword, newPassword, existingAlgorithm, newAlgorithm, expiry, mfa, Collections.emptyMap());
+    }
+
+    /**
+     * @param ownedSigners the keys besides our home's writer that a legacy account's new identity is to own
+     */
+    private CompletableFuture<UserContext> changePassword(String oldPassword,
+                                                          String newPassword,
+                                                          SecretGenerationAlgorithm existingAlgorithm,
+                                                          SecretGenerationAlgorithm newAlgorithm,
+                                                          LocalDate expiry,
+                                                          Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                          Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
         LOG.info("Changing password and setting expiry to: " + expiry);
-        boolean isLegacy = existingAlgorithm.generateBoxerAndIdentity();
+        // the peergos user is legacy whatever its algorithm
+        boolean isLegacy = legacyAccount || existingAlgorithm.generateBoxerAndIdentity();
         if (! isLegacy && newAlgorithm.generateBoxerAndIdentity())
             throw new IllegalStateException("Cannot migrate from an upgraded style account to a legacy style account!");
 
@@ -3078,12 +3142,10 @@ public class UserContext {
                                         )).thenCompose(newIdentityHash -> {
                                             SigningPrivateKeyAndPublicHash newIdentity =
                                                     new SigningPrivateKeyAndPublicHash(newIdentityHash, newIdentityPair.secretSigningKey);
-                                            Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedKeys = new HashMap<>();
+                                            Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedKeys = new HashMap<>(ownedSigners);
                                             return getUserRoot().thenCompose(homeDir -> {
                                                 // If we ever implement plausibly deniable dual (N) login this will need to include all the other keys
                                                 ownedKeys.put(homeDir.writer(), homeDir.signingPair());
-                                                // Add any named owned key to lookup as well
-                                                // TODO need to get the pki keypair here if we are the 'peergos' user
 
                                                 // auth new key by adding to existing writer data first
                                                 return OwnerProof.build(newIdentity, signer.publicKeyHash).thenCompose(proof -> {

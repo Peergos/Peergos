@@ -464,6 +464,46 @@ public class Main extends Builder {
             )
     );
 
+    public static final Command<Boolean> PKI_ROTATE = new Command<>("pki-rotate",
+            "Replace the pki key with a hybrid one, then the peergos identity with an SLH-DSA one.\n" +
+                    "            Stop the pki server first, run this on its machine, then restart the pki server, which\n" +
+                    "            uses the new keyfile. It asks for the peergos user's password. A rerun after an\n" +
+                    "            interruption carries on.",
+            args -> {
+                try {
+                    Console console = System.console();
+                    if (console == null)
+                        throw new IllegalStateException("pki-rotate is interactive: run it from a terminal");
+                    Crypto crypto = initCrypto();
+                    PublicSigningKey.addProvider(PublicSigningKey.Type.Ed25519, crypto.signer);
+                    // checks the keyfile password before anything else
+                    PkiRotation.currentKey(args, crypto);
+                    String peergosPassword = new String(console.readPassword("Password of the peergos user: "));
+                    SigningKeyPair newKey = PkiRotation.newKey(args, crypto);
+
+                    // only reachable from here meanwhile, so nothing else writes
+                    Args localOnly = args.with("listen-host", "localhost")
+                            .with("ipfs-swarm-addrs", "/ip4/127.0.0.1/tcp/" + args.getArg("ipfs-swarm-port", "4001"))
+                            .removeArg(ARG_PREVIOUS_IDENTITY_SWARM_PORT.name);
+                    ServerProcesses server = PKI.main(localOnly);
+                    IpfsCoreNode pki = server.pki.orElseThrow(() -> new IllegalStateException("This isn't the pki server"));
+                    NetworkAccess network = Builder.buildJavaNetworkAccess(new URL("http://localhost:" + args.getInt("port")),
+                            false, Optional.empty(), Optional.empty()).join();
+                    PkiRotation.rotate(pki, newKey, peergosPassword,
+                            req -> Futures.errored(new IllegalStateException("The peergos user has a second factor, which pki-rotate can't answer")),
+                            network, crypto, System.out::println);
+                    PkiRotation.useNewKeyfiles(args);
+                    System.out.println("Done. Restart the pki server, which now uses the new keyfile. The old one is kept with the suffix "
+                            + PkiRotation.OLD_SUFFIX + ". Servers keep the configured peergos.identity.hash and follow the chain from it.");
+                    System.exit(0);
+                    return true;
+                } catch (Exception e) {
+                    throw new RuntimeException(e.getMessage(), e);
+                }
+            },
+            PKI.params
+    );
+
     public static final Command<FuseProcess> FUSE = new Command<>("fuse",
             "Mount a Peergos user's filesystem natively\n"+
                     "            Password can be set via an environment variable.",
@@ -1342,7 +1382,8 @@ public class Main extends Builder {
                 System.out.println("Peergos daemon started. Browse to " + host + "/ to sign up or login. \nRun with -generate-token true to generate a signup token.");
             InstanceAdmin.VersionInfo version = storageAdmin.getVersionInfo().join();
             System.out.println("Running version " + version);
-            return new ServerProcesses(localAPI, p2pAPI, ipfsWrapper);
+            return new ServerProcesses(localAPI, p2pAPI, ipfsWrapper,
+                    core instanceof IpfsCoreNode ? Optional.of((IpfsCoreNode) core) : Optional.empty());
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -1583,6 +1624,7 @@ public class Main extends Builder {
                     GcCLI.GC,
                     PKI,
                     PKI_INIT,
+                    PKI_ROTATE,
                     IPFS
             )
     );
