@@ -109,7 +109,7 @@ public class SupersededIdentityTests {
 
         user.rewriteOldIdentity((wd, storage) -> new WriterData(wd.controller, wd.generationAlgorithm, wd.publicData,
                 wd.followRequestReceiver, wd.ownedKeys, wd.namedOwnedKeys, wd.staticData, wd.tree, Optional.empty(),
-                wd.successor));
+                wd.successor, wd.friendLinks));
         Assert.assertTrue(WriterData.getWriterData(user.oldIdentity.publicKeyHash, user.oldIdentity.publicKeyHash,
                 network.mutable, network.dhtClient).join().props.get().secretLinks.isEmpty());
 

@@ -99,7 +99,7 @@ public class WriterData implements Cborable {
     }
 
     public WriterData withController(PublicKeyHash newController) {
-        return new WriterData(newController, generationAlgorithm, publicData, followRequestReceiver, ownedKeys, namedOwnedKeys, staticData, tree, secretLinks, successor);
+        return new WriterData(newController, generationAlgorithm, publicData, followRequestReceiver, ownedKeys, namedOwnedKeys, staticData, tree, secretLinks, successor, friendLinks);
     }
 
     public WriterData withChamp(Multihash treeRoot) {
