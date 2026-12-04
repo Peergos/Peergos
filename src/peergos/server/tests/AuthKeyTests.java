@@ -242,6 +242,43 @@ public class AuthKeyTests {
     }
 
     @Test
+    public void aRefusedPreparedKeyIsReplaced() throws Exception {
+        UserContext user = signUp();
+        RequestAuthoriser authoriser = authoriserFor(user);
+        // registered for another server, as one prepared at a signup that its server then didn't take
+        Cid elsewhere = new Cid(1, Cid.Codec.LibP2pKey, Multihash.Type.sha2_256, new byte[32]);
+        RequestAuthoriser.Prepared prepared = RequestAuthoriser.prepare(user.signer, Futures.of(elsewhere), crypto);
+        authoriser.usePrepared(prepared);
+        Path quota = new Path(SpaceUsage.QUOTA_PATH, keyed -> Futures.of(true));
+        Assert.assertTrue(quota.call(authoriser).join());
+        Assert.assertEquals(List.of("key"), quota.calls);
+
+        java.lang.reflect.Field f = RequestAuthoriser.class.getDeclaredField("key");
+        f.setAccessible(true);
+        AuthKey used = ((CompletableFuture<Optional<AuthKey>>) f.get(authoriser)).join().get();
+        Assert.assertFalse(Arrays.equals(prepared.key.id, used.id));
+        network.spaceUsage.getQuota(user.signer.publicKeyHash, sign(used, user, SpaceUsage.QUOTA_PATH)).join();
+        assertRefused(AuthKey.UNKNOWN,
+                () -> network.spaceUsage.getQuota(user.signer.publicKeyHash, sign(prepared.key, user, SpaceUsage.QUOTA_PATH)).join());
+    }
+
+    @Test
+    public void aPreparedKeyIsRegisteredWithoutAnotherSignature() throws Exception {
+        UserContext user = signUp();
+        RequestAuthoriser authoriser = authoriserFor(user);
+        RequestAuthoriser.Prepared prepared = RequestAuthoriser.prepare(user.signer, Futures.of(server), crypto);
+        authoriser.usePrepared(prepared);
+        Path quota = new Path(SpaceUsage.QUOTA_PATH, keyed -> Futures.of(true));
+        Assert.assertTrue(quota.call(authoriser).join());
+
+        java.lang.reflect.Field f = RequestAuthoriser.class.getDeclaredField("key");
+        f.setAccessible(true);
+        AuthKey used = ((CompletableFuture<Optional<AuthKey>>) f.get(authoriser)).join().get();
+        Assert.assertArrayEquals(prepared.key.id, used.id);
+        network.spaceUsage.getQuota(user.signer.publicKeyHash, sign(prepared.key, user, SpaceUsage.QUOTA_PATH)).join();
+    }
+
+    @Test
     public void aDroppedConnectionDoesntStopKeysForAPath() {
         RequestAuthoriser authoriser = authoriserFor(signUp());
         boolean[] down = {true};

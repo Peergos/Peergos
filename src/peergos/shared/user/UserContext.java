@@ -207,7 +207,7 @@ public class UserContext {
             return UserUtil.generateUser(username, password, crypto, algorithm)
                     .thenCompose(userWithRoot -> {
                         progressCallback.accept("Logging in");
-                        return login(username, userWithRoot, mfa, cacheMfaLoginData, forceProxy, pair, network, crypto, progressCallback);
+                        return login(username, userWithRoot, mfa, cacheMfaLoginData, forceProxy, pair, network, crypto, progressCallback, Optional.empty());
                     });
                 }).thenCompose(ctx -> ctx.isPostQuantum() ? Futures.of(ctx) : ctx.ensurePostQuantum(password, mfa, progressCallback)
                         .thenCompose(updated -> updated ?
@@ -259,9 +259,19 @@ public class UserContext {
                                                         NetworkAccess network,
                                                         Crypto crypto,
                                                         Consumer<String> progressCallback) {
+        return signIn(username, userWithRoot, mfa, network, crypto, progressCallback, Optional.empty());
+    }
+
+    private static CompletableFuture<UserContext> signIn(String username,
+                                                         UserWithRoot userWithRoot,
+                                                         Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                         NetworkAccess network,
+                                                         Crypto crypto,
+                                                         Consumer<String> progressCallback,
+                                                         Optional<RequestAuthoriser.Prepared> authKey) {
         progressCallback.accept("Logging in");
         return getWriterDataCbor(network, username)
-                .thenCompose(pair -> login(username, userWithRoot, mfa, false, false, pair, network, crypto, progressCallback))
+                .thenCompose(pair -> login(username, userWithRoot, mfa, false, false, pair, network, crypto, progressCallback, authKey))
                 .exceptionally(Futures::logAndThrow);
     }
 
@@ -284,7 +294,7 @@ public class UserContext {
                     SigningPrivateKeyAndPublicHash signer =
                             new SigningPrivateKeyAndPublicHash(userData.controller, identitySecret(staticData, userData.controller));
                     BoxingKeyPair boxer = staticData.boxer.orElseThrow(() -> new IllegalStateException("No social keypair present in login data!"));
-                    return login(username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback);
+                    return login(username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback, Optional.empty());
                 })
                 .exceptionally(Futures::logAndThrow);
     }
@@ -349,7 +359,8 @@ public class UserContext {
                                                         Pair<PointerUpdate, CborObject> pair,
                                                         NetworkAccess network,
                                                         Crypto crypto,
-                                                        Consumer<String> progressCallback) {
+                                                        Consumer<String> progressCallback,
+                                                        Optional<RequestAuthoriser.Prepared> authKey) {
         try {
             WriterData userData = WriterData.fromCbor(pair.right);
             boolean legacyAccount = userData.staticData.isPresent();
@@ -366,7 +377,7 @@ public class UserContext {
                         new SigningPrivateKeyAndPublicHash(userData.controller,
                                 legacyAccount ? loginSecret : identitySecret(staticData, userData.controller));
                 BoxingKeyPair boxer = staticData.boxer.orElse(generatedCredentials.getBoxingPair());
-                return login(username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback);
+                return login(username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback, authKey);
             });
         } catch (Throwable t) {
             throw new IllegalStateException("Incorrect password");
@@ -382,10 +393,12 @@ public class UserContext {
                                                         Pair<PointerUpdate, CborObject> pair,
                                                         NetworkAccess network,
                                                         Crypto crypto,
-                                                        Consumer<String> progressCallback) {
+                                                        Consumer<String> progressCallback,
+                                                        Optional<RequestAuthoriser.Prepared> authKey) {
         try {
             // registered first, so the mirror bat costs no identity signature, which for an SLH-DSA identity is slow
             RequestAuthoriser authoriser = new RequestAuthoriser(username, signer, network, crypto);
+            authKey.ifPresent(authoriser::usePrepared);
             return createOurFileTreeOnly(username, staticData, userData, network)
                     .thenCompose(root -> TofuCoreNode.load(username, root, network, crypto)
                             .thenCompose(tofuCorenode -> {
@@ -1656,25 +1669,24 @@ public class UserContext {
                     progressCallback.accept("Registering username");
                     Bat mirror = Bat.random(crypto.random);
                     PublicBoxingKey publicBoxingKey = userWithRoot.getBoxingPair().publicBoxingKey;
-                    // independent signatures, made at once: an SLH-DSA one takes a quarter of a second in a browser
+                    // An SLH-DSA signature takes a quarter of a second in a browser. The filesystem needs none of the
+                    // mirror bat's, the username claim's, or that of the auth key the login after uses, so they're made
+                    // while it's built, and the pointer's as it's committed.
+                    CompletableFuture<Cid> serverF = initialNetwork.dhtClient.id();
                     CompletableFuture<BatId> batIdF = BatId.sha256(mirror, crypto.hasher);
                     CompletableFuture<byte[]> batAuthF = batIdF.thenCompose(batid ->
                             TimeLimitedClient.SignedRequest.now(Constants.BATS_URL + "addBat", BatCave.addBatParams(batid)).sign(identity.secret));
-                    CompletableFuture<List<UserPublicKeyLink>> chainF = initialNetwork.dhtClient.id()
+                    CompletableFuture<List<UserPublicKeyLink>> chainF = serverF
                             .thenCompose(id -> UserPublicKeyLink.createInitial(identity, username, expiry, Arrays.asList(id)));
-                    CompletableFuture<byte[]> signedIdentityF = identityPair.secretSigningKey.signMessage(identityPair.publicSigningKey.serialize(), SigningDomain.SIGNING_KEY);
-                    CompletableFuture<byte[]> signedBoxerF = crypto.hasher.sha256(publicBoxingKey.serialize())
-                            .thenCompose(boxerHash -> identityPair.secretSigningKey.signMessage(boxerHash, SigningDomain.BOXING_KEY));
+                    RequestAuthoriser.Prepared authKey = RequestAuthoriser.prepare(identity, serverF, crypto);
+                    byte[] rawBoxer = publicBoxingKey.serialize();
                     return batIdF
-                            .thenCompose(batid -> batAuthF.thenCompose(auth -> opLog.addBat(username, batid, mirror, auth))
-                                    .thenCompose(b -> chainF)
-                            .thenCompose(chain -> IpfsTransaction.call(identityHash, tid -> signedIdentityF
-                                    .thenCompose(signedIdentity -> network.dhtClient.putSigningKey(
-                                    signedIdentity,
-                                    identityHash,
-                                    identityPair.publicSigningKey, tid)).thenCompose(returnedIdentityHash -> signedBoxerF
-                                                .thenCompose(signedBoxerHash -> network.dhtClient.putBoxingKey(identityHash,
-                                                        signedBoxerHash, publicBoxingKey, tid)))
+                            .thenCompose(batid -> IpfsTransaction.call(identityHash, tid ->
+                                    // the server takes a signup's blocks unchecked, so the keys' go unsigned
+                                    network.dhtClient.putSigningKey(new byte[0], identityHash, identityPair.publicSigningKey, tid)
+                                            .thenCompose(returnedIdentityHash -> rawBoxer.length <= Multihash.MAX_IDENTITY_HASH_SIZE ?
+                                                    Futures.of(new PublicKeyHash(Cid.buildCidV1(Cid.Codec.DagCbor, Multihash.Type.id, rawBoxer))) :
+                                                    network.dhtClient.put(identityHash, identity, rawBoxer, crypto.hasher, tid).thenApply(PublicKeyHash::new))
                                             .thenCompose(boxerHash -> {
                                 progressCallback.accept("Creating filesystem");
                                 return WriterData.createIdentity(identityHash,
@@ -1703,9 +1715,11 @@ public class UserContext {
                                                 .thenCompose(globalRoot -> createSpecialDirectory(globalRoot, username,
                                                         CapabilityStore.CAPABILITY_CACHE_DIR, Optional.of(batid), network, crypto))
                                                 .thenCompose(x -> network.commit(identityHash))
-                                                .thenCompose(c -> completeSignup(username, chain, identity, token, addCard, progressCallback, opLog, initialNetwork, crypto))
-                                                .thenCompose(y -> signIn(username, userWithRoot, mfa -> null, initialNetwork, crypto, progressCallback));
-                                    })));
+                                                .thenCompose(c -> batAuthF.thenCompose(auth -> opLog.addBat(username, batid, mirror, auth)))
+                                                .thenCompose(b -> chainF)
+                                                .thenCompose(chain -> completeSignup(username, chain, identity, token, addCard, progressCallback, opLog, initialNetwork, crypto))
+                                                .thenCompose(y -> signIn(username, userWithRoot, mfa -> null, initialNetwork, crypto, progressCallback, Optional.of(authKey)));
+                                    }));
                 }).exceptionally(Futures::logAndThrow);
     }
 
@@ -3163,7 +3177,7 @@ public class UserContext {
                                                                                     if (! b)
                                                                                         throw new IllegalStateException("Couldn't change password! Your old password is still active.");
                                                                                     return UserContext.login(username, newIdBlock, entry,
-                                                                                        signer, entry.boxer.get(), updatedLogin.getRoot(), new Pair<>(pointerCas, newIdBlock.toCbor()), network.clear(), crypto, p -> {});
+                                                                                        signer, entry.boxer.get(), updatedLogin.getRoot(), new Pair<>(pointerCas, newIdBlock.toCbor()), network.clear(), crypto, p -> {}, Optional.empty());
                                                                                 });
                                                                     });
                                                         });

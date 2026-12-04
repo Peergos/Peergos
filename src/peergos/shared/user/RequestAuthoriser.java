@@ -156,6 +156,40 @@ public class RequestAuthoriser {
         return key;
     }
 
+    /** A key whose registration is signed before its account exists, e.g. alongside a signup's other identity
+     *  signatures, rather than after it at the login that uses it */
+    public static final class Prepared {
+        public final AuthKey key;
+        public final CompletableFuture<byte[]> registration;
+
+        private Prepared(AuthKey key, CompletableFuture<byte[]> registration) {
+            this.key = key;
+            this.registration = registration;
+        }
+    }
+
+    public static Prepared prepare(SigningPrivateKeyAndPublicHash identity, CompletableFuture<? extends Multihash> home, Crypto crypto) {
+        AuthKey k = AuthKey.random(crypto.random, System.currentTimeMillis() + LIFETIME_MILLIS);
+        return new Prepared(k, home.thenCompose(server -> k.register(identity.publicKeyHash, server, identity.secret)));
+    }
+
+    /** Register a prepared key, or another if it's refused, e.g. as stale after a slow paid signup */
+    public synchronized void usePrepared(Prepared p) {
+        if (key != null)
+            return;
+        CompletableFuture<Optional<AuthKey>> registration = Futures.asyncExceptionally(
+                () -> p.registration
+                        .thenCompose(signed -> network.account.registerAuthKey(username, signed))
+                        .thenApply(done -> {
+                            if (! done)
+                                throw new IllegalStateException("Auth key refused");
+                            return Optional.of(p.key);
+                        }),
+                t -> register());
+        key = registration;
+        registration.thenAccept(k -> settle(registration, k));
+    }
+
     private CompletableFuture<Optional<AuthKey>> register() {
         AuthKey k = AuthKey.random(crypto.random, System.currentTimeMillis() + LIFETIME_MILLIS);
         return Futures.asyncExceptionally(() -> network.coreNode.getHomeServer(username)
