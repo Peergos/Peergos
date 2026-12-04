@@ -64,6 +64,11 @@ public class ServerRotation extends SignedRecord implements Rotation {
     }
 
     @Override
+    protected PublicSigningKey.Type keyType() {
+        return Bounds.SERVER_KEY_TYPE;
+    }
+
+    @Override
     protected List<? extends Cborable> keys() {
         return Arrays.asList(from, to);
     }

@@ -108,6 +108,11 @@ public class ServerAddresses extends SignedRecord implements Update {
     }
 
     @Override
+    protected PublicSigningKey.Type keyType() {
+        return Bounds.SERVER_KEY_TYPE;
+    }
+
+    @Override
     protected List<? extends Cborable> keys() {
         List<Cborable> keys = new ArrayList<>(Arrays.asList(server, endpoint));
         kem.ifPresent(k -> keys.add(new CborObject.CborByteArray(k)));

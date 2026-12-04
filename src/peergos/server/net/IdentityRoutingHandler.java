@@ -18,7 +18,8 @@ import java.util.stream.*;
 /** The http endpoint for IdentityRouting calls from clients hosted here. */
 public class IdentityRoutingHandler implements HttpHandler {
     private static final Logger LOG = Logging.LOG();
-    private static final int MAX_BODY = 64 * 1024;
+    // a record or request signed by an SLH-DSA identity carries a 17 KB signature, beside a recovery copy
+    private static final int MAX_BODY = 256 * 1024;
 
     /** Record requests from one address: anyone can make them, and one for an identity hosted elsewhere may make
      *  this server ask that identity's providers.

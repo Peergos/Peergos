@@ -57,6 +57,11 @@ public class IdentityMove extends SignedRecord implements Update {
     }
 
     @Override
+    protected PublicSigningKey.Type keyType() {
+        return Bounds.IDENTITY_KEY_TYPE;
+    }
+
+    @Override
     protected List<? extends Cborable> keys() {
         return Collections.singletonList(key);
     }

@@ -74,6 +74,11 @@ public class IdentityRotation extends SignedRecord implements Rotation {
     }
 
     @Override
+    protected PublicSigningKey.Type keyType() {
+        return Bounds.IDENTITY_KEY_TYPE;
+    }
+
+    @Override
     protected List<? extends Cborable> keys() {
         return Arrays.asList(from, to);
     }

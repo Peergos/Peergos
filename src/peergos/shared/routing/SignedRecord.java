@@ -27,6 +27,9 @@ public abstract class SignedRecord implements Cborable {
 
     public abstract PublicSigningKey signer();
 
+    /** The one key type this record's keys may be. */
+    protected abstract PublicSigningKey.Type keyType();
+
     /** The keys in the body, which the size bound excludes. */
     protected abstract List<? extends Cborable> keys();
 
@@ -36,7 +39,8 @@ public abstract class SignedRecord implements Cborable {
         checkFields();
         for (Cborable key : keys())
             if (key instanceof PublicSigningKey)
-                Bounds.checkKey((PublicSigningKey) key);
+                Bounds.checkKey((PublicSigningKey) key, keyType());
+        Bounds.checkKey(signer(), keyType());
         Bounds.checkSignature(signer(), signature);
         Bounds.checkBody(body(), keys());
         Bounds.checkTotal(this);

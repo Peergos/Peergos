@@ -10,6 +10,7 @@ import peergos.shared.inode.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.login.mfa.*;
 import peergos.shared.resolution.*;
+import peergos.shared.routing.Bounds;
 import peergos.shared.routing.IdentityInception;
 import peergos.shared.routing.IdentityKeys;
 import peergos.shared.routing.IdentityRotation;
@@ -6859,7 +6860,9 @@ public class UserContext {
             if (! status.running || status.server.isEmpty())
                 return Futures.errored(new IllegalStateException("Your server doesn't run the routing log yet"));
             return network.dhtClient.getSigningKey(identity, identity)
-                    .thenCompose(pub -> RecoveryKey.derive(recoveryKey, identity, crypto)
+                    .thenCompose(pub -> pub.get().type() != Bounds.IDENTITY_KEY_TYPE ?
+                            Futures.<Boolean>errored(new IllegalStateException("Your identity must move to SLH-DSA first")) :
+                            RecoveryKey.derive(recoveryKey, identity, crypto)
                             .thenCompose(derived -> BoxingKeyPair.randomHybrid(crypto)
                                     .thenCompose(recovery -> RecoveryCopy.build(entryPoints.get(), recovery.publicBoxingKey, crypto)
                                             .thenCompose(copy -> IdentityInception.build(new SigningKeyPair(pub.get(), signer.secret),
