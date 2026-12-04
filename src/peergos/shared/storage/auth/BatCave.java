@@ -24,9 +24,14 @@ public interface BatCave {
                 .thenCompose(auth -> getUserBats(username, auth));
     }
 
+    /** The BAT itself isn't signed, as a server checks its id is its hash */
+    static SortedMap<String, String> addBatParams(BatId id) {
+        return TimeLimitedClient.params("batid", id.id.toString());
+    }
+
     default CompletableFuture<Boolean> addBat(String username, BatId id, Bat bat, SigningPrivateKeyAndPublicHash identity) {
         TimeLimitedClient.SignedRequest req =
-                new TimeLimitedClient.SignedRequest(Constants.BATS_URL + "addBat", System.currentTimeMillis());
+                TimeLimitedClient.SignedRequest.now(Constants.BATS_URL + "addBat", addBatParams(id));
         return req.sign(identity.secret)
                 .thenCompose(auth -> addBat(username, id, bat, auth));
     }

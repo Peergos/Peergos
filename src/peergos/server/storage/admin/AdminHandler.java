@@ -50,7 +50,7 @@ public class AdminHandler implements HttpHandler {
                 case HttpInstanceAdmin.PENDING: {
                     PublicKeyHash admin = PublicKeyHash.fromString(params.get("admin").get(0));
                     Multihash instance = Cid.decode(params.get("instance").get(0));
-                    byte[] signedTime = ArrayOps.hexToBytes(last.apply("auth"));
+                    byte[] signedTime = HttpUtil.signature(exchange, params, "auth");
                     List<SpaceUsage.LabelledSignedSpaceRequest> pending = target
                             .getPendingSpaceRequests(admin, instance, signedTime).join();
                     reply = new CborObject.CborList(pending);
@@ -59,7 +59,7 @@ public class AdminHandler implements HttpHandler {
                 case HttpInstanceAdmin.APPROVE: {
                     PublicKeyHash admin = PublicKeyHash.fromString(params.get("admin").get(0));
                     Multihash instance = Cid.decode(params.get("instance").get(0));
-                    byte[] signedReq = ArrayOps.hexToBytes(last.apply("req"));
+                    byte[] signedReq = HttpUtil.signature(exchange, params, "req");
                     boolean result = target.approveSpaceRequest(admin, instance, signedReq).join();
                     reply = new CborObject.CborBoolean(result);
                     break;
@@ -72,14 +72,14 @@ public class AdminHandler implements HttpHandler {
                 }
                 case HttpInstanceAdmin.IS_ADMIN: {
                     PublicKeyHash identity = PublicKeyHash.fromString(params.get("admin").get(0));
-                    byte[] signedRequest = ArrayOps.hexToBytes(last.apply("auth"));
+                    byte[] signedRequest = HttpUtil.signature(exchange, params, "auth");
                     reply = new CborObject.CborBoolean(target.isAdmin(identity, signedRequest).join());
                     break;
                 }
                 case HttpInstanceAdmin.TOKENS: {
                     PublicKeyHash admin = PublicKeyHash.fromString(params.get("admin").get(0));
                     Multihash instance = Cid.decode(params.get("instance").get(0));
-                    byte[] signedRequest = ArrayOps.hexToBytes(last.apply("auth"));
+                    byte[] signedRequest = HttpUtil.signature(exchange, params, "auth");
                     int count = Integer.parseInt(last.apply("count"));
                     List<String> tokens = target.createSignupTokens(admin, instance, signedRequest, count).join();
                     reply = new CborObject.CborList(tokens.stream()
@@ -89,7 +89,7 @@ public class AdminHandler implements HttpHandler {
                 }
                 case HttpInstanceAdmin.LIST_TOKENS: {
                     PublicKeyHash admin = PublicKeyHash.fromString(params.get("admin").get(0));
-                    byte[] signedRequest = ArrayOps.hexToBytes(last.apply("auth"));
+                    byte[] signedRequest = HttpUtil.signature(exchange, params, "auth");
                     List<String> tokens = target.listSignupTokens(admin, signedRequest).join();
                     reply = new CborObject.CborList(tokens.stream()
                             .map(CborObject.CborString::new)
@@ -99,7 +99,7 @@ public class AdminHandler implements HttpHandler {
                 case HttpInstanceAdmin.REVOKE_TOKEN: {
                     PublicKeyHash admin = PublicKeyHash.fromString(params.get("admin").get(0));
                     String token = last.apply("token");
-                    byte[] signedRequest = ArrayOps.hexToBytes(last.apply("auth"));
+                    byte[] signedRequest = HttpUtil.signature(exchange, params, "auth");
                     reply = new CborObject.CborBoolean(target.revokeSignupToken(admin, token, signedRequest).join());
                     break;
                 }

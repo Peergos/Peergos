@@ -2,12 +2,14 @@ package peergos.server.tests;
 
 import org.junit.*;
 import peergos.server.*;
+import peergos.server.mutable.*;
 import peergos.server.space.*;
 import peergos.server.storage.*;
 import peergos.server.util.*;
 import peergos.shared.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.mutable.*;
 import peergos.shared.storage.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
@@ -16,6 +18,7 @@ import peergos.shared.util.*;
 import java.nio.file.*;
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.function.*;
 
 import static peergos.server.tests.PeergosNetworkUtils.*;
@@ -78,18 +81,29 @@ public class SupersededIdentityTests {
             Assert.assertNotEquals(oldIdentity.publicKeyHash, context.signer.publicKeyHash);
         }
 
-        /** Rewrite the old identity's WriterData, signed by the old key, as an attacker holding it could */
-        void rewriteOldIdentity(BiFunction<WriterData, ContentAddressedStorage, WriterData> change) {
+        /** Rewrite the old identity's WriterData, signed by the old key, as an attacker holding it could. Its pointer
+         *  is frozen, so this goes below the server's ownership check, as a write it missed would, e.g. one taken
+         *  by a server whose copy of the chain is behind.
+         */
+        void rewriteOldIdentity(BiFunction<WriterData, ContentAddressedStorage, WriterData> change) throws Exception {
             PublicKeyHash old = oldIdentity.publicKeyHash;
             CommittedWriterData current = WriterData.getWriterData(old, old, service.mutable, service.storage).join();
-            WriterData changed = change.apply(current.props.get(), service.storage);
+            // its blocks too go beneath the check, as the server refuses a replaced identity's writes
+            ContentAddressedStorage uncheckedBlocks = uncheckedStorage(service.storage, Collections.newSetFromMap(new IdentityHashMap<>()));
+            WriterData changed = change.apply(current.props.get(), uncheckedBlocks);
+            try {
+                IpfsTransaction.call(old, tid -> changed.commit(old, oldIdentity, current.hash, current.sequence,
+                        service.mutable, service.storage, crypto.hasher, tid), service.storage).join();
+                Assert.fail("A superseded identity's pointer was written");
+            } catch (CompletionException expected) {}
+            MutablePointers unchecked = unchecked(service.mutable, Collections.newSetFromMap(new IdentityHashMap<>()));
             IpfsTransaction.call(old, tid -> changed.commit(old, oldIdentity, current.hash, current.sequence,
-                    service.mutable, service.storage, crypto.hasher, tid), service.storage).join();
+                    unchecked, uncheckedBlocks, crypto.hasher, tid), uncheckedBlocks).join();
         }
     }
 
     @Test
-    public void aSupersededIdentityCantRemoveOrRedirectSecretLinks() {
+    public void aSupersededIdentityCantRemoveOrRedirectSecretLinks() throws Exception {
         Upgraded user = new Upgraded();
         Assert.assertArrayEquals(user.data, readLink(user.link, user.file));
 
@@ -127,6 +141,54 @@ public class SupersededIdentityTests {
                 .join();
         Assert.assertArrayEquals(more, read(context, PathUtil.get(user.username, "b.bin")));
         Assert.assertArrayEquals(user.data, read(context, user.file));
+    }
+
+    /** The pointers the server's ownership check guards, found among those it serves */
+    private static MutablePointers unchecked(Object pointers, Set<Object> seen) throws Exception {
+        if (pointers instanceof OwnedWriterPointers) {
+            java.lang.reflect.Field target = OwnedWriterPointers.class.getDeclaredField("target");
+            target.setAccessible(true);
+            return (MutablePointers) target.get(pointers);
+        }
+        if (! seen.add(pointers))
+            return null;
+        for (Class<?> c = pointers.getClass(); c != null; c = c.getSuperclass())
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (! MutablePointers.class.isAssignableFrom(f.getType()))
+                    continue;
+                f.setAccessible(true);
+                Object inner = f.get(pointers);
+                if (inner == null)
+                    continue;
+                MutablePointers found = unchecked(inner, seen);
+                if (found != null)
+                    return found;
+            }
+        return null;
+    }
+
+    /** The blocks beneath the server's write check, found among the storage it serves */
+    private static ContentAddressedStorage uncheckedStorage(Object storage, Set<Object> seen) throws Exception {
+        if (storage instanceof WriteFilter) {
+            java.lang.reflect.Field target = WriteFilter.class.getDeclaredField("dht");
+            target.setAccessible(true);
+            return (ContentAddressedStorage) target.get(storage);
+        }
+        if (! seen.add(storage))
+            return null;
+        for (Class<?> c = storage.getClass(); c != null; c = c.getSuperclass())
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (! ContentAddressedStorage.class.isAssignableFrom(f.getType()))
+                    continue;
+                f.setAccessible(true);
+                Object inner = f.get(storage);
+                if (inner == null)
+                    continue;
+                ContentAddressedStorage found = uncheckedStorage(inner, seen);
+                if (found != null)
+                    return found;
+            }
+        return null;
     }
 
     private static byte[] readLink(String link, Path file) {

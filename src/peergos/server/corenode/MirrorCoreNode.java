@@ -348,18 +348,31 @@ public class MirrorCoreNode implements CoreNode {
         return CorenodeState.fromCbor(object);
     }
 
+    /** The peergos identity the chain we hold names after the configured one */
+    private PublicKeyHash currentPeergosIdentity() {
+        try {
+            return PeergosIdentity.current(pkiOwnerIdentity,
+                    state.chains.getOrDefault(PeergosIdentity.USERNAME, Collections.emptyList()), ipfs)
+                    .orTimeout(30, TimeUnit.SECONDS).join();
+        } catch (Exception e) {
+            Logging.LOG().log(Level.WARNING, "Couldn't follow the peergos chain: " + e.getMessage(), e);
+            return pkiOwnerIdentity;
+        }
+    }
+
     private Pair<CorenodeRoots, byte[]> getPkiState() {
-        byte[] pkiIdPointer = p2pMutable.getPointer(pkiPeerId, pkiOwnerIdentity, pkiOwnerIdentity)
+        PublicKeyHash peergos = currentPeergosIdentity();
+        byte[] pkiIdPointer = p2pMutable.getPointer(pkiPeerId, peergos, peergos)
                 .orTimeout(30, TimeUnit.SECONDS).join().get();
-        PointerUpdate fresh = MutablePointers.parsePointerTarget(pkiIdPointer, pkiOwnerIdentity, pkiOwnerIdentity, ipfs).join();
+        PointerUpdate fresh = MutablePointers.parsePointerTarget(pkiIdPointer, peergos, peergos, ipfs).join();
         MaybeMultihash newPeergosRoot = fresh.updated;
 
-        CommittedWriterData currentPeergosWd = IpfsCoreNode.getWriterData(List.of(pkiPeerId), pkiOwnerIdentity,
+        CommittedWriterData currentPeergosWd = IpfsCoreNode.getWriterData(List.of(pkiPeerId), peergos,
                 (Cid)newPeergosRoot.get(), fresh.sequence, ourNodeId, hasher, ipfs)
                 .orTimeout(30, TimeUnit.SECONDS).join();
         PublicKeyHash pkiKey = currentPeergosWd.props.get().namedOwnedKeys.get("pki").ownedKey;
         if (pkiKey == null)
-            throw new IllegalStateException("No pki key on owner: " + pkiOwnerIdentity);
+            throw new IllegalStateException("No pki key on owner: " + peergos);
 
         byte[] newPointer = p2pMutable.getPointer(pkiPeerId, pkiOwnerIdentity, pkiKey)
                 .orTimeout(30, TimeUnit.SECONDS).join().get();
@@ -519,10 +532,17 @@ public class MirrorCoreNode implements CoreNode {
             throw new IllegalStateException("User already exists!");
         usageStore.addUserIfAbsent(username);
         usageStore.addWriter(username, chain.owner);
-        long t0 = System.currentTimeMillis();
-        IpfsCoreNode.applyOpLog(username, chain.owner, setupOperations, ipfs, localPointers, account, batCave);
-        long t1 = System.currentTimeMillis();
-        writeTarget.completePaidSignup(username, chain, OpLog.empty(), new byte[0], proof).join();
+        // storage files the setup blocks under the owner's username, before the pki has the user
+        state.reverseLookup.putIfAbsent(chain.owner, username);
+        long t0 = System.currentTimeMillis(), t1;
+        try {
+            IpfsCoreNode.applyOpLog(username, chain.owner, setupOperations, ipfs, localPointers, account, batCave);
+            t1 = System.currentTimeMillis();
+            writeTarget.completePaidSignup(username, chain, OpLog.empty(), new byte[0], proof).join();
+        } catch (RuntimeException e) {
+            state.reverseLookup.remove(chain.owner, username);
+            throw e;
+        }
         long t2 = System.currentTimeMillis();
         LOG.info("Complete Paid signup timing - oplog: " + (t1-t0) + "ms, pki confirmation: " + (t2-t1) + "ms");
         state.usernames.add(username);
@@ -542,7 +562,7 @@ public class MirrorCoreNode implements CoreNode {
     public CompletableFuture<Boolean> startMirror(String username, BatWithId mirrorBat, byte[] auth, ProofOfWork proof) {
         // verify auth
         PublicKeyHash identityHash = getPublicKeyHash(username).join().get();
-        TimeLimited.isAllowed(Constants.CORE_URL + "startMirror", auth, 10*60, ipfs, identityHash);
+        TimeLimited.isAllowed(Constants.CORE_URL + "startMirror", CoreNode.startMirrorParams(mirrorBat.id()), auth, 10*60, ipfs, identityHash);
 
         // double check mirror bat and add to db
         if (! BatId.sha256(mirrorBat.bat, hasher).join().equals(mirrorBat.id()))

@@ -23,6 +23,10 @@ public class OfflineBatCache implements BatCave {
         return target.getBat(id);
     }
 
+    /** From the cache when the server can't answer, but only for an identity's signature, which the caller has checked:
+     *  only the home server can check an auth key, so a made up one, sent while it refuses or can't be reached, would
+     *  get the cache. An offline client can't register a key, so signs with its identity anyway.
+     */
     @Override
     public CompletableFuture<List<BatWithId>> getUserBats(String username, byte[] auth) {
         return Futures.asyncExceptionally(
@@ -30,7 +34,9 @@ public class OfflineBatCache implements BatCave {
                     cache.setUserBats(username, bats);
                     return bats;
                 }),
-                t -> cache.getUserBats(username));
+                t -> AuthKey.RequestAuth.parse(auth).isPresent() ?
+                        Futures.errored(t) :
+                        cache.getUserBats(username));
     }
 
     @Override

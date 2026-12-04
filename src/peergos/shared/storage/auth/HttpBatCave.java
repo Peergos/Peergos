@@ -37,7 +37,7 @@ public class HttpBatCave implements BatCaveProxy, BatCave {
     }
 
     private CompletableFuture<List<BatWithId>> getUserBats(String urlPrefix, HttpPoster poster, String username, byte[] auth) {
-        return poster.get(urlPrefix + Constants.BATS_URL + "getUserBats?username=" + username + "&auth=" + ArrayOps.bytesToHex(auth))
+        return AuthTransport.send(poster, urlPrefix + Constants.BATS_URL + "getUserBats?username=" + username, "auth", auth)
                 .thenApply(res ->
                         ((CborObject.CborList)CborObject.fromByteArray(res)).value
                                 .stream()
@@ -57,10 +57,9 @@ public class HttpBatCave implements BatCaveProxy, BatCave {
 
     private CompletableFuture<Boolean> addBat(String urlPrefix, HttpPoster poster, String username, BatId id, Bat bat, byte[] auth)
     {
-        return poster.get(urlPrefix + Constants.BATS_URL + "addBat?username=" + username
+        return AuthTransport.send(poster, urlPrefix + Constants.BATS_URL + "addBat?username=" + username
                 + "&batid=" + id.id
-                + "&bat=" + bat.encodeSecret()
-                + "&auth=" + ArrayOps.bytesToHex(auth))
+                + "&bat=" + bat.encodeSecret(), "auth", auth)
                 .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
     }
 

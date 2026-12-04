@@ -64,9 +64,13 @@ public class UserContext {
     @JsProperty
     public final String username;
     public final SigningPrivateKeyAndPublicHash signer;
+    private final RequestAuthoriser authoriser;
     private final BoxingKeyPair boxer;
     @JsProperty
     private final SymmetricKey rootKey;
+    // set at login, from our entry points
+    private Optional<SigningKeyPair> previousIdentity = Optional.empty();
+    private boolean legacyAccount;
 
     private final WriteSynchronizer writeSynchronizer;
     private final TransactionService transactions;
@@ -109,8 +113,26 @@ public class UserContext {
                        IncomingCapCache capCache,
                        SharedWithCache sharedWithCache,
                        Optional<BatWithId> mirrorBat) {
+        this(username, signer, boxer, rootKey, network, crypto, userData, entrie, transactions, capCache, sharedWithCache,
+                mirrorBat, signer == null ? null : new RequestAuthoriser(username, signer, network, crypto));
+    }
+
+    private UserContext(String username,
+                        SigningPrivateKeyAndPublicHash signer,
+                        BoxingKeyPair boxer,
+                        SymmetricKey rootKey,
+                        NetworkAccess network,
+                        Crypto crypto,
+                        CommittedWriterData userData,
+                        TrieNode entrie,
+                        TransactionService transactions,
+                        IncomingCapCache capCache,
+                        SharedWithCache sharedWithCache,
+                        Optional<BatWithId> mirrorBat,
+                        RequestAuthoriser authoriser) {
         this.username = username;
         this.signer = signer;
+        this.authoriser = authoriser;
         this.boxer = boxer;
         this.rootKey = rootKey;
         this.network = network;
@@ -185,15 +207,24 @@ public class UserContext {
             return UserUtil.generateUser(username, password, crypto, algorithm)
                     .thenCompose(userWithRoot -> {
                         progressCallback.accept("Logging in");
-                        return login(username, userWithRoot, mfa, cacheMfaLoginData, forceProxy, pair, network, crypto, progressCallback);
+                        return login(username, userWithRoot, mfa, cacheMfaLoginData, forceProxy, pair, network, crypto, progressCallback, Optional.empty());
                     });
                 }).thenCompose(ctx -> ctx.isPostQuantum() ? Futures.of(ctx) : ctx.ensurePostQuantum(password, mfa, progressCallback)
                         .thenCompose(updated -> updated ?
                                 signIn(username, password, mfa, false, forceProxy, network, crypto, t -> {}):
                                 Futures.of(ctx)))
+                // an SLH-DSA identity before the hybrid writers, so their move re-roots our caps at it
+                .thenCompose(ctx -> ! ctx.needsIdentityRotation() ? Futures.of(ctx) :
+                        Futures.asyncExceptionally(() -> ctx.rotateIdentity(password, mfa, progressCallback), t -> {
+                                    LOG.log(Level.WARNING, "Couldn't replace our identity, which the next login retries", t);
+                                    return Futures.of(false);
+                                })
+                                .thenCompose(rotated -> rotated ?
+                                        signIn(username, password, mfa, false, forceProxy, network, crypto, t -> {}) :
+                                        Futures.of(ctx)))
                 // moving to hybrid writers: the home first, then the rest from a fresh login, which reaches the
                 // new home through the link the old one holds until our entry point names it
-                .thenCompose(ctx -> ctx.hasEd25519Home().thenCompose(legacy -> legacy ?
+                .thenCompose(ctx -> ctx.startsHybridWriterMove().thenCompose(legacy -> legacy ?
                         Futures.asyncExceptionally(() -> ctx.switchHomeToHybridWriter(progressCallback), t -> {
                                     LOG.log(Level.WARNING, "Couldn't move our home to a hybrid writer", t);
                                     return Futures.of(false);
@@ -228,9 +259,19 @@ public class UserContext {
                                                         NetworkAccess network,
                                                         Crypto crypto,
                                                         Consumer<String> progressCallback) {
+        return signIn(username, userWithRoot, mfa, network, crypto, progressCallback, Optional.empty());
+    }
+
+    private static CompletableFuture<UserContext> signIn(String username,
+                                                         UserWithRoot userWithRoot,
+                                                         Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                         NetworkAccess network,
+                                                         Crypto crypto,
+                                                         Consumer<String> progressCallback,
+                                                         Optional<RequestAuthoriser.Prepared> authKey) {
         progressCallback.accept("Logging in");
         return getWriterDataCbor(network, username)
-                .thenCompose(pair -> login(username, userWithRoot, mfa, false, false, pair, network, crypto, progressCallback))
+                .thenCompose(pair -> login(username, userWithRoot, mfa, false, false, pair, network, crypto, progressCallback, authKey))
                 .exceptionally(Futures::logAndThrow);
     }
 
@@ -251,11 +292,19 @@ public class UserContext {
 
                     UserStaticData.EntryPoints staticData = entryData.getData(loginRoot);
                     SigningPrivateKeyAndPublicHash signer =
-                            new SigningPrivateKeyAndPublicHash(userData.controller, staticData.identity.get().secretSigningKey);
+                            new SigningPrivateKeyAndPublicHash(userData.controller, identitySecret(staticData, userData.controller));
                     BoxingKeyPair boxer = staticData.boxer.orElseThrow(() -> new IllegalStateException("No social keypair present in login data!"));
-                    return login(username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback);
+                    return login(username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback, Optional.empty());
                 })
                 .exceptionally(Futures::logAndThrow);
+    }
+
+    /** Our identity's secret: the one the chain names, which is the previous identity part way through replacing it */
+    private static SecretSigningKey identitySecret(UserStaticData.EntryPoints entries, PublicKeyHash controller) {
+        return entries.previousIdentity
+                .filter(p -> ContentAddressedStorage.hashKey(p.publicSigningKey).equals(controller))
+                .orElse(entries.identity.get())
+                .secretSigningKey;
     }
 
     private static CompletableFuture<Pair<UserStaticData, UserStaticData.EntryPoints>> getLoginData(String username,
@@ -310,7 +359,8 @@ public class UserContext {
                                                         Pair<PointerUpdate, CborObject> pair,
                                                         NetworkAccess network,
                                                         Crypto crypto,
-                                                        Consumer<String> progressCallback) {
+                                                        Consumer<String> progressCallback,
+                                                        Optional<RequestAuthoriser.Prepared> authKey) {
         try {
             WriterData userData = WriterData.fromCbor(pair.right);
             boolean legacyAccount = userData.staticData.isPresent();
@@ -325,9 +375,9 @@ public class UserContext {
                 // Use generated signer for legacy logins, or get from UserStaticData for newer logins
                 SigningPrivateKeyAndPublicHash signer =
                         new SigningPrivateKeyAndPublicHash(userData.controller,
-                                legacyAccount ? loginSecret : staticData.identity.get().secretSigningKey);
+                                legacyAccount ? loginSecret : identitySecret(staticData, userData.controller));
                 BoxingKeyPair boxer = staticData.boxer.orElse(generatedCredentials.getBoxingPair());
-                return login(username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback);
+                return login(username, userData, staticData, signer, boxer, loginRoot, pair, network, crypto, progressCallback, authKey);
             });
         } catch (Throwable t) {
             throw new IllegalStateException("Incorrect password");
@@ -343,13 +393,17 @@ public class UserContext {
                                                         Pair<PointerUpdate, CborObject> pair,
                                                         NetworkAccess network,
                                                         Crypto crypto,
-                                                        Consumer<String> progressCallback) {
+                                                        Consumer<String> progressCallback,
+                                                        Optional<RequestAuthoriser.Prepared> authKey) {
         try {
+            // registered first, so the mirror bat costs no identity signature, which for an SLH-DSA identity is slow
+            RequestAuthoriser authoriser = new RequestAuthoriser(username, signer, network, crypto);
+            authKey.ifPresent(authoriser::usePrepared);
             return createOurFileTreeOnly(username, staticData, userData, network)
                     .thenCompose(root -> TofuCoreNode.load(username, root, network, crypto)
                             .thenCompose(tofuCorenode -> {
                                 return buildTransactionService(root, username, network, crypto)
-                                        .thenCompose(transactions -> getMirrorBat(username, signer, login, network)
+                                        .thenCompose(transactions -> getMirrorBat(username, authoriser, login, network)
                                                 .thenCompose(mirrorBatId -> buildCapCache(root, username, mirrorBatId.map(BatWithId::id), network, crypto)
                                                         .thenCompose(capCache -> SharedWithCache.initOrBuild(root, username, network, crypto)
                                                                 .thenCompose(sharedWith -> {
@@ -364,7 +418,10 @@ public class UserContext {
                                                                             transactions,
                                                                             capCache,
                                                                             sharedWith,
-                                                                            mirrorBatId);
+                                                                            mirrorBatId,
+                                                                            authoriser);
+                                                                    result.previousIdentity = staticData.previousIdentity;
+                                                                    result.legacyAccount = userData.staticData.isPresent();
 
                                                                     return result.init(progressCallback)
                                                                             .exceptionally(Futures::logAndThrow);
@@ -482,7 +539,7 @@ public class UserContext {
     public CompletableFuture<Boolean> hasEd25519Home() {
         if (! SigningKeyPair.HYBRID_WRITERS)
             return Futures.of(false);
-        return getUserRoot().thenApply(root -> root.writer().isIdentity());
+        return getUserRoot().thenApply(root -> root.writer().isEd25519());
     }
 
     /** A writing space nested in another, and the directory or link in the other holding its cap */
@@ -495,6 +552,22 @@ public class UserContext {
             this.holder = holder;
             this.holderSigner = holderSigner;
         }
+    }
+
+    /** Whether to start moving to hybrid writers: only once our home server is new enough to take an SLH-DSA
+     *  identity, as for a rotation, so that one comes first and our new writers name the new identity. A move already
+     *  started is finished regardless.
+     */
+    private CompletableFuture<Boolean> startsHybridWriterMove() {
+        return hasEd25519Home().thenCompose(ed25519 -> {
+            if (! ed25519)
+                return Futures.of(false);
+            return authoriser.homeAcceptsAuthKeys().thenApply(newEnough -> {
+                if (! newEnough)
+                    LOG.info("Not moving " + username + " to hybrid writers, as our home server can't take an SLH-DSA identity's signatures");
+                return newEnough;
+            });
+        });
     }
 
     /** Move our home directory's writing space to a new hybrid writer: the first step of moving to hybrid writers, so
@@ -522,14 +595,223 @@ public class UserContext {
                 .thenApply(x -> true);
     }
 
+    /** Whether our identity is to be replaced by an SLH-DSA one, or the replacement has started. A legacy account's
+     *  password change gives it a new identity instead.
+     */
+    public boolean needsIdentityRotation() {
+        if (legacyAccount)
+            return false;
+        return previousIdentity.isPresent() || (SigningKeyPair.SLHDSA_IDENTITIES && signer.publicKeyHash.isEd25519());
+    }
+
+    /** Replace our Ed25519 identity with an SLH-DSA one. Our entry points hold both until the chain names the new one,
+     *  which needs both, so each step can be redone by the next login. The chain update is the last write the old
+     *  identity signs.
+     *
+     * @return whether the chain now names the new identity, so we need to log in again
+     */
+    public CompletableFuture<Boolean> rotateIdentity(String password,
+                                                     Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                     Consumer<String> progressCallback) {
+        // one started is finished, as its home took the first step
+        if (previousIdentity.isPresent())
+            return rotateIdentityChecked(password, mfa, progressCallback);
+        return authoriser.homeAcceptsAuthKeys().thenCompose(newEnough -> {
+            if (! newEnough) {
+                LOG.info("Not replacing the identity of " + username + ", as our home server can't take an SLH-DSA identity's signatures");
+                return Futures.of(false);
+            }
+            return canMoveOwnedKeys().thenCompose(can -> {
+                if (! can) {
+                    LOG.info("Not replacing the identity of " + username + ", which owns keys other than its home's writer");
+                    return Futures.of(false);
+                }
+                return rotateIdentityChecked(password, mfa, progressCallback);
+            });
+        });
+    }
+
+    /** Whether our identity owns only our home's writer, which is all a rotation can give the new identity. One that
+     *  owns more, as the peergos user owns the pki key, which every server finds through its identity, mustn't start
+     *  one it can't finish.
+     */
+    /** Replace our identity with an SLH-DSA one although it owns keys besides our home's writer, given their
+     *  signers, as the peergos user owns the pki key. A legacy account gets the new identity its password change
+     *  would give it, with the same password.
+     *
+     * @return a context for the new identity
+     */
+    public CompletableFuture<UserContext> rotateIdentityWith(String password,
+                                                             Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                             Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
+        if (! SigningKeyPair.SLHDSA_IDENTITIES)
+            throw new IllegalStateException("SLH-DSA identities aren't enabled");
+        CompletableFuture<Boolean> covered = previousIdentity.isPresent() ?
+                Futures.of(true) : // checked before it started
+                uncoveredOwnedKeys(ownedSigners).thenApply(missing -> {
+                    if (! missing.isEmpty())
+                        throw new IllegalStateException("Our identity owns keys we have no signer for: " + missing);
+                    return true;
+                });
+        return covered.thenCompose(x -> legacyAccount ?
+                        getKeyGenAlgorithm().thenCompose(alg -> changePassword(password, password, alg,
+                                SecretGenerationAlgorithm.withNewSalt(alg, crypto.random).withoutBoxerOrIdentity(),
+                                LocalDate.now().plusMonths(2), mfa, ownedSigners)) :
+                        rotateIdentityChecked(password, mfa, p -> {}, ownedSigners)
+                                .thenCompose(done -> signIn(username, password, mfa, network, crypto)));
+    }
+
+    private CompletableFuture<Set<PublicKeyHash>> uncoveredOwnedKeys(Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
+        PublicKeyHash identity = signer.publicKeyHash;
+        return WriterData.getWriterData(identity, identity, network.mutable, network.dhtClient)
+                .thenCompose(cwd -> getUserRoot().thenCompose(home -> {
+                    WriterData wd = cwd.props.get();
+                    return wd.directOwnedKeys(identity, network.dhtClient, crypto.hasher).thenApply(direct -> {
+                        Set<PublicKeyHash> missing = new HashSet<>(direct);
+                        wd.namedOwnedKeys.values().forEach(p -> missing.add(p.ownedKey));
+                        missing.remove(home.writer());
+                        missing.removeAll(ownedSigners.keySet());
+                        return missing;
+                    });
+                }));
+    }
+
+    private CompletableFuture<Boolean> canMoveOwnedKeys() {
+        PublicKeyHash identity = signer.publicKeyHash;
+        return WriterData.getWriterData(identity, identity, network.mutable, network.dhtClient)
+                .thenCompose(cwd -> getUserRoot().thenCompose(home -> {
+                    WriterData wd = cwd.props.get();
+                    if (! wd.namedOwnedKeys.isEmpty())
+                        return Futures.of(false);
+                    return wd.directOwnedKeys(identity, network.dhtClient, crypto.hasher)
+                            .thenApply(owned -> owned.stream().allMatch(k -> k.equals(home.writer())));
+                }));
+    }
+
+    private CompletableFuture<Boolean> rotateIdentityChecked(String password,
+                                                             Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                             Consumer<String> progressCallback) {
+        return rotateIdentityChecked(password, mfa, progressCallback, Collections.emptyMap());
+    }
+
+    private CompletableFuture<Boolean> rotateIdentityChecked(String password,
+                                                             Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                             Consumer<String> progressCallback,
+                                                             Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
+        progressCallback.accept(UPGRADING_MESSAGE);
+        return WriterData.getWriterData(signer.publicKeyHash, signer.publicKeyHash, network.mutable, network.dhtClient)
+                .thenCompose(cwd -> UserUtil.generateUser(username, password, crypto, cwd.props.flatMap(wd -> wd.generationAlgorithm)
+                        .orElseThrow(() -> new IllegalStateException("No login algorithm specified in user data!"))))
+                .thenCompose(credentials -> {
+                    SymmetricKey loginRoot = credentials.getRoot();
+                    PublicSigningKey loginPub = credentials.getUser().publicSigningKey;
+                    return getLoginData(username, loginPub, credentials.getUser().secretSigningKey, loginRoot, mfa, false, false, network)
+                            .thenCompose(login -> {
+                                UserStaticData.EntryPoints current = login.right;
+                                if (current.previousIdentity.isPresent())
+                                    return Futures.of(current);
+                                UserStaticData.EntryPoints started = current.rotatingTo(SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa));
+                                return setEntryPoints(started, loginRoot, loginPub, signer).thenApply(x -> started);
+                            })
+                            .thenCompose(entries -> {
+                                SigningPrivateKeyAndPublicHash oldId = withHash(entries.previousIdentity.get());
+                                SigningPrivateKeyAndPublicHash newId = withHash(entries.identity.get());
+                                return network.coreNode.getChain(username).thenCompose(chain -> {
+                                    UserPublicKeyLink tail = chain.get(chain.size() - 1);
+                                    if (tail.owner.equals(newId.publicKeyHash))
+                                        return setEntryPoints(entries.rotated(), loginRoot, loginPub, newId);
+                                    if (! tail.owner.equals(oldId.publicKeyHash))
+                                        throw new IllegalStateException("Our chain names neither our identity nor the one replacing it");
+                                    return registerIdentity(oldId, newId, ownedSigners)
+                                            .thenCompose(x -> UserPublicKeyLink.createChain(oldId, newId, username,
+                                                    LocalDate.now().plusMonths(2), tail.claim.storageProviders))
+                                            .thenCompose(claimChain -> updateChainWithRetry(username, claimChain, "", crypto.hasher, network, x -> {}))
+                                            .thenCompose(updated -> {
+                                                if (! updated)
+                                                    throw new IllegalStateException("Couldn't register our new identity");
+                                                return setEntryPoints(entries.rotated(), loginRoot, loginPub, newId);
+                                            });
+                                });
+                            });
+                });
+    }
+
+    private static SigningPrivateKeyAndPublicHash withHash(SigningKeyPair pair) {
+        return new SigningPrivateKeyAndPublicHash(ContentAddressedStorage.hashKey(pair.publicSigningKey), pair.secretSigningKey);
+    }
+
+    private CompletableFuture<Boolean> setEntryPoints(UserStaticData.EntryPoints entries,
+                                                      SymmetricKey loginRoot,
+                                                      PublicSigningKey loginPub,
+                                                      SigningPrivateKeyAndPublicHash identity) {
+        return network.account.setLoginData(new LoginData(username, new UserStaticData(entries, loginRoot), loginPub, Optional.empty()), identity, false)
+                .thenApply(set -> {
+                    if (! set)
+                        throw new IllegalStateException("Couldn't store our entry points");
+                    return true;
+                });
+    }
+
+    /** Give the new identity the old one's WriterData, with the keys the old one owns proved again as the new one's.
+     *  The new identity is owned by the old until the chain names it, so the server takes its writes as ours.
+     */
+    private CompletableFuture<Snapshot> registerIdentity(SigningPrivateKeyAndPublicHash oldId,
+                                                         SigningPrivateKeyAndPublicHash newId,
+                                                         Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
+        PublicKeyHash oldHash = oldId.publicKeyHash, newHash = newId.publicKeyHash;
+        return getUserRoot().thenCompose(home -> {
+            Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> signers = new HashMap<>(ownedSigners);
+            signers.put(home.writer(), home.signingPair());
+            Function<PublicKeyHash, CompletableFuture<OwnerProof>> reprove = owned -> {
+                SigningPrivateKeyAndPublicHash ownedSigner = signers.get(owned);
+                if (ownedSigner == null)
+                    return Futures.errored(new IllegalStateException("Can't give our new identity the key " + owned));
+                return OwnerProof.build(ownedSigner, newHash);
+            };
+            return OwnerProof.build(newId, oldHash)
+                    .thenCompose(proof -> writeSynchronizer.applyUpdate(oldHash, oldId, (wd, tid) -> wd.directOwnedKeys(oldHash, network.dhtClient, crypto.hasher)
+                            .thenCompose(owned -> owned.contains(newHash) ?
+                                    Futures.of(wd) :
+                                    wd.addOwnedKey(oldHash, oldId, proof, network.dhtClient, crypto.hasher))))
+                    .thenCompose(v -> {
+                        WriterData old = v.get(oldHash).props.get();
+                        return getWriterDataIfPresent(network.dhtClient, network.mutable, oldHash, newHash)
+                                .thenCompose(existing -> {
+                                    if (existing.isEmpty())
+                                        writeSynchronizer.putEmpty(oldHash, newHash);
+                                    return Futures.reduceAll(old.namedOwnedKeys.entrySet(), new TreeMap<String, OwnerProof>(),
+                                            (acc, e) -> reprove.apply(e.getValue().ownedKey).thenApply(p -> {
+                                                acc.put(e.getKey(), p);
+                                                return acc;
+                                            }),
+                                            (a, b) -> b);
+                                })
+                                .thenCompose(named -> writeSynchronizer.applyUpdate(oldHash, newId,
+                                        (current, tid) -> OwnedKeyChamp.createEmpty(oldHash, newId, network.dhtClient, crypto.hasher, tid)
+                                                .thenCompose(ownedRoot -> {
+                                                    WriterData base = new WriterData(newHash, old.generationAlgorithm, old.publicData,
+                                                            old.followRequestReceiver, Optional.of(ownedRoot), named, Optional.empty(),
+                                                            old.tree, old.secretLinks, Optional.empty());
+                                                    return old.getOwnedKeyChamp(oldHash, network.dhtClient, crypto.hasher)
+                                                            .thenCompose(champ -> champ.applyToAllMappings(oldHash, base,
+                                                                    (nwd, p) -> p.left.equals(newHash) ?
+                                                                            Futures.of(nwd) :
+                                                                            reprove.apply(p.left).thenCompose(proof ->
+                                                                                    nwd.addOwnedKey(oldHash, newId, proof, network.dhtClient, crypto.hasher)),
+                                                                    network.dhtClient));
+                                                })));
+                    });
+        });
+    }
+
     /** Whether our home has moved to a hybrid writer, but the move isn't finished: we reach it through the link its
      *  old writer holds
      */
     public CompletableFuture<Boolean> isMovingToHybridWriters() {
         Optional<EntryPoint> entry = homeEntryPoint();
-        if (entry.isEmpty() || ! entry.get().pointer.writer.isIdentity())
+        if (entry.isEmpty() || ! entry.get().pointer.writer.isEd25519())
             return Futures.of(false);
-        return getUserRoot().thenApply(home -> ! home.writer().isIdentity());
+        return getUserRoot().thenApply(home -> ! home.writer().isEd25519());
     }
 
     private Optional<EntryPoint> homeEntryPoint() {
@@ -594,7 +876,7 @@ public class UserContext {
                 (b, n) -> getSpace(n.cap).thenCompose(nested -> {
                     if (nested.isEmpty() || ! nested.get().isWritable())
                         return Futures.of(b);
-                    if (! n.cap.writer.isIdentity())
+                    if (! n.cap.writer.isEd25519())
                         return switchNestedSpaces(nested.get(), quotas, shared);
                     // found once, before it moves, as the move takes along the spaces in it that its writer owns, and
                     // the spaces in it are then moved from what was found
@@ -1327,6 +1609,36 @@ public class UserContext {
                                                                Crypto crypto,
                                                                SecretGenerationAlgorithm algorithm,
                                                                Consumer<String> progressCallback) {
+        if (existingIdentity.isPresent() || ! SigningKeyPair.SLHDSA_IDENTITIES)
+            return signUpOnce(username, password, token, existingIdentity, tmpIdentityStore, addCard, expiry, initialNetwork,
+                    crypto, algorithm, progressCallback);
+        // A server older than SLH-DSA identities refuses their signup as too big, as it reads the request, so before
+        // anything is stored. The account starts with an Ed25519 identity there, which a later login replaces once
+        // its server can take an SLH-DSA one's signatures.
+        return Futures.asyncExceptionally(
+                () -> signUpOnce(username, password, token, Optional.of(SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa)),
+                        tmpIdentityStore, addCard, expiry, initialNetwork, crypto, algorithm, progressCallback),
+                t -> {
+                    String message = Exceptions.getRootCause(t).getMessage();
+                    if (message == null || ! message.contains("too big"))
+                        return Futures.errored(t);
+                    LOG.info("Signing up with an Ed25519 identity, as our server refused an SLH-DSA one's signup");
+                    return signUpOnce(username, password, token, Optional.of(SigningKeyPair.random(crypto.random, crypto.signer)),
+                            tmpIdentityStore, addCard, expiry, initialNetwork, crypto, algorithm, progressCallback);
+                });
+    }
+
+    private static CompletableFuture<UserContext> signUpOnce(String username,
+                                                             String password,
+                                                             String token,
+                                                             Optional<SigningKeyPair> existingIdentity,
+                                                             Consumer<String> tmpIdentityStore,
+                                                             Optional<BiFunction<PaymentProperties, SigningPrivateKeyAndPublicHash, CompletableFuture<byte[]>>> addCard,
+                                                             LocalDate expiry,
+                                                             NetworkAccess initialNetwork,
+                                                             Crypto crypto,
+                                                             SecretGenerationAlgorithm algorithm,
+                                                             Consumer<String> progressCallback) {
         // Using a local OpLog that doesn't commit anything allows us to group all the updates into a single atomic call
         OpLog opLog = new OpLog(new ArrayList<>(), null, Optional.empty());
         BufferedNetworkAccess network = NetworkAccess.nonCommittingForSignup(opLog, opLog, opLog, opLog, crypto.hasher);
@@ -1345,7 +1657,7 @@ public class UserContext {
                     boolean isLegacy = username.equals("peergos") || algorithm.generateBoxerAndIdentity();
                     SigningKeyPair identityPair = isLegacy ?
                             userWithRoot.getUser() :
-                            existingIdentity.orElseGet(() -> SigningKeyPair.random(crypto.random, crypto.signer));
+                            existingIdentity.orElseGet(() -> SigningKeyPair.randomIdentity(crypto));
                     if (addCard.isPresent())
                         tmpIdentityStore.accept(ArrayOps.bytesToHex(identityPair.serialize()));
                     PublicKeyHash identityHash = ContentAddressedStorage.hashKey(identityPair.publicSigningKey);
@@ -1356,21 +1668,26 @@ public class UserContext {
                     UserStaticData entryData = new UserStaticData(Collections.emptyList(), userWithRoot.getRoot(), loginDataIdentity, boxer);
                     progressCallback.accept("Registering username");
                     Bat mirror = Bat.random(crypto.random);
-                    return BatId.sha256(mirror, crypto.hasher)
-                            .thenCompose(batid -> opLog.addBat(username, batid, mirror, identity)
-                                    .thenCompose(b -> initialNetwork.dhtClient.id()
-                            .thenCompose(id -> UserPublicKeyLink.createInitial(identity, username, expiry, Arrays.asList(id)))
-                            .thenCompose(chain -> IpfsTransaction.call(identityHash, tid -> identityPair.secretSigningKey.signMessage(identityPair.publicSigningKey.serialize(), SigningDomain.SIGNING_KEY)
-                                    .thenCompose(signedIdentity -> network.dhtClient.putSigningKey(
-                                    signedIdentity,
-                                    identityHash,
-                                    identityPair.publicSigningKey, tid)).thenCompose(returnedIdentityHash -> {
-                                PublicBoxingKey publicBoxingKey = userWithRoot.getBoxingPair().publicBoxingKey;
-                                return crypto.hasher.sha256(publicBoxingKey.serialize())
-                                        .thenCompose(boxerHash -> identityPair.secretSigningKey.signMessage(boxerHash, SigningDomain.BOXING_KEY)
-                                                .thenCompose(signedBoxerHash -> network.dhtClient.putBoxingKey(identityHash,
-                                                        signedBoxerHash, publicBoxingKey, tid)));
-                                            }).thenCompose(boxerHash -> {
+                    PublicBoxingKey publicBoxingKey = userWithRoot.getBoxingPair().publicBoxingKey;
+                    // An SLH-DSA signature takes a quarter of a second in a browser. The filesystem needs none of the
+                    // mirror bat's, the username claim's, or that of the auth key the login after uses, so they're made
+                    // while it's built, and the pointer's as it's committed.
+                    CompletableFuture<Cid> serverF = initialNetwork.dhtClient.id();
+                    CompletableFuture<BatId> batIdF = BatId.sha256(mirror, crypto.hasher);
+                    CompletableFuture<byte[]> batAuthF = batIdF.thenCompose(batid ->
+                            TimeLimitedClient.SignedRequest.now(Constants.BATS_URL + "addBat", BatCave.addBatParams(batid)).sign(identity.secret));
+                    CompletableFuture<List<UserPublicKeyLink>> chainF = serverF
+                            .thenCompose(id -> UserPublicKeyLink.createInitial(identity, username, expiry, Arrays.asList(id)));
+                    RequestAuthoriser.Prepared authKey = RequestAuthoriser.prepare(identity, serverF, crypto);
+                    byte[] rawBoxer = publicBoxingKey.serialize();
+                    return batIdF
+                            .thenCompose(batid -> IpfsTransaction.call(identityHash, tid ->
+                                    // the server takes a signup's blocks unchecked, so the keys' go unsigned
+                                    network.dhtClient.putSigningKey(new byte[0], identityHash, identityPair.publicSigningKey, tid)
+                                            .thenCompose(returnedIdentityHash -> rawBoxer.length <= Multihash.MAX_IDENTITY_HASH_SIZE ?
+                                                    Futures.of(new PublicKeyHash(Cid.buildCidV1(Cid.Codec.DagCbor, Multihash.Type.id, rawBoxer))) :
+                                                    network.dhtClient.put(identityHash, identity, rawBoxer, crypto.hasher, tid).thenApply(PublicKeyHash::new))
+                                            .thenCompose(boxerHash -> {
                                 progressCallback.accept("Creating filesystem");
                                 return WriterData.createIdentity(identityHash,
                                         identity,
@@ -1398,9 +1715,11 @@ public class UserContext {
                                                 .thenCompose(globalRoot -> createSpecialDirectory(globalRoot, username,
                                                         CapabilityStore.CAPABILITY_CACHE_DIR, Optional.of(batid), network, crypto))
                                                 .thenCompose(x -> network.commit(identityHash))
-                                                .thenCompose(c -> completeSignup(username, chain, identity, token, addCard, progressCallback, opLog, initialNetwork, crypto))
-                                                .thenCompose(y -> signIn(username, userWithRoot, mfa -> null, initialNetwork, crypto, progressCallback));
-                                    }))));
+                                                .thenCompose(c -> batAuthF.thenCompose(auth -> opLog.addBat(username, batid, mirror, auth)))
+                                                .thenCompose(b -> chainF)
+                                                .thenCompose(chain -> completeSignup(username, chain, identity, token, addCard, progressCallback, opLog, initialNetwork, crypto))
+                                                .thenCompose(y -> signIn(username, userWithRoot, mfa -> null, initialNetwork, crypto, progressCallback, Optional.of(authKey)));
+                                    }));
                 }).exceptionally(Futures::logAndThrow);
     }
 
@@ -1502,7 +1821,7 @@ public class UserContext {
                                                                 retryUntilPositiveQuota(network, signer,
                                                                         () -> network.coreNode.completePaidMirror(username, mirrorBat, signedSpaceReq, proof), 1_000, 5)
                                                                         .thenApply(z -> Optional.<RequiredDifficulty>empty())))) :
-                        proof -> new TimeLimitedClient.SignedRequest(Constants.CORE_URL + "startMirror", System.currentTimeMillis()).sign(signer.secret)
+                        proof -> TimeLimitedClient.SignedRequest.now(Constants.CORE_URL + "startMirror", CoreNode.startMirrorParams(mirrorBat.id())).sign(signer.secret)
                                 .thenCompose(signedTime -> network.coreNode.startMirror(username, mirrorBat, signedTime, proof))
                                 .thenApply(x -> Optional.<RequiredDifficulty>empty()),
                 crypto.hasher, progressCallback);
@@ -2457,12 +2776,12 @@ public class UserContext {
                 );
     }
 
-    public static CompletableFuture<Optional<BatWithId>> getMirrorBat(String username,
-                                                                      SigningPrivateKeyAndPublicHash identity,
-                                                                      SymmetricKey loginRoot,
-                                                                      NetworkAccess network) {
+    private static CompletableFuture<Optional<BatWithId>> getMirrorBat(String username,
+                                                                       RequestAuthoriser authoriser,
+                                                                       SymmetricKey loginRoot,
+                                                                       NetworkAccess network) {
         return Futures.asyncExceptionally(
-                        () -> network.batCave.getUserBats(username, identity)
+                        () -> authoriser.withSignedRequest(Constants.BATS_URL + "getUserBats", auth -> network.batCave.getUserBats(username, auth))
                                 .thenApply(bats -> {
                                     if (!bats.isEmpty() && network.batCache.isPresent())
                                         network.batCache.get().setUserBats(username, bats, loginRoot);
@@ -2481,7 +2800,7 @@ public class UserContext {
     }
 
     public CompletableFuture<Optional<BatWithId>> getMirrorBat() {
-        return getMirrorBat(username, signer, rootKey, network);
+        return getMirrorBat(username, authoriser, rootKey, network);
     }
 
     @JsMethod
@@ -2524,8 +2843,8 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<List<SpaceUsage.LabelledSignedSpaceRequest>> getPendingSpaceRequests() {
-        return TimeLimitedClient.signNow(signer.secret)
-                .thenCompose(signedTime -> network.dhtClient.id()
+        return authoriser.withSignedTime(Constants.ADMIN_URL + HttpInstanceAdmin.PENDING,
+                signedTime -> network.dhtClient.id()
                         .thenCompose(id -> network.instanceAdmin.getPendingSpaceRequests(signer.publicKeyHash, id, signedTime)));
     }
 
@@ -2535,9 +2854,8 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<List<String>> listSignupTokens() {
-        return new TimeLimitedClient.SignedRequest(Constants.ADMIN_URL + HttpInstanceAdmin.LIST_TOKENS, System.currentTimeMillis())
-                .sign(signer.secret)
-                .thenCompose(signedRequest -> network.instanceAdmin.listSignupTokens(signer.publicKeyHash, signedRequest));
+        return authoriser.withSignedRequest(Constants.ADMIN_URL + HttpInstanceAdmin.LIST_TOKENS,
+                signedRequest -> network.instanceAdmin.listSignupTokens(signer.publicKeyHash, signedRequest));
     }
 
     /**
@@ -2558,9 +2876,8 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<Boolean> isAdmin() {
-        return new TimeLimitedClient.SignedRequest(Constants.ADMIN_URL + HttpInstanceAdmin.IS_ADMIN, System.currentTimeMillis())
-                .sign(signer.secret)
-                .thenCompose(signedRequest -> network.instanceAdmin.isAdmin(signer.publicKeyHash, signedRequest));
+        return authoriser.withSignedRequest(Constants.ADMIN_URL + HttpInstanceAdmin.IS_ADMIN,
+                signedRequest -> network.instanceAdmin.isAdmin(signer.publicKeyHash, signedRequest));
     }
 
     /**
@@ -2570,7 +2887,7 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<List<String>> createSignupTokens(int count) {
-        return new TimeLimitedClient.SignedRequest(Constants.ADMIN_URL + HttpInstanceAdmin.TOKENS, System.currentTimeMillis())
+        return TimeLimitedClient.SignedRequest.now(Constants.ADMIN_URL + HttpInstanceAdmin.TOKENS, InstanceAdmin.signupTokensParams(count))
                 .sign(signer.secret)
                 .thenCompose(signedRequest -> network.dhtClient.id()
                         .thenCompose(id -> network.instanceAdmin.createSignupTokens(signer.publicKeyHash, id, signedRequest, count)));
@@ -2615,8 +2932,8 @@ public class UserContext {
 
     @JsMethod
     public CompletableFuture<PaymentProperties> getPaymentProperties(boolean newClientSecret) {
-        return TimeLimitedClient.signNow(signer.secret)
-                .thenCompose(signedTime -> network.spaceUsage.getPaymentProperties(signer.publicKeyHash, newClientSecret, signedTime));
+        return authoriser.withSignedTime(SpaceUsage.PAYMENT_PROPERTIES_PATH,
+                signedTime -> network.spaceUsage.getPaymentProperties(signer.publicKeyHash, newClientSecret, signedTime));
     }
 
     /**
@@ -2625,8 +2942,8 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<Long> getQuota() {
-        return TimeLimitedClient.signNow(signer.secret)
-                .thenCompose(signedTime -> network.spaceUsage.getQuota(signer.publicKeyHash, signedTime));
+        return authoriser.withSignedTime(SpaceUsage.QUOTA_PATH,
+                signedTime -> network.spaceUsage.getQuota(signer.publicKeyHash, signedTime));
     }
 
     /**
@@ -2635,8 +2952,8 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<Long> getSpaceUsage(boolean localUsage) {
-        return TimeLimitedClient.signNow(signer.secret)
-                .thenCompose(signedTime -> network.spaceUsage.getUsage(signer.publicKeyHash, signedTime, localUsage));
+        return authoriser.withSignedTime(SpaceUsage.USAGE_PATH,
+                signedTime -> network.spaceUsage.getUsage(signer.publicKeyHash, signedTime, localUsage));
     }
 
     /**
@@ -2782,8 +3099,25 @@ public class UserContext {
             // a new generated identity independent of the password
             SecretGenerationAlgorithm newAlgorithm = SecretGenerationAlgorithm.withNewSalt(alg, crypto.random).withoutBoxerOrIdentity();
             // set claim expiry to two months from now
-            return changePassword(oldPassword, newPassword, alg, newAlgorithm, LocalDate.now().plusMonths(2), mfa);
+            return changePassword(oldPassword, newPassword, alg, newAlgorithm, LocalDate.now().plusMonths(2), mfa)
+                    .thenCompose(UserContext::revokeOtherSessions);
         });
+    }
+
+    /** Auth keys of other sessions stop working; this one registers a new key when it next needs one */
+    private static CompletableFuture<UserContext> revokeOtherSessions(UserContext context) {
+        return Futures.asyncExceptionally(
+                () -> new TimeLimitedClient.SignedRequest(Account.REVOKE_AUTH_KEYS_PATH, System.currentTimeMillis())
+                        .sign(context.signer.secret)
+                        .thenCompose(signed -> context.network.account.revokeAuthKeys(context.username, signed))
+                        .thenApply(done -> {
+                            context.authoriser.revoked();
+                            return context;
+                        }),
+                t -> {
+                    LOG.log(Level.INFO, "Couldn't revoke auth keys: " + t.getMessage());
+                    return Futures.of(context);
+                });
     }
 
     public CompletableFuture<UserContext> changePassword(String oldPassword,
@@ -2792,8 +3126,22 @@ public class UserContext {
                                                          SecretGenerationAlgorithm newAlgorithm,
                                                          LocalDate expiry,
                                                          Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa) {
+        return changePassword(oldPassword, newPassword, existingAlgorithm, newAlgorithm, expiry, mfa, Collections.emptyMap());
+    }
+
+    /**
+     * @param ownedSigners the keys besides our home's writer that a legacy account's new identity is to own
+     */
+    private CompletableFuture<UserContext> changePassword(String oldPassword,
+                                                          String newPassword,
+                                                          SecretGenerationAlgorithm existingAlgorithm,
+                                                          SecretGenerationAlgorithm newAlgorithm,
+                                                          LocalDate expiry,
+                                                          Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                          Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
         LOG.info("Changing password and setting expiry to: " + expiry);
-        boolean isLegacy = existingAlgorithm.generateBoxerAndIdentity();
+        // the peergos user is legacy whatever its algorithm
+        boolean isLegacy = legacyAccount || existingAlgorithm.generateBoxerAndIdentity();
         if (! isLegacy && newAlgorithm.generateBoxerAndIdentity())
             throw new IllegalStateException("Cannot migrate from an upgraded style account to a legacy style account!");
 
@@ -2832,7 +3180,7 @@ public class UserContext {
                                                                                     if (! b)
                                                                                         throw new IllegalStateException("Couldn't change password! Your old password is still active.");
                                                                                     return UserContext.login(username, newIdBlock, entry,
-                                                                                        signer, entry.boxer.get(), updatedLogin.getRoot(), new Pair<>(pointerCas, newIdBlock.toCbor()), network.clear(), crypto, p -> {});
+                                                                                        signer, entry.boxer.get(), updatedLogin.getRoot(), new Pair<>(pointerCas, newIdBlock.toCbor()), network.clear(), crypto, p -> {}, Optional.empty());
                                                                                 });
                                                                     });
                                                         });
@@ -2842,25 +3190,21 @@ public class UserContext {
                                 }
                                 // upgrading a legacy account to new style
                                 BoxingKeyPair newBoxingKeypair = newAlgorithm.generateBoxerAndIdentity() ? updatedLogin.getBoxingPair() : boxer;
-                                SigningKeyPair newIdentityPair = SigningKeyPair.random(crypto.random, crypto.signer);
-                                PublicSigningKey newIdentityPub = newIdentityPair.publicSigningKey;
-                                return existingLoginSecret.signMessage(newIdentityPub.serialize(), SigningDomain.SIGNING_KEY)
+                                return legacyUpgradeIdentity().thenCompose(newIdentityPair -> existingLoginSecret.signMessage(newIdentityPair.publicSigningKey.serialize(), SigningDomain.SIGNING_KEY)
                                         .thenCompose(signed -> IpfsTransaction.call(existingOwner,
                                                 tid -> network.dhtClient.putSigningKey(
                                                         signed,
                                                         existingOwner,
-                                                        newIdentityPub,
+                                                        newIdentityPair.publicSigningKey,
                                                         tid),
                                                 network.dhtClient
                                         )).thenCompose(newIdentityHash -> {
                                             SigningPrivateKeyAndPublicHash newIdentity =
                                                     new SigningPrivateKeyAndPublicHash(newIdentityHash, newIdentityPair.secretSigningKey);
-                                            Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedKeys = new HashMap<>();
+                                            Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedKeys = new HashMap<>(ownedSigners);
                                             return getUserRoot().thenCompose(homeDir -> {
                                                 // If we ever implement plausibly deniable dual (N) login this will need to include all the other keys
                                                 ownedKeys.put(homeDir.writer(), homeDir.signingPair());
-                                                // Add any named owned key to lookup as well
-                                                // TODO need to get the pki keypair here if we are the 'peergos' user
 
                                                 // auth new key by adding to existing writer data first
                                                 return OwnerProof.build(newIdentity, signer.publicKeyHash).thenCompose(proof -> {
@@ -2892,9 +3236,19 @@ public class UserContext {
                                                             });
                                                 });
                                             });
-                                        });
+                                        }));
                             });
                 });
+    }
+
+    /** A legacy account's new identity: SLH-DSA if we make those and our home server can take its signatures */
+    private CompletableFuture<SigningKeyPair> legacyUpgradeIdentity() {
+        if (! SigningKeyPair.SLHDSA_IDENTITIES)
+            return Futures.of(SigningKeyPair.random(crypto.random, crypto.signer));
+        return authoriser.homeAcceptsAuthKeys()
+                .thenApply(newEnough -> newEnough ?
+                        SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa) :
+                        SigningKeyPair.random(crypto.random, crypto.signer));
     }
 
     private static CompletableFuture<TrieNode> createEntryDirectory(SigningPrivateKeyAndPublicHash owner,
@@ -4095,15 +4449,23 @@ public class UserContext {
     @JsMethod
     public CompletableFuture<WriterUsageInfo> getWriteShareQuota(Path path) {
         return getWriteShareRoot(path)
-                .thenCompose(file -> network.spaceUsage.getWriterUsage(signer.publicKeyHash, file.writer(), signer.secret));
+                .thenCompose(file -> authoriser.withSignedRequest(SpaceUsage.writerUsagePath(signer.publicKeyHash, file.writer()),
+                        signedRequest -> network.spaceUsage.getWriterUsage(signer.publicKeyHash, file.writer(), signedRequest)));
     }
 
     /**
      * @return every writing space of ours with a limit on its space
      */
     @JsMethod
+    public CompletableFuture<List<MultiFactorAuthMethod>> getSecondAuthMethods() {
+        return authoriser.withSignedRequest(Constants.LOGIN_URL + "listMfa",
+                signedRequest -> network.account.getSecondAuthMethods(username, signedRequest));
+    }
+
+    @JsMethod
     public CompletableFuture<List<WriterUsageInfo>> getWriteShareQuotas() {
-        return network.spaceUsage.getWriterQuotas(signer);
+        return authoriser.withSignedRequest(SpaceUsage.writerQuotasPath(),
+                signedRequest -> network.spaceUsage.getWriterQuotas(signer.publicKeyHash, signedRequest));
     }
 
     /** For someone we have shared a folder with, with write access.
@@ -4557,8 +4919,8 @@ public class UserContext {
     }
 
     public CompletableFuture<List<BlindFollowRequest>> getFollowRequests() {
-        return TimeLimitedClient.signNow(signer.secret)
-                .thenCompose(auth -> network.social.getFollowRequests(signer.publicKeyHash, auth)).thenApply(reqs -> {
+        return authoriser.withSignedTime(SocialNetwork.FOLLOW_REQUESTS_PATH,
+                auth -> network.social.getFollowRequests(signer.publicKeyHash, auth)).thenApply(reqs -> {
                     CborObject cbor = CborObject.fromByteArray(reqs);
                     if (!(cbor instanceof CborObject.CborList))
                         throw new IllegalStateException("Invalid cbor for list of follow requests: " + cbor);
@@ -5685,12 +6047,14 @@ public class UserContext {
 
     public void logout() {
         entrie = TrieNodeImpl.empty();
+        if (authoriser != null)
+            authoriser.revoke().exceptionally(t -> false);
     }
 
     @JsMethod
     public CompletableFuture<List<ServerMessage>> getNewMessages() {
         //get all messages not dismissed
-        return network.serverMessager.getMessages(username, signer.secret);
+        return authoriser.withSignedRequest(Constants.SERVER_MESSAGE_URL + "retrieve", auth -> network.serverMessager.getMessages(username, auth));
     }
 
     @JsMethod
@@ -5698,7 +6062,7 @@ public class UserContext {
         if (this.username == null) {
             return Futures.of(Collections.emptyList());
         }
-        return network.serverMessager.getMessages(username, signer.secret).thenApply(ServerConversation::combine);
+        return authoriser.withSignedRequest(Constants.SERVER_MESSAGE_URL + "retrieve", auth -> network.serverMessager.getMessages(username, auth)).thenApply(ServerConversation::combine);
     }
 
     @JsMethod

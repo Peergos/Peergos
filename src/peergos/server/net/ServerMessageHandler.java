@@ -58,8 +58,8 @@ public class ServerMessageHandler implements HttpHandler {
 
             switch (method) {
                 case "retrieve": {
-                    byte[] auth = ArrayOps.hexToBytes(last.apply("auth"));
-                    TimeLimited.isAllowed(path, auth, 300, ipfs, pki.getPublicKeyHash(username).join().get());
+                    // checked by the store
+                    byte[] auth = HttpUtil.signature(exchange, params, "auth");
                     result = new CborObject.CborList(store.getMessages(username, auth).join()
                             .stream()
                             .map(Cborable::toCbor)
@@ -67,7 +67,7 @@ public class ServerMessageHandler implements HttpHandler {
                     break;
                 }
                 case "send": {
-                    byte[] signedReq = Serialize.readFully(exchange.getRequestBody(), 10*1024);
+                    byte[] signedReq = Serialize.readFully(exchange.getRequestBody(), 10*1024 + PublicSigningKey.MAX_SIGNATURE_BYTES);
                     store.sendMessage(username, signedReq).join();
                     result = new CborObject.CborBoolean(true);
                     break;

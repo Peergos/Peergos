@@ -1,6 +1,7 @@
 package peergos.server.util;
 
 import com.sun.net.httpserver.*;
+import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.storage.*;
 import peergos.shared.util.*;
 
@@ -24,6 +25,14 @@ public class HttpUtil {
             return false;
         }
         return true;
+    }
+
+    /** A request's signature: in the url, or in the body if it was too big for that (see AuthTransport) */
+    public static byte[] signature(HttpExchange exchange, Map<String, List<String>> params, String param) throws IOException {
+        List<String> inUrl = params.get(param);
+        if (inUrl != null)
+            return ArrayOps.hexToBytes(inUrl.get(inUrl.size() - 1));
+        return Serialize.readFully(exchange.getRequestBody(), 4096 + PublicSigningKey.MAX_SIGNATURE_BYTES);
     }
 
     /** Parse a url query string ignoring encoding

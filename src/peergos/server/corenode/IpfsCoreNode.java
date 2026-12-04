@@ -39,7 +39,8 @@ public class IpfsCoreNode implements CoreNode {
     private final MutablePointers mutable;
     private final Account account;
     private final BatCave batCave;
-    private final SigningPrivateKeyAndPublicHash signer;
+    private volatile SigningPrivateKeyAndPublicHash signer;
+    private final int maxSignupsPerDay;
 
     private final Map<String, List<UserPublicKeyLink>> chains = new ConcurrentHashMap<>();
     private final Map<PublicKeyHash, String> reverseLookup = new ConcurrentHashMap<>();
@@ -70,6 +71,7 @@ public class IpfsCoreNode implements CoreNode {
         this.batCave = batCave;
         this.peergosIdentity = peergosIdentity;
         this.signer = pkiSigner;
+        this.maxSignupsPerDay = maxSignupsPerDay;
         this.difficultyGenerator = new DifficultyGenerator(System.currentTimeMillis(), maxSignupsPerDay);
         reverseLookup.put(peergosIdentity, "peergos");
     }
@@ -91,6 +93,41 @@ public class IpfsCoreNode implements CoreNode {
             update(currentPkiRoot, currentPkiSequence);
         }
     }
+    public PublicKeyHash signer() {
+        return signer.publicKeyHash;
+    }
+
+    /** Write under a new pki key from now on, as its rotation does. The key takes our current root, unless it has
+     *  one already from a rotation that was interrupted, which then has every write since.
+     */
+    public synchronized void moveToKey(SigningPrivateKeyAndPublicHash newSigner) {
+        if (newSigner.publicKeyHash.equals(signer.publicKeyHash))
+            return;
+        PointerUpdate existing = mutable.getPointerTarget(peergosIdentity, newSigner.publicKeyHash, ipfs).join();
+        if (existing.updated.isPresent()) {
+            signer = newSigner;
+            update(existing.updated, existing.sequence);
+            return;
+        }
+        try {
+            CommittedWriterData current = WriterData.getWriterData(peergosIdentity, (Cid) currentRoot.get(), currentSequence, ipfs).get();
+            WriterData moved = current.props.get().withController(newSigner.publicKeyHash);
+            CommittedWriterData committed = IpfsTransaction.call(peergosIdentity,
+                    tid -> moved.commit(peergosIdentity, newSigner, MaybeMultihash.empty(), Optional.empty(), mutable, ipfs, hasher, tid)
+                            .thenApply(v -> v.get(newSigner)), ipfs).join();
+            signer = newSigner;
+            currentRoot = committed.hash;
+            currentSequence = committed.sequence;
+        } catch (InterruptedException | ExecutionException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /** As we would start on another pki key, e.g. after its rotation */
+    public IpfsCoreNode withSigner(SigningPrivateKeyAndPublicHash pkiSigner) {
+        return new IpfsCoreNode(pkiSigner, maxSignupsPerDay, ipfs, crypto, mutable, account, batCave, peergosIdentity);
+    }
+
     public static CompletableFuture<byte[]> keyHash(ByteArrayWrapper username) {
         return Futures.of(Blake2b.Digest.newInstance().digest(username.data));
     }

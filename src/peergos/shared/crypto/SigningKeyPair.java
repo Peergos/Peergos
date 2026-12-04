@@ -7,8 +7,10 @@ import peergos.shared.crypto.asymmetric.SecretSigningKey;
 import peergos.shared.crypto.asymmetric.SigningDomain;
 import peergos.shared.crypto.asymmetric.curve25519.*;
 import peergos.shared.crypto.asymmetric.mldsa.*;
+import peergos.shared.crypto.asymmetric.slhdsa.*;
 import peergos.shared.crypto.random.*;
 import peergos.shared.io.ipfs.bases.*;
+import jsinterop.annotations.*;
 
 import java.util.*;
 import java.util.concurrent.*;
@@ -91,9 +93,30 @@ public class SigningKeyPair implements Cborable
     /** Whether new non-identity writers get composite Ed25519 + ML-DSA keys. */
     public static boolean HYBRID_WRITERS = false;
 
+    /** For the browser, which can't reach a static field */
+    @JsMethod
+    public static void setHybridWriters(boolean enabled) {
+        HYBRID_WRITERS = enabled;
+    }
+
     public static SigningKeyPair randomWriter(Crypto crypto) {
         return HYBRID_WRITERS ?
                 randomHybrid(crypto.random, crypto.signer, crypto.mldsa) :
+                random(crypto.random, crypto.signer);
+    }
+
+    /** Whether new accounts get SLH-DSA identities, rather than Ed25519 */
+    public static boolean SLHDSA_IDENTITIES = false;
+
+    /** For the browser, which can't reach a static field */
+    @JsMethod
+    public static void setSlhdsaIdentities(boolean enabled) {
+        SLHDSA_IDENTITIES = enabled;
+    }
+
+    public static SigningKeyPair randomIdentity(Crypto crypto) {
+        return SLHDSA_IDENTITIES ?
+                randomSlhdsa(crypto.random, crypto.slhdsa) :
                 random(crypto.random, crypto.signer);
     }
 
@@ -104,6 +127,14 @@ public class SigningKeyPair implements Cborable
         return new SigningKeyPair(
                 new HybridEd25519MLDSAPublicKey((Ed25519PublicKey) ed25519.publicSigningKey, mldsa.publicKey(seed), mldsa),
                 new HybridEd25519MLDSASecretKey(ed25519.secretSigningKey, seed, mldsa));
+    }
+
+    /** An SLH-DSA-SHA2-128f key, for identities */
+    public static SigningKeyPair randomSlhdsa(SafeRandom random, Slhdsa slhdsa) {
+        byte[] seed = new byte[Slhdsa.SEED_BYTES];
+        random.randombytes(seed, 0, seed.length);
+        SlhdsaSecretKey secret = new SlhdsaSecretKey(seed, slhdsa);
+        return new SigningKeyPair(secret.publicKey(), secret);
     }
 
     private static SigningKeyPair random(byte[] secretSignBytes, byte[] publicSignBytes, Ed25519 signer) {

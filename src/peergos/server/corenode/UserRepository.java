@@ -1,5 +1,6 @@
 package peergos.server.corenode;
 
+import peergos.shared.corenode.CoreNode;
 import peergos.server.crypto.*;
 import peergos.server.storage.*;
 import peergos.server.util.*;
@@ -7,6 +8,7 @@ import peergos.shared.*;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.asymmetric.mldsa.*;
+import peergos.shared.crypto.asymmetric.slhdsa.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.Multihash;
@@ -26,27 +28,40 @@ public class UserRepository implements SocialNetwork, MutablePointers {
 
     public static final int MAX_HYBRID_POINTER_SIZE = HybridEd25519MLDSAPublicKey.SIGNATURE_SIZE_BYTES + MAX_POINTER_PAYLOAD;
 
+    public static final int MAX_SLHDSA_POINTER_SIZE = Slhdsa.SIGNATURE_BYTES + MAX_POINTER_PAYLOAD;
+
+    /** The most any writer's signed pointer update can be */
+    public static final int MAX_SIGNED_POINTER_SIZE = Math.max(MAX_HYBRID_POINTER_SIZE, MAX_SLHDSA_POINTER_SIZE);
+
     public static int maxPointerSize(PublicSigningKey writer) {
-        return writer.type() == PublicSigningKey.Type.HybridEd25519MLDSA ?
-                MAX_HYBRID_POINTER_SIZE :
-                MAX_POINTER_SIZE;
+        switch (writer.type()) {
+            case HybridEd25519MLDSA: return MAX_HYBRID_POINTER_SIZE;
+            case SlhdsaSha2_128f: return MAX_SLHDSA_POINTER_SIZE;
+            default: return MAX_POINTER_SIZE;
+        }
     }
 
     private final DeletableContentAddressedStorage ipfs;
     private final JdbcIpnsAndSocial store;
     private final List<Multihash> us;
     private final Hasher hasher;
+    private final TimeLimitedAuth auth;
+    // for follow requests, which only the current identity reads or removes
+    private final Optional<CoreNode> pki;
 
-    public UserRepository(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial store, Hasher hasher) {
+    public UserRepository(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial store, Hasher hasher, TimeLimitedAuth auth, Optional<CoreNode> pki) {
+        this.pki = pki;
         this.ipfs = ipfs;
         this.store = store;
         this.us = List.of(ipfs.id().join());
         this.hasher = hasher;
+        this.auth = auth;
     }
 
     @Override
     public CompletableFuture<byte[]> getFollowRequests(PublicKeyHash owner, byte[] signedTime) {
-        TimeLimited.isAllowedTime(signedTime, 300, ipfs, owner);
+        auth.isAllowedTime(FOLLOW_REQUESTS_PATH, signedTime, 300, ipfs, owner);
+        pki.ifPresent(core -> CurrentIdentity.require(core, owner));
         return store.getFollowRequests(owner);
     }
 
@@ -60,6 +75,7 @@ public class UserRepository implements SocialNetwork, MutablePointers {
 
     @Override
     public CompletableFuture<Boolean> removeFollowRequest(PublicKeyHash owner, byte[] data) {
+        pki.ifPresent(core -> CurrentIdentity.require(core, owner));
         return ipfs.getSigningKey(owner, owner).thenCompose(signerOpt -> {
             try {
                 byte[] unsigned = signerOpt.get().unsignMessage(data, SigningDomain.FOLLOW_REQUEST_REMOVAL).join();
@@ -157,6 +173,10 @@ public class UserRepository implements SocialNetwork, MutablePointers {
     }
 
     public static UserRepository build(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial sqlNode, Hasher h) {
-        return new UserRepository(ipfs, sqlNode, h);
+        return new UserRepository(ipfs, sqlNode, h, TimeLimitedAuth.IDENTITY_ONLY, Optional.empty());
+    }
+
+    public static UserRepository build(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial sqlNode, Hasher h, TimeLimitedAuth auth, CoreNode pki) {
+        return new UserRepository(ipfs, sqlNode, h, auth, Optional.of(pki));
     }
 }

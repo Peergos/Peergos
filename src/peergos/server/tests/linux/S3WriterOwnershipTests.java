@@ -75,6 +75,8 @@ public class S3WriterOwnershipTests {
                 return List.of(ourId.bareMultihash());
             if (name.equals("getUsername"))
                 return Futures.of(usernames.get((PublicKeyHash) args[0]));
+            if (name.equals("getChain"))
+                return Futures.of(List.of());
             throw new UnsupportedOperationException(name);
         });
         s3.setPki(core);

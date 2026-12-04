@@ -1,5 +1,6 @@
 package peergos.server;
 
+import peergos.server.corenode.*;
 import peergos.server.net.*;
 import peergos.server.util.*;
 import peergos.shared.*;
@@ -118,9 +119,12 @@ public class Releases {
         }
     }
 
-    /** The releases are found through a pinned identity, not by asking the server who peergos is */
+    /** The releases are found through a pinned identity, followed forward through the key changes it and its
+     *  successors signed, not by asking the server who peergos is */
     private static FileWrapper getReleasesDir(Args a, NetworkAccess network, Crypto crypto) {
-        PublicKeyHash peergos = PublicKeyHash.fromString(a.getArg("peergos.identity.hash"));
+        PublicKeyHash configured = PublicKeyHash.fromString(a.getArg("peergos.identity.hash"));
+        PublicKeyHash peergos = network.coreNode.getChain(PeergosIdentity.USERNAME)
+                .thenCompose(chain -> PeergosIdentity.current(configured, chain, network.dhtClient)).join();
         return UserContext.getPublicFile(peergos, PathUtil.get(RELEASES_PATH), network, crypto).join()
                 .orElseThrow(() -> new IllegalStateException("Couldn't retrieve /" + RELEASES_PATH));
     }

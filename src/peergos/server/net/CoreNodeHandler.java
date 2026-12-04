@@ -7,6 +7,7 @@ import peergos.server.util.*;
 import peergos.shared.cbor.*;
 import peergos.shared.corenode.*;
 import peergos.shared.crypto.*;
+import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.Multihash;
@@ -38,8 +39,6 @@ public class CoreNodeHandler implements HttpHandler
     public void handle(HttpExchange exchange)
     {
         long t1 = System.currentTimeMillis();
-        DataInputStream din = new DataInputStream(exchange.getRequestBody());
-
         ByteArrayOutputStream bout = new ByteArrayOutputStream();
         DataOutputStream dout = new DataOutputStream(bout);
 
@@ -55,6 +54,9 @@ public class CoreNodeHandler implements HttpHandler
                 exchange.sendResponseHeaders(405, 0);
                 return;
             }
+            DataInputStream din = new DataInputStream(SIGNUP_METHODS.contains(method) ?
+                    new ByteArrayInputStream(readBounded(exchange.getRequestBody(), MAX_SIGNUP_SIZE)) :
+                    exchange.getRequestBody());
 
             switch (method)
             {
@@ -165,12 +167,26 @@ public class CoreNodeHandler implements HttpHandler
         dout.write(new CborObject.CborList(chain).serialize());
     }
 
+    // an SLH-DSA identity signs its login data, mirror BAT and pointer, with room for more
+    private static final int MAX_SIGNUP_OPS_SIZE = 64*1024 + 12 * PublicSigningKey.MAX_SIGNATURE_BYTES;
+    // the parts' own caps allow a chain of 4 MiB, far more than a signup's single link
+    private static final int MAX_SIGNUP_SIZE = MAX_SIGNUP_OPS_SIZE + 128*1024;
+    private static final Set<String> SIGNUP_METHODS = Set.of("signup", "startPaidSignup", "completePaidSignup");
+
+    private static byte[] readBounded(InputStream in, int max) throws IOException {
+        byte[] body = in.readNBytes(max + 1);
+        if (body.length > max)
+            throw new IllegalStateException("Signup too big!");
+        return body;
+    }
+
+
     void signup(DataInputStream din, DataOutputStream dout) throws Exception
     {
         String username = CoreNodeUtils.deserializeString(din);
         byte[] raw = Serialize.deserializeByteArray(din, 2 * UserPublicKeyLink.MAX_SIZE);
         UserPublicKeyLink res = UserPublicKeyLink.fromCbor(CborObject.fromByteArray(raw));
-        OpLog ops = OpLog.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, 64*1024)));
+        OpLog ops = OpLog.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, MAX_SIGNUP_OPS_SIZE)));
         ProofOfWork proof = ProofOfWork.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, 100)));
         String token = CoreNodeUtils.deserializeString(din);
         Optional<RequiredDifficulty> err = coreNode.signup(username, res, ops, proof, token).get();
@@ -197,7 +213,7 @@ public class CoreNodeHandler implements HttpHandler
         String username = CoreNodeUtils.deserializeString(din);
         byte[] raw = Serialize.deserializeByteArray(din, 2 * UserPublicKeyLink.MAX_SIZE);
         UserPublicKeyLink chain = UserPublicKeyLink.fromCbor(CborObject.fromByteArray(raw));
-        OpLog ops = OpLog.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, 64*1024)));
+        OpLog ops = OpLog.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, MAX_SIGNUP_OPS_SIZE)));
         ProofOfWork proof = ProofOfWork.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, 100)));
         byte[] signedSpaceRequest = Serialize.deserializeByteArray(din, 64 * 1024);
         return coreNode.completePaidSignup(username, chain, ops, signedSpaceRequest, proof);

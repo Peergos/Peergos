@@ -94,6 +94,10 @@ public class WriterData implements Cborable {
         this.successor = successor;
     }
 
+    public WriterData withController(PublicKeyHash newController) {
+        return new WriterData(newController, generationAlgorithm, publicData, followRequestReceiver, ownedKeys, namedOwnedKeys, staticData, tree, secretLinks, successor);
+    }
+
     public WriterData withChamp(Multihash treeRoot) {
         return new WriterData(controller, generationAlgorithm, publicData, followRequestReceiver, ownedKeys, namedOwnedKeys, staticData, Optional.of(treeRoot), secretLinks, successor);
     }

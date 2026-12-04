@@ -88,6 +88,11 @@ public interface SqlSupplier {
                 "lastused " + sqlInteger() + " not null, PRIMARY KEY (username, token));";
     }
 
+    default String createAuthKeysTableCommand() {
+        return "CREATE TABLE IF NOT EXISTS auth_keys (owner text not null, keyid text not null, secret text not null, " +
+                "created " + sqlInteger() + " not null, expiry " + sqlInteger() + " not null, PRIMARY KEY (owner, keyid));";
+    }
+
     default String createBatStoreTableCommand() {
         return "CREATE TABLE IF NOT EXISTS bats (username text not null, id text primary key not null, bat text not null); " +
                 "CREATE UNIQUE INDEX IF NOT EXISTS bat_index ON bats (id);";

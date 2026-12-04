@@ -40,27 +40,29 @@ public class BatCaveHandler implements HttpHandler {
 
         Map<String, List<String>> params = HttpUtil.parseQuery(exchange.getRequestURI().getQuery());
         Function<String, String> last = key -> params.get(key).get(params.get(key).size() - 1);
-        byte[] auth = ArrayOps.hexToBytes(last.apply("auth"));
         String username = last.apply("username");
         try {
             if (! HttpUtil.allowedQuery(exchange, isPublicServer)) {
                 exchange.sendResponseHeaders(405, 0);
                 return;
             }
+            byte[] auth = HttpUtil.signature(exchange, params, "auth");
 
             Cborable result;
             switch (method) {
                 case "addBat":
                     AggregatedMetrics.BAT_ADD.inc();
-                    TimeLimited.isAllowed(path, auth, 300, ipfs, pki.getPublicKeyHash(username).join().get());
                     BatId batid = new BatId(Cid.decode(last.apply("batid")));
+                    TimeLimited.isAllowed(path, BatCave.addBatParams(batid), auth, 300, ipfs, pki.getPublicKeyHash(username).join().get());
                     Bat bat = Bat.fromString(last.apply("bat"));
                     bats.addBat(username, batid, bat, auth);
                     result = new CborObject.CborBoolean(true);
                     break;
                 case "getUserBats":
                     AggregatedMetrics.BATS_GET.inc();
-                    TimeLimited.isAllowed(path, auth, 300, ipfs, pki.getPublicKeyHash(username).join().get());
+                    // only the home server can check an auth key
+                    if (AuthKey.RequestAuth.parse(auth).isEmpty())
+                        TimeLimited.isAllowed(path, auth, 300, ipfs, pki.getPublicKeyHash(username).join().get());
                     List<BatWithId> userBats = bats.getUserBats(username, auth).join();
                     result = new CborObject.CborList(userBats);
                     break;

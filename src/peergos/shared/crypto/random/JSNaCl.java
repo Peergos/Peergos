@@ -26,4 +26,8 @@ public class JSNaCl {
     native public byte[] mldsa44_public_key(byte[] seed);
     native public CompletableFuture<byte[]> mldsa44_sign(byte[] message, byte[] seed);
     native public CompletableFuture<Boolean> mldsa44_verify(byte[] signature, byte[] message, byte[] publicKey);
+
+    native public byte[] slhdsa_sha2_128f_public_key(byte[] seed);
+    native public CompletableFuture<byte[]> slhdsa_sha2_128f_sign(byte[] message, byte[] context, byte[] seed);
+    native public CompletableFuture<Boolean> slhdsa_sha2_128f_verify(byte[] signature, byte[] message, byte[] context, byte[] publicKey);
 }

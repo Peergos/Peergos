@@ -35,7 +35,7 @@ public interface ServerMessager {
 
         @Override
         public CompletableFuture<List<ServerMessage>> getMessages(String username, byte[] auth) {
-            return poster.get(Constants.SERVER_MESSAGE_URL + "retrieve?username=" + username + "&auth=" + ArrayOps.bytesToHex(auth))
+            return AuthTransport.send(poster, Constants.SERVER_MESSAGE_URL + "retrieve?username=" + username, "auth", auth)
                     .thenApply(res ->
                             ((CborObject.CborList)CborObject.fromByteArray(res)).value
                                     .stream()

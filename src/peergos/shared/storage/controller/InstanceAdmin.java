@@ -17,6 +17,10 @@ import java.util.concurrent.*;
  */
 public interface InstanceAdmin {
 
+    static SortedMap<String, String> signupTokensParams(int count) {
+        return TimeLimitedClient.params("count", Integer.toString(count));
+    }
+
     CompletableFuture<VersionInfo> getVersionInfo();
 
     CompletableFuture<List<QuotaControl.LabelledSignedSpaceRequest>> getPendingSpaceRequests(PublicKeyHash adminIdentity,

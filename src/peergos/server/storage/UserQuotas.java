@@ -1,4 +1,5 @@
 package peergos.server.storage;
+import peergos.server.corenode.*;
 import java.time.LocalDateTime;
 import java.util.logging.*;
 
@@ -31,6 +32,7 @@ public class UserQuotas implements QuotaAdmin {
     private final ContentAddressedStorage dht;
     private CoreNode core;
     private final boolean isPki;
+    private TimeLimitedAuth auth = TimeLimitedAuth.IDENTITY_ONLY;
 
     public UserQuotas(JdbcQuotas quotas,
                       long defaultQuota,
@@ -49,6 +51,11 @@ public class UserQuotas implements QuotaAdmin {
     @Override
     public void setPki(CoreNode core) {
         this.core = core;
+    }
+
+    @Override
+    public void setTimeLimitedAuth(TimeLimitedAuth auth) {
+        this.auth = auth;
     }
 
     @Override
@@ -79,8 +86,8 @@ public class UserQuotas implements QuotaAdmin {
 
     @Override
     public CompletableFuture<Long> getQuota(PublicKeyHash owner, byte[] signedTime) {
-        TimeLimited.isAllowedTime(signedTime, 300, dht, owner);
-        String username = core.getUsername(owner).join();
+        auth.isAllowedTime(SpaceUsage.QUOTA_PATH, signedTime, 300, dht, owner);
+        String username = CurrentIdentity.require(core, owner);
         return Futures.of(getQuota(username));
     }
 
@@ -206,8 +213,8 @@ public class UserQuotas implements QuotaAdmin {
     public CompletableFuture<PaymentProperties> getPaymentProperties(PublicKeyHash owner,
                                                                      boolean newClientSecret,
                                                                      byte[] signedTime) {
-        TimeLimited.isAllowedTime(signedTime, 300, dht, owner);
-        String username = core.getUsername(owner).join();
+        auth.isAllowedTime(SpaceUsage.PAYMENT_PROPERTIES_PATH, signedTime, 300, dht, owner);
+        String username = CurrentIdentity.require(core, owner);
         return Futures.of(new PaymentProperties(getQuota(username)));
     }
 

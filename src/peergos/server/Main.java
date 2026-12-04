@@ -464,6 +464,46 @@ public class Main extends Builder {
             )
     );
 
+    public static final Command<Boolean> PKI_ROTATE = new Command<>("pki-rotate",
+            "Replace the pki key with a hybrid one, then the peergos identity with an SLH-DSA one.\n" +
+                    "            Stop the pki server first, run this on its machine, then restart the pki server, which\n" +
+                    "            uses the new keyfile. It asks for the peergos user's password. A rerun after an\n" +
+                    "            interruption carries on.",
+            args -> {
+                try {
+                    Console console = System.console();
+                    if (console == null)
+                        throw new IllegalStateException("pki-rotate is interactive: run it from a terminal");
+                    Crypto crypto = initCrypto();
+                    PublicSigningKey.addProvider(PublicSigningKey.Type.Ed25519, crypto.signer);
+                    // checks the keyfile password before anything else
+                    PkiRotation.currentKey(args, crypto);
+                    String peergosPassword = new String(console.readPassword("Password of the peergos user: "));
+                    SigningKeyPair newKey = PkiRotation.newKey(args, crypto);
+
+                    // only reachable from here meanwhile, so nothing else writes
+                    Args localOnly = args.with("listen-host", "localhost")
+                            .with("ipfs-swarm-addrs", "/ip4/127.0.0.1/tcp/" + args.getArg("ipfs-swarm-port", "4001"))
+                            .removeArg(ARG_PREVIOUS_IDENTITY_SWARM_PORT.name);
+                    ServerProcesses server = PKI.main(localOnly);
+                    IpfsCoreNode pki = server.pki.orElseThrow(() -> new IllegalStateException("This isn't the pki server"));
+                    NetworkAccess network = Builder.buildJavaNetworkAccess(new URL("http://localhost:" + args.getInt("port")),
+                            false, Optional.empty(), Optional.empty()).join();
+                    PkiRotation.rotate(pki, newKey, peergosPassword,
+                            req -> Futures.errored(new IllegalStateException("The peergos user has a second factor, which pki-rotate can't answer")),
+                            network, crypto, System.out::println);
+                    PkiRotation.useNewKeyfiles(args);
+                    System.out.println("Done. Restart the pki server, which now uses the new keyfile. The old one is kept with the suffix "
+                            + PkiRotation.OLD_SUFFIX + ". Servers keep the configured peergos.identity.hash and follow the chain from it.");
+                    System.exit(0);
+                    return true;
+                } catch (Exception e) {
+                    throw new RuntimeException(e.getMessage(), e);
+                }
+            },
+            PKI.params
+    );
+
     public static final Command<FuseProcess> FUSE = new Command<>("fuse",
             "Mount a Peergos user's filesystem natively\n"+
                     "            Password can be set via an environment variable.",
@@ -1020,6 +1060,8 @@ public class Main extends Builder {
             Origin origin = new Origin(publicHostname.map(host -> (isLanIP(host) ? "http://" : "https://") + host).orElse("http://localhost:" + webPort));
             String rpId = publicHostname.orElse("localhost");
             JdbcAccount rawAccount = new JdbcAccount(getDBConnector(a, "account-sql-file", dbConnectionPool), sqlCommands, origin, rpId);
+            AuthKeyStore authKeys = new AuthKeyStore(getDBConnector(a, "account-sql-file", dbConnectionPool), sqlCommands);
+            TimeLimitedAuth timeLimitedAuth = new TimeLimitedAuth(authKeys, hasher);
             Account account = new AccountWithStorage(localStorageForLinks, localPointers, rawAccount);
             AccountProxy accountProxy = new HttpAccount(p2pHttpProxy, pkiServerNodeId);
 
@@ -1037,6 +1079,7 @@ public class Main extends Builder {
                     rawSocial, usageStore, userQuotas, rawAccount, batStore, account, linkCounts, crypto);
             localStorage.setPki(core);
             userQuotas.setPki(core);
+            userQuotas.setTimeLimitedAuth(timeLimitedAuth);
 
             boolean useS3 = S3Config.useS3(a);
             // without a local ipfs an S3 blockstore is gc'd separately
@@ -1089,7 +1132,7 @@ public class Main extends Builder {
             if (a.getBoolean("update-usage", true))
                 new Thread(() -> SpaceCheckingKeyFilter.update(usageStore, userQuotas, core, localPointers, localStorage, hasher)).start();
             SpaceCheckingKeyFilter spaceChecker = new SpaceCheckingKeyFilter(core, localPointers, localStorage,
-                    hasher, userQuotas, usageStore, a.getLong(QUOTA_UPLOAD_LIMIT_SECONDS.name, 3600));
+                    hasher, userQuotas, usageStore, a.getLong(QUOTA_UPLOAD_LIMIT_SECONDS.name, 3600), timeLimitedAuth);
             CorenodeEventPropagator corePropagator = new CorenodeEventPropagator(signupFilter);
             corePropagator.addListener(spaceChecker::accept);
             MutableEventPropagator localMutable = new MutableEventPropagator(localPointers);
@@ -1160,7 +1203,7 @@ public class Main extends Builder {
 
             SocialNetworkProxy httpSocial = new HttpSocialNetwork(p2pHttpProxy, p2pHttpProxy);
 
-            SocialNetwork local = UserRepository.build(localStorage, rawSocial, hasher);
+            SocialNetwork local = UserRepository.build(localStorage, rawSocial, hasher, timeLimitedAuth, core);
             SocialNetwork p2pSocial = new ProxyingSocialNetwork(nodeIds, core, local, httpSocial);
 
             Set<String> adminUsernames = Arrays.asList(a.getArg("admin-usernames", "").split(","))
@@ -1168,19 +1211,21 @@ public class Main extends Builder {
                     .filter(n -> ! n.isEmpty())
                     .collect(Collectors.toSet());
             boolean enableWaitlist = a.getBoolean("enable-wait-list", false);
-            Admin storageAdmin = new Admin(adminUsernames, userQuotas, core, localStorage, enableWaitlist);
+            Admin storageAdmin = new Admin(adminUsernames, userQuotas, core, localStorage, enableWaitlist, timeLimitedAuth);
             ProxyingSpaceUsage p2pSpaceUsage = new ProxyingSpaceUsage(nodeIds, corePropagator, spaceChecker, httpSpaceUsage);
 
             Account p2pAccount = new ProxyingAccount(nodeIds, core, account, accountProxy, weMirror);
             boolean isPublicServer = a.getBoolean("public-server", false);
             boolean allowExternalLogin = a.getBoolean("allow-external-login", !isPublicServer);
-            LocalOnlyAccount verifyingAccount = new LocalOnlyAccount(new VerifyingAccount(p2pAccount, core, localStorage), userQuotas, core, nodeIds, allowExternalLogin);
+            LocalOnlyAccount verifyingAccount = new LocalOnlyAccount(new VerifyingAccount(p2pAccount, core, localStorage, nodeIds, Optional.of(authKeys), timeLimitedAuth), userQuotas, core, nodeIds, allowExternalLogin);
             ContentAddressedStorage cachingStorage = new AuthedCachingStorage(p2pDht, blockAuth, hasher, blockCacheSize, maxCachedBlockSize);
             ContentAddressedStorage p2pInboundCachingStorage = new AuthedCachingStorage(p2pInboundStorage, blockAuth, hasher, blockCacheSize, maxCachedBlockSize);
 
-            ProxyingBatCave p2pBats = new ProxyingBatCave(nodeIds, core, batStore, new HttpBatCave(p2pHttpProxy, p2pHttpProxy));
+            ProxyingBatCave p2pBats = new ProxyingBatCave(nodeIds, core,
+                    new VerifyingBatCave(batStore, core, localStorage, timeLimitedAuth, hasher), new HttpBatCave(p2pHttpProxy, p2pHttpProxy));
             ServerMessageStore serverMessages = new ServerMessageStore(getDBConnector(a, "server-messages-sql-file", dbConnectionPool),
                     sqlCommands, core, p2pDht);
+            serverMessages.setTimeLimitedAuth(timeLimitedAuth);
             SyncRunner.ThreadBased syncer = new SyncRunner.ThreadBased(a, cachingStorage, p2mMutable, corePropagator, crypto);
 
             Path jsonSyncConfig = a.getPeergosDir().resolve(SyncConfigHandler.SYNC_CONFIG_FILENAME);
@@ -1337,7 +1382,8 @@ public class Main extends Builder {
                 System.out.println("Peergos daemon started. Browse to " + host + "/ to sign up or login. \nRun with -generate-token true to generate a signup token.");
             InstanceAdmin.VersionInfo version = storageAdmin.getVersionInfo().join();
             System.out.println("Running version " + version);
-            return new ServerProcesses(localAPI, p2pAPI, ipfsWrapper);
+            return new ServerProcesses(localAPI, p2pAPI, ipfsWrapper,
+                    core instanceof IpfsCoreNode ? Optional.of((IpfsCoreNode) core) : Optional.empty());
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
@@ -1578,6 +1624,7 @@ public class Main extends Builder {
                     GcCLI.GC,
                     PKI,
                     PKI_INIT,
+                    PKI_ROTATE,
                     IPFS
             )
     );

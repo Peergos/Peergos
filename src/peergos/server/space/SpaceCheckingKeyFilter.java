@@ -18,6 +18,7 @@ import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.mutable.*;
 import peergos.shared.storage.*;
+import peergos.shared.storage.auth.AuthKey;
 import peergos.shared.user.*;
 import peergos.shared.util.*;
 
@@ -40,6 +41,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
     private final QuotaAdmin quotaAdmin;
     private final UsageStore usageStore;
     private final WriterQuotas writerQuotas;
+    private final TimeLimitedAuth auth;
     private static final ExecutorService VIRTUAL_EXECUTOR = Executors.newVirtualThreadPerTaskExecutor();
     private final AtomicBoolean isRunning = new AtomicBoolean(true);
     private final BlockingQueue<MutableEvent> mutableQueue = new ArrayBlockingQueue<>(1000);
@@ -63,6 +65,18 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                                   QuotaAdmin quotaAdmin,
                                   UsageStore usageStore,
                                   long quotaUploadLimitSeconds) {
+        this(core, mutable, dht, hasher, quotaAdmin, usageStore, quotaUploadLimitSeconds, TimeLimitedAuth.IDENTITY_ONLY);
+    }
+
+    public SpaceCheckingKeyFilter(CoreNode core,
+                                  MutablePointers mutable,
+                                  DeletableContentAddressedStorage dht,
+                                  Hasher hasher,
+                                  QuotaAdmin quotaAdmin,
+                                  UsageStore usageStore,
+                                  long quotaUploadLimitSeconds,
+                                  TimeLimitedAuth auth) {
+        this.auth = auth;
         this.core = core;
         this.mutable = mutable;
         this.dht = dht;
@@ -393,6 +407,20 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                 .orElseThrow(() -> new IllegalStateException("No identity for owner " + owner));
     }
 
+    /** Whether a key was its user's identity, but the chain names another now. Its pointer is frozen: it is still
+     *  signed by its old key, which, once Ed25519 is broken, anyone can sign with. */
+    private boolean isSupersededIdentity(PublicKeyHash key) {
+        String username;
+        try {
+            username = usernameOf(key);
+        } catch (RuntimeException e) {
+            return false;
+        }
+        return core.getPublicKeyHash(username).join()
+                .map(current -> ! current.equals(key))
+                .orElse(false);
+    }
+
     /** Looked up once, and only if ownership has to be checked */
     private Supplier<PublicKeyHash> lazyIdentity(PublicKeyHash owner) {
         PublicKeyHash[] identity = new PublicKeyHash[1];
@@ -550,9 +578,15 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
         }
     }
 
+    private void requireIdentityForPayments(byte[] signedTime) {
+        if (! quotaAdmin.acceptsAuthKeys() && AuthKey.RequestAuth.parse(signedTime).isPresent())
+            throw new IllegalStateException("Quota and payment properties need an identity signature here");
+    }
+
     @Override
     public CompletableFuture<Long> getUsage(PublicKeyHash owner, byte[] signedTime, boolean local) {
-        TimeLimited.isAllowedTime(signedTime, 300, dht, owner);
+        auth.isAllowedTime(USAGE_PATH, signedTime, 300, dht, owner);
+        CurrentIdentity.require(core, owner);
         String user = usageStore.getOwner(owner);
         UserUsage usage = usageStore.getUsage(user);
         if (usage == null)
@@ -562,12 +596,16 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
 
     @Override
     public CompletableFuture<PaymentProperties> getPaymentProperties(PublicKeyHash owner, boolean newClientSecret, byte[] signedTime) {
+        requireIdentityForPayments(signedTime);
+        CurrentIdentity.require(core, owner);
         return quotaAdmin.getPaymentProperties(usageStore.getOwner(owner), owner, newClientSecret, signedTime);
     }
 
     @Override
     public CompletableFuture<Long> getQuota(PublicKeyHash owner, byte[] signedTime) {
-        TimeLimited.isAllowedTime(signedTime, 24*3600, dht, owner);
+        requireIdentityForPayments(signedTime);
+        auth.isAllowedTime(QUOTA_PATH, signedTime, 24*3600, dht, owner);
+        CurrentIdentity.require(core, owner);
         String user = usageStore.getOwner(owner);
         return quotaAdmin.getQuota(user, owner, signedTime);
     }
@@ -600,7 +638,8 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
 
     @Override
     public CompletableFuture<List<WriterUsageInfo>> getWriterQuotas(PublicKeyHash owner, byte[] signedRequest) {
-        TimeLimited.isAllowed(SpaceUsage.writerQuotasPath(), signedRequest, 300, dht, owner);
+        auth.isAllowed(SpaceUsage.writerQuotasPath(), signedRequest, 300, dht, owner);
+        CurrentIdentity.require(core, owner);
         String username = usageStore.getOwner(owner);
         List<WriterUsageInfo> res = usageStore.getWriterQuotas(username).keySet().stream()
                 .map(this::getWriterUsage)
@@ -613,13 +652,14 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
         PublicSigningKey writerKey = dht.getSigningKey(owner, writer).join()
                 .orElseThrow(() -> new IllegalStateException("Couldn't retrieve writer key!"));
         String path = SpaceUsage.writerUsagePath(owner, writer);
-        try {
+        if (writer.equals(owner))
+            auth.isAllowed(path, signedRequest, 300, dht, owner);
+        else try {
             TimeLimited.isAllowed(path, signedRequest, 300, writerKey);
         } catch (Exception e) {
-            if (writer.equals(owner))
-                throw e;
-            TimeLimited.isAllowed(path, signedRequest, 300, dht, owner);
+            auth.isAllowed(path, signedRequest, 300, dht, owner);
         }
+        CurrentIdentity.require(core, owner);
         String username = usageStore.getOwner(owner);
         if (! username.equals(usageStore.getOwner(writer)))
             throw new IllegalStateException("Writer is not owned by " + username);
@@ -689,7 +729,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
         if (! isOwnedWriter(owner, update.writer))
             return false;
         if (update.writer.equals(owner))
-            return true;
+            return ! isSupersededIdentity(owner);
         long now = System.currentTimeMillis();
         List<ProvisionalWriter> creating = new ArrayList<>();
         for (ProvisionalWriter p : usageStore.getProvisional(update.writer)) {
@@ -808,6 +848,9 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
         // a writer of one user writes nothing into another's space, whatever it signs
         if (! writer.equals(owner) && ! username.equals(usernameOf(owner)))
             throw new IllegalStateException("Writer " + writer + " is not owned by " + owner);
+        // nor does an identity the chain has replaced, whose key may be anyone's once Ed25519 is broken
+        if (CurrentIdentity.isReplaced(core, username, writer))
+            throw new IllegalStateException("Writer " + writer + " is a replaced identity of " + username);
         long quota = getQuota(username, quotaAdmin);
 
         UserUsage usage = getUsage(username, usageStore);
