@@ -21,7 +21,9 @@ public class Bounds {
     public static final int MAX_PROOF_BYTES = 256;
     /** An ML-KEM-1024 public key. */
     public static final int MAX_KEM_BYTES = 1568;
-    /** The cbor framing of what sits beside a record's body: its signature, and a proof or an admission. */
+    /** The cbor framing of what sits beside a record's body: its signature, a migrating legacy key's, and a proof or
+     *  an admission.
+     */
     private static final int MAX_FRAMING_BYTES = 64;
 
     /** Ed25519 is broken, so identities sign with SLH-DSA alone. Servers keep Ed25519, as their peerids are, until
@@ -29,6 +31,8 @@ public class Bounds {
      */
     public static final PublicSigningKey.Type IDENTITY_KEY_TYPE = PublicSigningKey.Type.SlhdsaSha2_128f;
     public static final PublicSigningKey.Type SERVER_KEY_TYPE = PublicSigningKey.Type.Ed25519;
+    /** The key type of the identities an account migrates from. */
+    public static final PublicSigningKey.Type LEGACY_KEY_TYPE = PublicSigningKey.Type.Ed25519;
 
     /** Every key and signature has the one size its type gives it, so neither can carry anything else. */
     public static int serializedKeyBytes(PublicSigningKey.Type type) {
@@ -69,6 +73,11 @@ public class Bounds {
             throw new IllegalStateException("Wrong signature size: " + signature.length);
     }
 
+    public static void checkMigration(PublicSigningKey legacy, byte[] signature) {
+        checkKey(legacy, LEGACY_KEY_TYPE);
+        checkSignature(legacy, signature);
+    }
+
     public static void checkProof(byte[] proof) {
         if (proof.length > MAX_PROOF_BYTES)
             throw new IllegalStateException("Proof of work too large: " + proof.length);
@@ -83,7 +92,7 @@ public class Bounds {
     /** The record as stored and passed on, so nothing outside its body escapes the bounds. */
     public static void checkTotal(SignedRecord record) {
         int outside = record.serialize().length - record.body().toByteArray().length;
-        if (outside > signatureBytes(record.signer().type()) + MAX_PROOF_BYTES + maxSignatureBytes() + MAX_FRAMING_BYTES)
+        if (outside > signatureBytes(record.signer().type()) + MAX_PROOF_BYTES + 2 * maxSignatureBytes() + MAX_FRAMING_BYTES)
             throw new IllegalStateException("Record too large");
     }
 

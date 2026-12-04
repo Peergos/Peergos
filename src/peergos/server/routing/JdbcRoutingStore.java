@@ -603,6 +603,20 @@ public class JdbcRoutingStore {
         }
     }
 
+    /** Names a subject by another key, as a legacy identity is by the key it migrated to. The first name stays. */
+    public void putAlias(Subject alias, Subject subject) {
+        try (Connection c = getConnection();
+             PreparedStatement insert = c.prepareStatement(PUT_ALIAS)) {
+            insert.setInt(1, subject.kind);
+            insert.setBytes(2, alias.idBytes());
+            insert.setBytes(3, subject.idBytes());
+            insert.executeUpdate();
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, e.getMessage(), e);
+            throw new RuntimeException(e);
+        }
+    }
+
     /** The subject a later legacy key or peerid belongs to. */
     public Optional<Subject> resolveAlias(Subject alias) {
         try (Connection c = getConnection();

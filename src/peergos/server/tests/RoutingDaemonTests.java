@@ -225,7 +225,7 @@ public class RoutingDaemonTests {
             Multihash nodeId = node.localApi.storage.id().get().bareMultihash();
 
             JdbcRoutingStore nodeStore = store(nodeArgs), pkiStore = store(pkiArgs);
-            Assert.assertTrue("the peergos user, still on Ed25519, isn't imported", nodeStore.getLegacy(Subject.identity(peergosId)).isEmpty());
+            Assert.assertTrue("the peergos user is imported as legacy", nodeStore.getLegacy(Subject.identity(peergosId)).isPresent());
             waitFor("the server learns the pki's records", () -> ! nodeStore.get(Subject.server(pkiNodeId)).isEmpty(), 60_000);
             waitFor("the pki learns the server's records", () -> ! pkiStore.get(Subject.server(nodeId)).isEmpty(), 180_000);
         } finally {

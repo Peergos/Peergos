@@ -13,6 +13,7 @@ public class Signing {
     public static final String IDENTITY_INCEPTION = "peergos/routing/v1/identity-inception";
     public static final String IDENTITY_ROTATION = "peergos/routing/v1/identity-rotation";
     public static final String IDENTITY_MOVE = "peergos/routing/v1/identity-move";
+    public static final String IDENTITY_MIGRATION = "peergos/routing/v1/identity-migration";
     public static final String ADMISSION = "peergos/routing/v1/admission";
     public static final String SERVER_INCEPTION = "peergos/routing/v1/server-inception";
     public static final String SERVER_ROTATION = "peergos/routing/v1/server-rotation";

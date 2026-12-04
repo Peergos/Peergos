@@ -8,6 +8,9 @@ import peergos.shared.corenode.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.*;
+import peergos.shared.login.*;
+import peergos.shared.login.mfa.*;
+import peergos.shared.user.*;
 import peergos.shared.routing.*;
 import peergos.shared.storage.*;
 import peergos.shared.util.*;
@@ -84,6 +87,13 @@ public class HostedIdentityRouting implements IdentityRouting {
         return username;
     }
 
+    /** Recovery data is kept by the subject an identity's log is under, so a migrated identity finds it by either
+     *  of its keys.
+     */
+    private byte[] recoveryId(PublicKeyHash identity) {
+        return ((PublicKeyHash) running().replica.canonical(Subject.identity(identity)).id).serialize();
+    }
+
     private Optional<IdentityLog> log(PublicKeyHash identity) {
         return running().replica.identity(Subject.identity(identity));
     }
@@ -108,7 +118,7 @@ public class HostedIdentityRouting implements IdentityRouting {
         Optional<IdentityLog> log = r.replica.identity(Subject.identity(identity));
         boolean committed = log.flatMap(IdentityLog::inception).isPresent();
         Optional<PublicBoxingKey> recoveryKey = committed ?
-                r.replica.store().getRecoveryKey(identity.serialize(), commitment(log.get()))
+                r.replica.store().getRecoveryKey(recoveryId(identity), commitment(log.get()))
                         .map(b -> RecoveryCopy.WrappedKey.fromCbor(CborObject.fromByteArray(b)).publicKey) :
                 Optional.empty();
         boolean listed = log.map(l -> l.providers().stream().anyMatch(p -> p.bareMultihash().equals(r.peerId.bareMultihash())))
@@ -121,6 +131,8 @@ public class HostedIdentityRouting implements IdentityRouting {
     public CompletableFuture<Boolean> commit(IdentityInception inception, RecoveryCopy.WrappedKey wrapped, RecoveryCopy copy) {
         try {
             ServerRouting r = running();
+            if (inception.legacy.isPresent())
+                throw new IllegalStateException("A migration needs the user's login");
             PublicKeyHash identity = inception.identityHash();
             String username = hostedUser(identity);
             if (! core.getPublicKeyHash(username).join().equals(Optional.of(identity)))
@@ -134,12 +146,57 @@ public class HostedIdentityRouting implements IdentityRouting {
                 throw new IllegalStateException("This identity has already committed to a different recovery key");
             }
             JdbcRoutingStore store = r.replica.store();
-            store.putRecoveryKey(identity.serialize(), inception.next, wrapped.serialize());
-            store.addRecoveryCopy(identity.serialize(), System.currentTimeMillis(), copy.serialize());
+            store.putRecoveryKey(recoveryId(identity), inception.next, wrapped.serialize());
+            store.addRecoveryCopy(recoveryId(identity), System.currentTimeMillis(), copy.serialize());
             Outcome res = r.admissions.submit(inception);
             if (res != Outcome.Added && res != Outcome.Duplicate)
                 throw new IllegalStateException("The inception was not taken: " + res);
             return Futures.of(true);
+        } catch (Exception e) {
+            return Futures.errored(e);
+        }
+    }
+
+    @Override
+    public CompletableFuture<Optional<MultiFactorAuthRequest>> migrate(Migration migration) {
+        try {
+            ServerRouting r = running();
+            IdentityInception inception = migration.inception;
+            if (inception.legacy.isEmpty())
+                throw new IllegalStateException("Not a migration");
+            Subject s = r.replica.canonical(Subject.identity(inception.subjectHash()));
+            IdentityLog log = r.replica.identity(s)
+                    .filter(IdentityLog::isLegacy)
+                    .orElseThrow(() -> new IllegalStateException("Not a legacy identity"));
+            LegacyIdentity legacy = log.legacy.get();
+            if (! legacy.currentKey.equals(inception.legacy.get()))
+                throw new IllegalStateException("Not the legacy identity's current key");
+            if (! legacy.username.equals(migration.username))
+                throw new IllegalStateException("Not " + migration.username + "'s identity");
+            Subject us = r.replica.canonical(Subject.server(r.peerId));
+            if (legacy.providers.stream().noneMatch(p -> r.replica.canonical(Subject.server(p)).equals(us)))
+                throw new IllegalStateException("Only " + legacy.username + "'s own server can migrate them");
+            if (quotas.getQuota(legacy.username) <= 0)
+                throw new IllegalStateException(legacy.username + " is not hosted on this server");
+            Optional<IdentityInception> held = log.inception().map(v -> v.record);
+            if (held.isPresent()) {
+                if (held.get().identity.equals(inception.identity))
+                    return Futures.of(Optional.empty());
+                throw new IllegalStateException("This identity has already migrated");
+            }
+            // as a login checks it, so only someone with the password, and any second factor, can migrate the account
+            TimeLimited.isAllowedTime(migration.auth, 24 * 3600, migration.loginKey);
+            LoginResponse login = account.getEntryData(legacy.username, migration.loginKey, migration.mfa, Optional.empty()).join();
+            if (login.resp.isB())
+                return Futures.of(Optional.of(login.resp.b()));
+            JdbcRoutingStore store = r.replica.store();
+            byte[] id = ((PublicKeyHash) s.id).serialize();
+            store.putRecoveryKey(id, inception.next, migration.wrapped.serialize());
+            store.addRecoveryCopy(id, System.currentTimeMillis(), migration.copy.serialize());
+            Outcome res = r.admissions.submit(inception);
+            if (res != Outcome.Added && res != Outcome.Duplicate)
+                throw new IllegalStateException("The migration was not taken: " + res);
+            return Futures.of(Optional.empty());
         } catch (Exception e) {
             return Futures.errored(e);
         }
@@ -153,7 +210,7 @@ public class HostedIdentityRouting implements IdentityRouting {
             byte[] raw = currentKey(identity).unsignMessage(signedCopy, SigningDomain.RECOVERY_COPY).join();
             RecoveryCopy copy = RecoveryCopy.fromCbor(CborObject.fromByteArray(raw));
             long now = System.currentTimeMillis();
-            byte[] id = identity.serialize();
+            byte[] id = recoveryId(identity);
             if (store.countRecoveryCopies(id, now - 24 * 3600_000L) >= MAX_COPIES_PER_DAY
                     || store.countRecoveryCopies(id, 0) >= MAX_COPIES)
                 throw new IllegalStateException("Too many recovery copies");
@@ -175,7 +232,7 @@ public class HostedIdentityRouting implements IdentityRouting {
             RecoveryRequest req = RecoveryRequest.fromCbor(CborObject.fromByteArray(next.unsignMessage(signedRequest, SigningDomain.RECOVERY_REQUEST).join()));
             if (! req.identity.equals(identity) || Math.abs(System.currentTimeMillis() - req.time) > RECOVERY_REQUEST_MILLIS)
                 throw new IllegalStateException("Stale recovery request");
-            byte[] id = identity.serialize();
+            byte[] id = recoveryId(identity);
             RecoveryCopy.WrappedKey wrapped = r.replica.store().getRecoveryKey(id, commitment)
                     .map(b -> RecoveryCopy.WrappedKey.fromCbor(CborObject.fromByteArray(b)))
                     .orElseThrow(() -> new IllegalStateException("No recovery data is held here for this key"));
@@ -206,8 +263,8 @@ public class HostedIdentityRouting implements IdentityRouting {
                 throw new IllegalStateException("Not a rotation to the committed key");
             account.removeAllMfa(username);
             JdbcRoutingStore store = r.replica.store();
-            store.putRecoveryKey(identity.serialize(), rotation.next, wrapped.serialize());
-            store.addRecoveryCopy(identity.serialize(), System.currentTimeMillis(), copy.serialize());
+            store.putRecoveryKey(recoveryId(identity), rotation.next, wrapped.serialize());
+            store.addRecoveryCopy(recoveryId(identity), System.currentTimeMillis(), copy.serialize());
             Outcome res = r.replica.add(s, rotation);
             if (res != Outcome.Added)
                 throw new IllegalStateException("The rotation was not taken: " + res);
