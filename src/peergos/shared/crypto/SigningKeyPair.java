@@ -93,6 +93,12 @@ public class SigningKeyPair implements Cborable
     /** Whether new non-identity writers get composite Ed25519 + ML-DSA keys. */
     public static boolean HYBRID_WRITERS = false;
 
+    /** For the browser, which can't reach a static field */
+    @JsMethod
+    public static void setHybridWriters(boolean enabled) {
+        HYBRID_WRITERS = enabled;
+    }
+
     public static SigningKeyPair randomWriter(Crypto crypto) {
         return HYBRID_WRITERS ?
                 randomHybrid(crypto.random, crypto.signer, crypto.mldsa) :

@@ -1203,7 +1203,7 @@ public class Main extends Builder {
 
             SocialNetworkProxy httpSocial = new HttpSocialNetwork(p2pHttpProxy, p2pHttpProxy);
 
-            SocialNetwork local = UserRepository.build(localStorage, rawSocial, hasher, timeLimitedAuth);
+            SocialNetwork local = UserRepository.build(localStorage, rawSocial, hasher, timeLimitedAuth, core);
             SocialNetwork p2pSocial = new ProxyingSocialNetwork(nodeIds, core, local, httpSocial);
 
             Set<String> adminUsernames = Arrays.asList(a.getArg("admin-usernames", "").split(","))

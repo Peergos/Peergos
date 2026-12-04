@@ -1,5 +1,6 @@
 package peergos.server.corenode;
 
+import peergos.shared.corenode.CoreNode;
 import peergos.server.crypto.*;
 import peergos.server.storage.*;
 import peergos.server.util.*;
@@ -45,8 +46,11 @@ public class UserRepository implements SocialNetwork, MutablePointers {
     private final List<Multihash> us;
     private final Hasher hasher;
     private final TimeLimitedAuth auth;
+    // for follow requests, which only the current identity reads or removes
+    private final Optional<CoreNode> pki;
 
-    public UserRepository(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial store, Hasher hasher, TimeLimitedAuth auth) {
+    public UserRepository(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial store, Hasher hasher, TimeLimitedAuth auth, Optional<CoreNode> pki) {
+        this.pki = pki;
         this.ipfs = ipfs;
         this.store = store;
         this.us = List.of(ipfs.id().join());
@@ -57,6 +61,7 @@ public class UserRepository implements SocialNetwork, MutablePointers {
     @Override
     public CompletableFuture<byte[]> getFollowRequests(PublicKeyHash owner, byte[] signedTime) {
         auth.isAllowedTime(FOLLOW_REQUESTS_PATH, signedTime, 300, ipfs, owner);
+        pki.ifPresent(core -> CurrentIdentity.require(core, owner));
         return store.getFollowRequests(owner);
     }
 
@@ -70,6 +75,7 @@ public class UserRepository implements SocialNetwork, MutablePointers {
 
     @Override
     public CompletableFuture<Boolean> removeFollowRequest(PublicKeyHash owner, byte[] data) {
+        pki.ifPresent(core -> CurrentIdentity.require(core, owner));
         return ipfs.getSigningKey(owner, owner).thenCompose(signerOpt -> {
             try {
                 byte[] unsigned = signerOpt.get().unsignMessage(data, SigningDomain.FOLLOW_REQUEST_REMOVAL).join();
@@ -167,10 +173,10 @@ public class UserRepository implements SocialNetwork, MutablePointers {
     }
 
     public static UserRepository build(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial sqlNode, Hasher h) {
-        return new UserRepository(ipfs, sqlNode, h, TimeLimitedAuth.IDENTITY_ONLY);
+        return new UserRepository(ipfs, sqlNode, h, TimeLimitedAuth.IDENTITY_ONLY, Optional.empty());
     }
 
-    public static UserRepository build(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial sqlNode, Hasher h, TimeLimitedAuth auth) {
-        return new UserRepository(ipfs, sqlNode, h, auth);
+    public static UserRepository build(DeletableContentAddressedStorage ipfs, JdbcIpnsAndSocial sqlNode, Hasher h, TimeLimitedAuth auth, CoreNode pki) {
+        return new UserRepository(ipfs, sqlNode, h, auth, Optional.of(pki));
     }
 }

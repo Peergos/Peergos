@@ -3,6 +3,7 @@ package peergos.shared.user;
 import peergos.shared.*;
 import peergos.shared.crypto.*;
 import peergos.shared.io.ipfs.*;
+import peergos.shared.storage.*;
 import peergos.shared.storage.auth.*;
 import peergos.shared.util.*;
 
@@ -20,6 +21,7 @@ public class RequestAuthoriser {
     private static final long LIFETIME_MILLIS = AuthKey.MAX_LIFETIME_MILLIS - 3600_000L;
     private static final long RENEW_WITHIN_MILLIS = 24 * 3600_000L;
     private static final long RETRY_REGISTRATION_MILLIS = 10 * 60_000L;
+    private static final long RETRY_REFUSED_MILLIS = 3600_000L;
 
     private final String username;
     private final SigningPrivateKeyAndPublicHash identity;
@@ -29,10 +31,12 @@ public class RequestAuthoriser {
     // what key came to, once it has: a future can't be joined in the browser, even once it is done
     private Optional<AuthKey> settled = null;
     private long lastFailedRegistration = 0;
-    // e.g. quota and payment properties checked again by a payment server, which can't check an auth key
-    private final Set<String> identityOnlyPaths = new HashSet<>();
-    // the key each path last refused as unknown, e.g. after a revocation
+    // until when each path refused a key, e.g. quota and payment properties checked again by a payment server
+    private final Map<String, Long> refusedUntil = new HashMap<>();
+    // the key each path didn't know, as a server other than our home doesn't
     private final Map<String, AuthKey> unknownTo = new HashMap<>();
+    // the key that last worked for each path
+    private final Map<String, AuthKey> workedFor = new HashMap<>();
 
     public RequestAuthoriser(String username, SigningPrivateKeyAndPublicHash identity, NetworkAccess network, Crypto crypto) {
         this.username = username;
@@ -51,43 +55,70 @@ public class RequestAuthoriser {
         return call(path, request, () -> TimeLimitedClient.signNow(identity.secret));
     }
 
-    private synchronized boolean useKey(String path) {
-        return ! identityOnlyPaths.contains(path);
+    private synchronized boolean useKey(String path, AuthKey k) {
+        Long until = refusedUntil.get(path);
+        return (until == null || System.currentTimeMillis() > until) && unknownTo.get(path) != k;
     }
 
     private synchronized void refuseKey(String path) {
-        identityOnlyPaths.add(path);
+        refusedUntil.put(path, System.currentTimeMillis() + RETRY_REFUSED_MILLIS);
     }
 
-    /** A server other than the home server, e.g. for admin calls, doesn't know any of our keys, so stop trying once
-     *  a second key is unknown to it
+    private synchronized void worked(String path, AuthKey k) {
+        workedFor.put(path, k);
+        refusedUntil.remove(path);
+    }
+
+    /** A key that worked for a path, which now doesn't know it, was dropped by our home server, e.g. as one of too
+     *  many, so we register another. One that never worked for it is unknown to a server other than our home, e.g. for
+     *  admin calls, which knows none of our keys, so the path doesn't try it again, but our home keeps it.
      */
     private synchronized void unknownKey(String path, AuthKey k) {
-        AuthKey previous = unknownTo.put(path, k);
-        if (previous != null && previous != k)
-            identityOnlyPaths.add(path);
+        if (workedFor.get(path) == k)
+            forget(k);
+        else
+            unknownTo.put(path, k);
     }
 
     private <V> CompletableFuture<V> call(String path,
                                           Function<byte[], CompletableFuture<V>> request,
                                           Supplier<CompletableFuture<byte[]>> identityAuth) {
         Supplier<CompletableFuture<V>> withIdentity = () -> identityAuth.get().thenCompose(request);
-        if (! useKey(path))
-            return withIdentity.get();
         return getKey().thenCompose(k -> {
-            if (k.isEmpty())
+            if (k.isEmpty() || ! useKey(path, k.get()))
                 return withIdentity.get();
             return Futures.asyncExceptionally(
-                    () -> k.get().sign(identity.publicKeyHash, path, crypto.hasher).thenCompose(request),
+                    () -> k.get().sign(identity.publicKeyHash, path, crypto.hasher).thenCompose(request)
+                            .thenApply(res -> {
+                                worked(path, k.get());
+                                return res;
+                            }),
                     t -> {
+                        // nothing was refused, and an identity's signature, slow for SLH-DSA, wouldn't get through either
+                        if (isUnreachable(t))
+                            return Futures.errored(t);
                         if (isUnknownKey(t)) {
                             unknownKey(path, k.get());
-                            forget(k.get());
-                        } else
+                            return withIdentity.get();
+                        }
+                        // a refusal, if the identity is taken where the key wasn't
+                        return withIdentity.get().thenApply(res -> {
                             refuseKey(path);
-                        return withIdentity.get();
+                            return res;
+                        });
                     });
         });
+    }
+
+    private static boolean isUnreachable(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            String text = c.toString();
+            if (RetryStorage.isOffline(c) || text.contains("Network timeout") || text.contains("timed out")
+                    || text.contains("Connection reset") || text.contains("RateLimitException")
+                    || text.contains("TooManyRequestsException"))
+                return true;
+        }
+        return false;
     }
 
     private static boolean isUnknownKey(Throwable t) {

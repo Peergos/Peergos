@@ -1,5 +1,6 @@
 package peergos.server.storage.admin;
 
+import peergos.server.corenode.*;
 import peergos.server.*;
 import peergos.server.crypto.random.*;
 import peergos.server.util.*;
@@ -73,7 +74,7 @@ public class Admin implements InstanceAdmin {
             PublicKeyHash adminIdentity,
             Multihash instanceIdentity,
             byte[] signedTime) {
-        String username = core.getUsername(adminIdentity).join();
+        String username = CurrentIdentity.require(core, adminIdentity);
         if (! adminUsernames.contains(username))
             return Futures.of(Collections.emptyList());
         long time = auth.isAllowedTime(Constants.ADMIN_URL + HttpInstanceAdmin.PENDING, signedTime, 60, ipfs, adminIdentity);
@@ -88,7 +89,7 @@ public class Admin implements InstanceAdmin {
                                                           Multihash instanceIdentity,
                                                           byte[] signedRequest) {
             // check admin key is from an admin
-            String username = core.getUsername(adminIdentity).join();
+            String username = CurrentIdentity.require(core, adminIdentity);
             if (! adminUsernames.contains(username))
                 throw new IllegalStateException("User is not an admin on this instance!");
             quotas.approveSpaceRequest(adminIdentity, instanceIdentity, signedRequest);
@@ -98,7 +99,7 @@ public class Admin implements InstanceAdmin {
     @Override
     public CompletableFuture<Boolean> isAdmin(PublicKeyHash identity, byte[] signedRequest) {
         auth.isAllowed(Constants.ADMIN_URL + HttpInstanceAdmin.IS_ADMIN, signedRequest, 60, ipfs, identity);
-        return core.getUsername(identity).thenApply(adminUsernames::contains);
+        return Futures.of(adminUsernames.contains(CurrentIdentity.require(core, identity)));
     }
 
     /** Each token is an account, so the caller proves it holds an admin's key before anything is
@@ -141,7 +142,7 @@ public class Admin implements InstanceAdmin {
         long time = isRead ?
                 auth.isAllowed(path, params, signedRequest, 60, ipfs, adminIdentity) :
                 TimeLimited.isAllowed(path, params, signedRequest, 60, ipfs, adminIdentity);
-        String username = core.getUsername(adminIdentity).join();
+        String username = CurrentIdentity.require(core, adminIdentity);
         if (! adminUsernames.contains(username))
             throw new IllegalStateException("User is not an admin on this instance!");
         if (lastTime.get() >= time)

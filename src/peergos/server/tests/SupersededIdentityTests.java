@@ -88,7 +88,9 @@ public class SupersededIdentityTests {
         void rewriteOldIdentity(BiFunction<WriterData, ContentAddressedStorage, WriterData> change) throws Exception {
             PublicKeyHash old = oldIdentity.publicKeyHash;
             CommittedWriterData current = WriterData.getWriterData(old, old, service.mutable, service.storage).join();
-            WriterData changed = change.apply(current.props.get(), service.storage);
+            // its blocks too go beneath the check, as the server refuses a replaced identity's writes
+            ContentAddressedStorage uncheckedBlocks = uncheckedStorage(service.storage, Collections.newSetFromMap(new IdentityHashMap<>()));
+            WriterData changed = change.apply(current.props.get(), uncheckedBlocks);
             try {
                 IpfsTransaction.call(old, tid -> changed.commit(old, oldIdentity, current.hash, current.sequence,
                         service.mutable, service.storage, crypto.hasher, tid), service.storage).join();
@@ -96,7 +98,7 @@ public class SupersededIdentityTests {
             } catch (CompletionException expected) {}
             MutablePointers unchecked = unchecked(service.mutable, Collections.newSetFromMap(new IdentityHashMap<>()));
             IpfsTransaction.call(old, tid -> changed.commit(old, oldIdentity, current.hash, current.sequence,
-                    unchecked, service.storage, crypto.hasher, tid), service.storage).join();
+                    unchecked, uncheckedBlocks, crypto.hasher, tid), uncheckedBlocks).join();
         }
     }
 
@@ -159,6 +161,30 @@ public class SupersededIdentityTests {
                 if (inner == null)
                     continue;
                 MutablePointers found = unchecked(inner, seen);
+                if (found != null)
+                    return found;
+            }
+        return null;
+    }
+
+    /** The blocks beneath the server's write check, found among the storage it serves */
+    private static ContentAddressedStorage uncheckedStorage(Object storage, Set<Object> seen) throws Exception {
+        if (storage instanceof WriteFilter) {
+            java.lang.reflect.Field target = WriteFilter.class.getDeclaredField("dht");
+            target.setAccessible(true);
+            return (ContentAddressedStorage) target.get(storage);
+        }
+        if (! seen.add(storage))
+            return null;
+        for (Class<?> c = storage.getClass(); c != null; c = c.getSuperclass())
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (! ContentAddressedStorage.class.isAssignableFrom(f.getType()))
+                    continue;
+                f.setAccessible(true);
+                Object inner = f.get(storage);
+                if (inner == null)
+                    continue;
+                ContentAddressedStorage found = uncheckedStorage(inner, seen);
                 if (found != null)
                     return found;
             }

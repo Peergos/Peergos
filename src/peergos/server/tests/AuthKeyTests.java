@@ -16,6 +16,7 @@ import peergos.shared.user.*;
 import peergos.shared.util.*;
 
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.function.*;
 
 import static peergos.server.tests.PeergosNetworkUtils.*;
@@ -211,8 +212,84 @@ public class AuthKeyTests {
     @SuppressWarnings("unchecked")
     private static Set<String> identityOnlyPaths(UserContext user) throws Exception {
         Object authoriser = authoriser(user);
-        java.lang.reflect.Field f = RequestAuthoriser.class.getDeclaredField("identityOnlyPaths");
+        java.lang.reflect.Field f = RequestAuthoriser.class.getDeclaredField("refusedUntil");
         f.setAccessible(true);
-        return (Set<String>) f.get(authoriser);
+        return ((Map<String, Long>) f.get(authoriser)).keySet();
+    }
+
+    /** A stand in for a server's answer to one path, counting how each request was authed */
+    private static class Path {
+        final String path;
+        final List<String> calls = new ArrayList<>();
+        final Function<Boolean, CompletableFuture<Boolean>> answer;
+
+        Path(String path, Function<Boolean, CompletableFuture<Boolean>> answer) {
+            this.path = path;
+            this.answer = answer;
+        }
+
+        CompletableFuture<Boolean> call(RequestAuthoriser authoriser) {
+            return authoriser.withSignedTime(path, auth -> {
+                boolean keyed = AuthKey.RequestAuth.parse(auth).isPresent();
+                calls.add(keyed ? "key" : "identity");
+                return answer.apply(keyed);
+            });
+        }
+    }
+
+    private static RequestAuthoriser authoriserFor(UserContext user) {
+        return new RequestAuthoriser(user.username, user.signer, network.clear(), crypto);
+    }
+
+    @Test
+    public void aDroppedConnectionDoesntStopKeysForAPath() {
+        RequestAuthoriser authoriser = authoriserFor(signUp());
+        boolean[] down = {true};
+        Path p = new Path("flaky", keyed -> down[0] ?
+                Futures.errored(new java.net.ConnectException("Connection refused")) :
+                Futures.of(true));
+        assertRefused("Connection refused", () -> p.call(authoriser).join());
+        down[0] = false;
+        for (int i = 0; i < 4; i++)
+            Assert.assertTrue(p.call(authoriser).join());
+        // no identity signature for any of it, which for an SLH-DSA identity is slow
+        Assert.assertEquals(List.of("key", "key", "key", "key", "key"), p.calls);
+    }
+
+    @Test
+    public void aServerThatDoesntKnowOurKeysDoesntCostTheHomeOne() {
+        RequestAuthoriser authoriser = authoriserFor(signUp());
+        Path home = new Path("home", keyed -> Futures.of(true));
+        Path other = new Path("other", keyed -> keyed ?
+                Futures.errored(new IllegalStateException(AuthKey.UNKNOWN)) :
+                Futures.of(true));
+        Assert.assertTrue(home.call(authoriser).join());
+        for (int i = 0; i < 3; i++)
+            Assert.assertTrue(other.call(authoriser).join());
+        Assert.assertTrue(home.call(authoriser).join());
+        // tried once with the key, which our home still holds and is still used
+        Assert.assertEquals(List.of("key", "identity", "identity", "identity"), other.calls);
+        Assert.assertEquals(List.of("key", "key"), home.calls);
+    }
+
+    @Test
+    public void onlyARefusalTheIdentityGetsPastMarksAPath() {
+        RequestAuthoriser authoriser = authoriserFor(signUp());
+        Path payments = new Path("payments", keyed -> keyed ?
+                Futures.errored(new IllegalStateException("Quota and payment properties need an identity signature here")) :
+                Futures.of(true));
+        Assert.assertTrue(payments.call(authoriser).join());
+        Assert.assertTrue(payments.call(authoriser).join());
+        Assert.assertEquals(List.of("key", "identity", "identity"), payments.calls);
+
+        // a failure the identity doesn't get past either was no refusal of the key
+        boolean[] broken = {true};
+        Path failing = new Path("failing", keyed -> broken[0] ?
+                Futures.errored(new IllegalStateException("Something else")) :
+                Futures.of(true));
+        assertRefused("Something else", () -> failing.call(authoriser).join());
+        broken[0] = false;
+        Assert.assertTrue(failing.call(authoriser).join());
+        Assert.assertEquals(List.of("key", "identity", "key"), failing.calls);
     }
 }

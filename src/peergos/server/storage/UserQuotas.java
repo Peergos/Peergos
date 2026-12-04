@@ -1,4 +1,5 @@
 package peergos.server.storage;
+import peergos.server.corenode.*;
 import java.time.LocalDateTime;
 import java.util.logging.*;
 
@@ -86,7 +87,7 @@ public class UserQuotas implements QuotaAdmin {
     @Override
     public CompletableFuture<Long> getQuota(PublicKeyHash owner, byte[] signedTime) {
         auth.isAllowedTime(SpaceUsage.QUOTA_PATH, signedTime, 300, dht, owner);
-        String username = core.getUsername(owner).join();
+        String username = CurrentIdentity.require(core, owner);
         return Futures.of(getQuota(username));
     }
 
@@ -213,7 +214,7 @@ public class UserQuotas implements QuotaAdmin {
                                                                      boolean newClientSecret,
                                                                      byte[] signedTime) {
         auth.isAllowedTime(SpaceUsage.PAYMENT_PROPERTIES_PATH, signedTime, 300, dht, owner);
-        String username = core.getUsername(owner).join();
+        String username = CurrentIdentity.require(core, owner);
         return Futures.of(new PaymentProperties(getQuota(username)));
     }
 
