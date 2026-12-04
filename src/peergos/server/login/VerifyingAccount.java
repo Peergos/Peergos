@@ -45,7 +45,7 @@ public class VerifyingAccount implements Account {
     }
 
     private boolean isHome(PublicKeyHash identity) {
-        return Proxy.isHomeServer(core, serverIds, identity);
+        return Proxy.isHomeServer(core, serverIds, identity).join();
     }
 
     @Override

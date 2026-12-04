@@ -967,7 +967,7 @@ public class UserContext {
                                                 .thenCompose(ownedRoot -> {
                                                     WriterData base = new WriterData(newHash, old.generationAlgorithm, old.publicData,
                                                             old.followRequestReceiver, Optional.of(ownedRoot), named, Optional.empty(),
-                                                            old.tree, old.secretLinks, Optional.empty());
+                                                            old.tree, old.secretLinks, Optional.empty(), old.friendLinks);
                                                     return old.getOwnedKeyChamp(oldHash, network.dhtClient, crypto.hasher)
                                                             .thenCompose(champ -> champ.applyToAllMappings(oldHash, base,
                                                                     (nwd, p) -> p.left.equals(newHash) ?
