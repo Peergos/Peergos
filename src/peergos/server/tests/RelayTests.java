@@ -28,6 +28,10 @@ public class RelayTests {
         return SigningKeyPair.random(crypto.random, crypto.signer);
     }
 
+    private static SigningKeyPair identityKey() {
+        return SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa);
+    }
+
     /** A server in the replica, its proof of work done if proven, with the addresses it signed. */
     private static SigningKeyPair server(RoutingReplica replica, boolean proven, String addr, boolean relaying, List<Multihash> relays) {
         SigningKeyPair k = key();
@@ -117,7 +121,7 @@ public class RelayTests {
     }
 
     private static Subject user(RoutingReplica replica, List<Multihash> providers) {
-        IdentityInception inception = IdentityInception.build(key(), providers, key().publicSigningKey, crypto.hasher).join();
+        IdentityInception inception = IdentityInception.build(identityKey(), providers, identityKey().publicSigningKey, crypto.hasher).join();
         Subject s = Subject.identity(inception.identityHash());
         Assert.assertEquals(Outcome.Added, replica.add(s, inception));
         return s;

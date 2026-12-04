@@ -31,8 +31,12 @@ public class IdentityRecoveryTests {
     private static ServerProcesses server;
     private static int port;
 
+    private static boolean slhdsaBefore;
+
     @BeforeClass
     public static void init() {
+        slhdsaBefore = SigningKeyPair.SLHDSA_IDENTITIES;
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
         args = UserTests.buildArgs()
                 .with("useIPFS", "true")
                 .with("async-bootstrap", "true")
@@ -45,6 +49,7 @@ public class IdentityRecoveryTests {
 
     @AfterClass
     public static void cleanup() {
+        SigningKeyPair.SLHDSA_IDENTITIES = slhdsaBefore;
         try { server.localApi.stop(); } catch (Exception e) {}
         try { server.p2pApi.stop(); } catch (Exception e) {}
         try { if (server.ipfs != null) server.ipfs.stop(); } catch (Exception e) {}
@@ -99,7 +104,7 @@ public class IdentityRecoveryTests {
         Multihash elsewhere = ServerKeys.peerId(SigningKeyPair.random(crypto.random, crypto.signer).publicSigningKey);
         Assert.assertTrue("a move here names only this server", failed(() -> routing.move(identity,
                 IdentityMove.build(owner, List.of(elsewhere), counter).join()).join()));
-        SigningKeyPair stranger = SigningKeyPair.random(crypto.random, crypto.signer);
+        SigningKeyPair stranger = SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa);
         Assert.assertTrue("only the current key moves the identity", failed(() -> routing.move(identity,
                 IdentityMove.build(stranger, List.of(here), counter).join()).join()));
     }
@@ -146,7 +151,12 @@ public class IdentityRecoveryTests {
         CommittedWriterData current = WriterData.getWriterData(owner, owner, net.mutable, net.dhtClient).join();
         PointerUpdate cas = new PointerUpdate(current.hash, earlier.hash, PointerUpdate.increment(current.sequence));
         byte[] byThief = thief.signer.secret.signMessage(cas.serialize(), SigningDomain.POINTER).join();
-        Assert.assertFalse("the old identity key no longer signs for the identity", net.mutable.setPointer(owner, owner, byThief).join());
+        // an invalid SLH-DSA signature is an error rather than a refusal
+        Assert.assertTrue("the old identity key no longer signs for the identity",
+                failed(() -> {
+                    if (! net.mutable.setPointer(owner, owner, byThief).join())
+                        throw new IllegalStateException("refused");
+                }));
         byte[] byOwner = recovered.signer.secret.signMessage(cas.serialize(), SigningDomain.POINTER).join();
         Assert.assertTrue("the same update signed by the new key is taken", net.mutable.setPointer(owner, owner, byOwner).join());
     }
