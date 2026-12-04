@@ -41,7 +41,7 @@ public class RoutingSimulationTests {
         for (SimNode n : res) {
             n.configure(Arrays.stream(seeds).filter(s -> s != n).toArray(SimNode[]::new));
             for (int u = 0; u < usersEach; u++)
-                identities.add(n.admit(key()));
+                identities.add(n.admit(identityKey()));
         }
         return res;
     }
@@ -83,7 +83,7 @@ public class RoutingSimulationTests {
                 nodes.stream().allMatch(n -> n.routing.syncPeers().size() >= 4));
 
         SimNode newcomer = net.node(Optional.of(10_000), ServerAddresses.Mode.Compact, Behaviour.HONEST).configure(nodes.get(5));
-        Subject newcomerUser = newcomer.admit(key());
+        Subject newcomerUser = newcomer.admit(identityKey());
         all.add(newcomer.subject);
         all.add(newcomerUser);
         List<SimNode> withNewcomer = new ArrayList<>(nodes);
@@ -131,7 +131,7 @@ public class RoutingSimulationTests {
         List<SimNode> others = nodes.stream().filter(n -> n != home).collect(Collectors.toList());
         List<Subject> users = new ArrayList<>();
         for (int i = 0; i < burst; i++)
-            users.add(home.admit(key()));
+            users.add(home.admit(identityKey()));
         net.work.drain();
         long atOnce = others.stream().mapToLong(n -> held(n, users)).min().getAsLong();
         int bucketMinutes = atOnce >= perDay ? 0 : -1, allMinutes = atOnce == burst ? 0 : -1;
@@ -167,10 +167,10 @@ public class RoutingSimulationTests {
         List<Subject> flood = new ArrayList<>(), honestUsers = new ArrayList<>(), neighbours = new ArrayList<>();
         for (SimNode a : attackers)
             for (int i = 0; i < 250; i++)
-                flood.add(a.admit(key()));
+                flood.add(a.admit(identityKey()));
         for (int i = 0; i < 5; i++) {
-            honestUsers.add(nodes.get(5).admit(key()));
-            neighbours.add(neighbour.admit(key()));
+            honestUsers.add(nodes.get(5).admit(identityKey()));
+            neighbours.add(neighbour.admit(identityKey()));
         }
         List<SimNode> victims = nodes.subList(1, nodes.size()).stream().filter(n -> n != nodes.get(5)).collect(Collectors.toList());
         net.work.drain();
@@ -227,9 +227,9 @@ public class RoutingSimulationTests {
         List<Subject> flood = new ArrayList<>(), users = new ArrayList<>();
         for (SimNode a : relayed)
             for (int i = 0; i < 250; i++)
-                flood.add(a.admit(key()));
+                flood.add(a.admit(identityKey()));
         for (int i = 0; i < 5; i++)
-            users.add(honestRelayed.admit(key()));
+            users.add(honestRelayed.admit(identityKey()));
         net.work.drain();
         int minutes = reachedAll(nodes.subList(1, nodes.size()), users) ? 0 : -1;
         for (int minute = 1; minute <= 9 && minutes < 0; minute++) {
@@ -275,7 +275,7 @@ public class RoutingSimulationTests {
         settle(net, nodes);
         for (SimNode n : nodes)
             for (int i = 0; i < 2; i++)
-                users.add(n.admit(key()));
+                users.add(n.admit(identityKey()));
         net.step(10 * MINUTE);
 
         SimNode victim = net.node(Optional.of(700), ServerAddresses.Mode.Archival, Behaviour.HONEST).configure(sybils.get(0), nodes.get(3));
@@ -301,7 +301,7 @@ public class RoutingSimulationTests {
         settle(net, nodes);
         List<Subject> users = new ArrayList<>();
         for (SimNode n : nodes)
-            users.add(n.admit(key()));
+            users.add(n.admit(identityKey()));
         net.step(10 * MINUTE);
 
         SimNode light = net.node(Optional.empty(), ServerAddresses.Mode.Light, Behaviour.HONEST).configure(hostile, nodes.get(2));
@@ -328,7 +328,7 @@ public class RoutingSimulationTests {
         Net net = new Net(6, 10_000);
         List<SimNode> nodes = honest(net, 6, 0);
         settle(net, nodes);
-        SigningKeyPair owner = key();
+        SigningKeyPair owner = identityKey();
         SimNode home = nodes.get(1);
         Subject s = home.admit(owner);
         net.step(10 * MINUTE);
@@ -354,7 +354,7 @@ public class RoutingSimulationTests {
         List<SimNode> nodes = honest(net, 4, 0);
         settle(net, nodes);
         SimNode victim = nodes.get(1), home = nodes.get(2);
-        SigningKeyPair owner = key();
+        SigningKeyPair owner = identityKey();
         Subject s = home.admit(owner);
         home.replica.add(s, IdentityMove.build(owner, List.of(home.id), 5).join());
         net.step(10 * MINUTE);
@@ -404,8 +404,8 @@ public class RoutingSimulationTests {
 
         List<IdentityInception> spam = new ArrayList<>();
         for (int i = 0; i < 2_000; i++) {
-            SigningKeyPair id = key();
-            spam.add(IdentityInception.build(id, List.of(home.id), key().publicSigningKey, crypto.hasher).join()
+            SigningKeyPair id = identityKey();
+            spam.add(IdentityInception.build(id, List.of(home.id), identityKey().publicSigningKey, crypto.hasher).join()
                     .withAdmission(Admission.build(id.publicSigningKey, new byte[]{9}, home.key.secretSigningKey).join()));
         }
         t = System.currentTimeMillis();
@@ -419,8 +419,8 @@ public class RoutingSimulationTests {
 
         List<IdentityInception> unknownAdmitters = new ArrayList<>();
         for (int i = 0; i < 500; i++) {
-            SigningKeyPair id = key(), madeUp = key();
-            unknownAdmitters.add(IdentityInception.build(id, List.of(ServerKeys.peerId(madeUp.publicSigningKey)), key().publicSigningKey, crypto.hasher).join()
+            SigningKeyPair id = identityKey(), madeUp = key();
+            unknownAdmitters.add(IdentityInception.build(id, List.of(ServerKeys.peerId(madeUp.publicSigningKey)), identityKey().publicSigningKey, crypto.hasher).join()
                     .withAdmission(Admission.build(id.publicSigningKey, new byte[]{9}, madeUp.secretSigningKey).join()));
         }
         Multihash third = ServerKeys.peerId(key().publicSigningKey);
@@ -439,7 +439,7 @@ public class RoutingSimulationTests {
         SimNode compact = net.node(Optional.of(2), ServerAddresses.Mode.Compact, Behaviour.HONEST);
         provider.configure(compact);
         compact.configure(provider);
-        Subject user = provider.admit(key());
+        Subject user = provider.admit(identityKey());
         settle(net, List.of(provider, compact));
         net.step(10 * MINUTE);
         Assert.assertTrue(compact.holds(user));

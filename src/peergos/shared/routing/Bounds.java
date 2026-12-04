@@ -2,6 +2,7 @@ package peergos.shared.routing;
 
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.asymmetric.*;
+import peergos.shared.crypto.asymmetric.slhdsa.*;
 import peergos.shared.io.ipfs.*;
 
 import java.util.*;
@@ -23,13 +24,17 @@ public class Bounds {
     /** The cbor framing of what sits beside a record's body: its signature, and a proof or an admission. */
     private static final int MAX_FRAMING_BYTES = 64;
 
-    /** Writers may use other key types, which the routing log doesn't take until every full node knows their sizes. */
-    private static final PublicSigningKey.Type[] ROUTING_KEY_TYPES = {PublicSigningKey.Type.Ed25519};
+    /** Ed25519 is broken, so identities sign with SLH-DSA alone. Servers keep Ed25519, as their peerids are, until
+     *  post-quantum peerids are defined.
+     */
+    public static final PublicSigningKey.Type IDENTITY_KEY_TYPE = PublicSigningKey.Type.SlhdsaSha2_128f;
+    public static final PublicSigningKey.Type SERVER_KEY_TYPE = PublicSigningKey.Type.Ed25519;
 
     /** Every key and signature has the one size its type gives it, so neither can carry anything else. */
     public static int serializedKeyBytes(PublicSigningKey.Type type) {
         switch (type) {
             case Ed25519:
+            case SlhdsaSha2_128f:
                 return 36;
             default:
                 throw new IllegalStateException("No key size for " + type);
@@ -40,21 +45,22 @@ public class Bounds {
         switch (type) {
             case Ed25519:
                 return 64;
+            case SlhdsaSha2_128f:
+                return Slhdsa.SIGNATURE_BYTES;
             default:
                 throw new IllegalStateException("No signature size for " + type);
         }
     }
 
-    /** An admission is signed by a server key the record doesn't carry, so its signature may be any type's. */
+    /** An admission is signed by the admitting server's key. */
     public static int maxSignatureBytes() {
-        int max = 0;
-        for (PublicSigningKey.Type t : ROUTING_KEY_TYPES)
-            max = Math.max(max, signatureBytes(t));
-        return max;
+        return signatureBytes(SERVER_KEY_TYPE);
     }
 
-    public static void checkKey(PublicSigningKey key) {
-        if (key.serialize().length != serializedKeyBytes(key.type()))
+    public static void checkKey(PublicSigningKey key, PublicSigningKey.Type type) {
+        if (key.type() != type)
+            throw new IllegalStateException("A " + key.type() + " key where " + type + " is required");
+        if (key.serialize().length != serializedKeyBytes(type))
             throw new IllegalStateException("Wrong key size");
     }
 

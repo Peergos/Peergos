@@ -98,7 +98,8 @@ public class LegacyImport {
     }
 
     /** The PKI's own rules for a chain: each claim signed by its owner for this username, each owner signing
-     *  over the next, and one provider, on the last claim. Owner keys must be inline in their hashes.
+     *  over the next, and one provider, on the last claim. Owner keys must be inline in their hashes, and the last
+     *  must be SLH-DSA.
      */
     public static Optional<LegacyIdentity> validate(String username, List<UserPublicKeyLink> chain, ContentAddressedStorage keys) {
         try {
@@ -108,6 +109,9 @@ public class LegacyImport {
                 return Optional.empty();
             UserPublicKeyLink last = chain.get(chain.size() - 1);
             PublicSigningKey current = PublicSigningKey.fromCbor(CborObject.fromByteArray(last.owner.getHash()));
+            // an account still on an Ed25519 identity didn't migrate before the PKI's end, and the log takes none
+            if (current.type() != Bounds.IDENTITY_KEY_TYPE)
+                return Optional.empty();
             List<PublicKeyHash> owners = chain.stream().map(l -> l.owner).collect(Collectors.toList());
             return Optional.of(new LegacyIdentity(username, owners, current, last.claim.storageProviders));
         } catch (Exception e) {

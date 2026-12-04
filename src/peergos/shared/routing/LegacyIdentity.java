@@ -9,8 +9,9 @@ import java.util.*;
 import java.util.stream.*;
 
 /** An identity from the PKI's final state (remove-pki §4.1): its chain of owner keys, each signed over by the one
- *  before, with no commitments, and the providers its last claim names. It is named by its first owner, and
- *  every later owner resolves to it. Its last owner writes the first commitment, as an inception for that key.
+ *  before, with no commitments, and the providers its last claim names. It is named by its last owner, the SLH-DSA
+ *  key its account migrated to, and every earlier owner resolves to it. That key writes the first commitment, as an
+ *  inception for itself.
  */
 public final class LegacyIdentity implements Cborable {
     public final String username;
@@ -30,7 +31,7 @@ public final class LegacyIdentity implements Cborable {
     }
 
     public PublicKeyHash identity() {
-        return owners.get(0);
+        return owners.get(owners.size() - 1);
     }
 
     @Override

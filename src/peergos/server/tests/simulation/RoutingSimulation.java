@@ -27,6 +27,10 @@ public class RoutingSimulation {
         return SigningKeyPair.random(crypto.random, crypto.signer);
     }
 
+    static SigningKeyPair identityKey() {
+        return SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa);
+    }
+
     /** Runs submitted tasks only when drained, in order, on the caller's thread. */
     static class Queue extends AbstractExecutorService {
         final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
@@ -262,7 +266,7 @@ public class RoutingSimulation {
 
         /** An identity whose home server this is, admitted by it. */
         Subject admit(SigningKeyPair identity) {
-            IdentityInception inc = IdentityInception.build(identity, List.of(id), key().publicSigningKey, crypto.hasher).join()
+            IdentityInception inc = IdentityInception.build(identity, List.of(id), identityKey().publicSigningKey, crypto.hasher).join()
                     .withAdmission(Admission.build(identity.publicSigningKey, GOOD_PROOF, key.secretSigningKey).join());
             Subject s = Subject.identity(inc.identityHash());
             replica.add(s, inc);

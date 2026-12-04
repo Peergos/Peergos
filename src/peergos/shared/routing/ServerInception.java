@@ -68,6 +68,11 @@ public class ServerInception extends SignedRecord implements Establishment {
     }
 
     @Override
+    protected PublicSigningKey.Type keyType() {
+        return Bounds.SERVER_KEY_TYPE;
+    }
+
+    @Override
     protected List<? extends Cborable> keys() {
         return Collections.singletonList(server);
     }

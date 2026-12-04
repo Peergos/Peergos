@@ -1,6 +1,7 @@
 package peergos.server.tests;
 
 import org.junit.*;
+import peergos.shared.crypto.*;
 import peergos.server.*;
 import peergos.server.routing.*;
 import peergos.server.sql.*;
@@ -24,6 +25,19 @@ import static peergos.server.tests.UserTests.deleteFiles;
 /** A pki node and a server, both running the routing log, over nabu's libp2p http. */
 public class RoutingDaemonTests {
     private static final Crypto crypto = Main.initCrypto();
+
+    private static boolean slhdsaBefore;
+
+    @BeforeClass
+    public static void slhdsaIdentities() {
+        slhdsaBefore = SigningKeyPair.SLHDSA_IDENTITIES;
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+    }
+
+    @AfterClass
+    public static void restoreIdentities() {
+        SigningKeyPair.SLHDSA_IDENTITIES = slhdsaBefore;
+    }
 
     private static JdbcRoutingStore store(Args a) {
         Args withDefault = a.setIfAbsent(RoutingService.ARG_ROUTING_SQL_FILE.name, RoutingService.ARG_ROUTING_SQL_FILE.defaultValue.get());
@@ -211,7 +225,7 @@ public class RoutingDaemonTests {
             Multihash nodeId = node.localApi.storage.id().get().bareMultihash();
 
             JdbcRoutingStore nodeStore = store(nodeArgs), pkiStore = store(pkiArgs);
-            Assert.assertTrue("the peergos user is imported as legacy", nodeStore.getLegacy(Subject.identity(peergosId)).isPresent());
+            Assert.assertTrue("the peergos user, still on Ed25519, isn't imported", nodeStore.getLegacy(Subject.identity(peergosId)).isEmpty());
             waitFor("the server learns the pki's records", () -> ! nodeStore.get(Subject.server(pkiNodeId)).isEmpty(), 60_000);
             waitFor("the pki learns the server's records", () -> ! pkiStore.get(Subject.server(nodeId)).isEmpty(), 180_000);
         } finally {

@@ -25,6 +25,10 @@ public class IdentityKeysTests {
         return SigningKeyPair.random(crypto.random, crypto.signer);
     }
 
+    private static SigningKeyPair identityKey() {
+        return SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa);
+    }
+
     /** A home server whose records answer can be switched to failing, as when it refuses with a 429. */
     private static class Home {
         final AtomicInteger asked = new AtomicInteger();
@@ -45,7 +49,7 @@ public class IdentityKeysTests {
 
     @Test
     public void aRefusingHomeServerNeverMakesTheKeyFromBeforeARotationCount() {
-        SigningKeyPair k0 = key(), k1 = key(), k2 = key();
+        SigningKeyPair k0 = identityKey(), k1 = identityKey(), k2 = identityKey();
         Multihash server = ServerKeys.peerId(key().publicSigningKey);
         IdentityInception inc = IdentityInception.build(k0, List.of(server), k1.publicSigningKey, crypto.hasher).join();
         IdentityRotation rot = IdentityRotation.build(k0.publicSigningKey, k1, List.of(server), k2.publicSigningKey, crypto.hasher).join();
