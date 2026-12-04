@@ -224,7 +224,7 @@ public class UserContext {
                                         Futures.of(ctx)))
                 // moving to hybrid writers: the home first, then the rest from a fresh login, which reaches the
                 // new home through the link the old one holds until our entry point names it
-                .thenCompose(ctx -> ctx.hasEd25519Home().thenCompose(legacy -> legacy ?
+                .thenCompose(ctx -> ctx.startsHybridWriterMove().thenCompose(legacy -> legacy ?
                         Futures.asyncExceptionally(() -> ctx.switchHomeToHybridWriter(progressCallback), t -> {
                                     LOG.log(Level.WARNING, "Couldn't move our home to a hybrid writer", t);
                                     return Futures.of(false);
@@ -539,6 +539,22 @@ public class UserContext {
             this.holder = holder;
             this.holderSigner = holderSigner;
         }
+    }
+
+    /** Whether to start moving to hybrid writers: only once our home server is new enough to take an SLH-DSA
+     *  identity, as for a rotation, so that one comes first and our new writers name the new identity. A move already
+     *  started is finished regardless.
+     */
+    private CompletableFuture<Boolean> startsHybridWriterMove() {
+        return hasEd25519Home().thenCompose(ed25519 -> {
+            if (! ed25519)
+                return Futures.of(false);
+            return authoriser.homeAcceptsAuthKeys().thenApply(newEnough -> {
+                if (! newEnough)
+                    LOG.info("Not moving " + username + " to hybrid writers, as our home server can't take an SLH-DSA identity's signatures");
+                return newEnough;
+            });
+        });
     }
 
     /** Move our home directory's writing space to a new hybrid writer: the first step of moving to hybrid writers, so
