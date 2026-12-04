@@ -135,6 +135,14 @@ public class RequestAuthoriser {
         }
     }
 
+    /** All our keys were revoked, this session's included, so the next request registers another */
+    public synchronized void revoked() {
+        key = null;
+        settled = null;
+        unknownTo.clear();
+        workedFor.clear();
+    }
+
     private synchronized void settle(CompletableFuture<Optional<AuthKey>> registration, Optional<AuthKey> k) {
         if (key == registration)
             settled = k;

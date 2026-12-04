@@ -195,6 +195,20 @@ public class AuthKeyTests {
                 () -> network.spaceUsage.getQuota(user.signer.publicKeyHash, sign(replacement, user, SpaceUsage.QUOTA_PATH)).join());
     }
 
+    @Test
+    public void aPasswordChangeRevokesOurKeyToo() throws Exception {
+        String password = generatePassword();
+        UserContext user = ensureSignedUp(generateUsername(random), password, network.clear(), crypto);
+        UserContext changed = user.changePassword(password, generatePassword(), UserTests::noMfa).join();
+
+        // each path would otherwise be refused once, as never having taken the revoked key
+        Assert.assertTrue(changed.getSpaceUsage(false).join() > 0);
+        Assert.assertTrue(changed.getQuota().join() > 0);
+        AuthKey key = currentKey(changed);
+        network.spaceUsage.getQuota(changed.signer.publicKeyHash, sign(key, changed, SpaceUsage.QUOTA_PATH)).join();
+        Assert.assertTrue(identityOnlyPaths(changed).isEmpty());
+    }
+
     private static Object authoriser(UserContext user) throws Exception {
         java.lang.reflect.Field f = UserContext.class.getDeclaredField("authoriser");
         f.setAccessible(true);

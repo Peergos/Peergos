@@ -3110,7 +3110,10 @@ public class UserContext {
                 () -> new TimeLimitedClient.SignedRequest(Account.REVOKE_AUTH_KEYS_PATH, System.currentTimeMillis())
                         .sign(context.signer.secret)
                         .thenCompose(signed -> context.network.account.revokeAuthKeys(context.username, signed))
-                        .thenApply(done -> context),
+                        .thenApply(done -> {
+                            context.authoriser.revoked();
+                            return context;
+                        }),
                 t -> {
                     LOG.log(Level.INFO, "Couldn't revoke auth keys: " + t.getMessage());
                     return Futures.of(context);
