@@ -2,6 +2,7 @@ package peergos.shared.routing;
 
 import peergos.shared.*;
 import peergos.shared.cbor.*;
+import peergos.shared.login.mfa.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.*;
@@ -22,6 +23,14 @@ public interface IdentityRouting {
 
     /** The inception, with the recovery keypair wrapped by the recovery key and a first recovery copy. */
     CompletableFuture<Boolean> commit(IdentityInception inception, RecoveryCopy.WrappedKey wrapped, RecoveryCopy copy);
+
+    /** Commits a legacy Ed25519 identity to the SLH-DSA key a migration inception names, once the user's login data
+     *  key and second factor check on the server the legacy identity names, as Ed25519 alone no longer proves who
+     *  the user is.
+     *
+     * @return a second factor to answer and resend the migration with, or nothing once it is taken
+     */
+    CompletableFuture<Optional<MultiFactorAuthRequest>> migrate(Migration migration);
 
     /** @param signedCopy a RecoveryCopy signed by the identity's current key */
     CompletableFuture<Boolean> addRecoveryCopy(PublicKeyHash identity, byte[] signedCopy);
@@ -72,6 +81,11 @@ public interface IdentityRouting {
 
         @Override
         public CompletableFuture<Boolean> addRecoveryCopy(PublicKeyHash identity, byte[] signedCopy) {
+            return notRunning();
+        }
+
+        @Override
+        public CompletableFuture<Optional<MultiFactorAuthRequest>> migrate(Migration migration) {
             return notRunning();
         }
 
@@ -147,6 +161,68 @@ public interface IdentityRouting {
                     m.getOptional("s", c -> Multihash.decode(((CborObject.CborByteArray) c).value)),
                     m.getOptional("k", PublicBoxingKey::fromCbor));
         }
+    }
+
+    /** A migration inception, with what a commit carries, and the login the server checks before admitting it. */
+    class Migration implements Cborable {
+        public final IdentityInception inception;
+        public final RecoveryCopy.WrappedKey wrapped;
+        public final RecoveryCopy copy;
+        public final String username;
+        public final PublicSigningKey loginKey;
+        /** The time, signed by the login key, as a login signs it. */
+        public final byte[] auth;
+        public final Optional<MultiFactorAuthResponse> mfa;
+
+        public Migration(IdentityInception inception,
+                         RecoveryCopy.WrappedKey wrapped,
+                         RecoveryCopy copy,
+                         String username,
+                         PublicSigningKey loginKey,
+                         byte[] auth,
+                         Optional<MultiFactorAuthResponse> mfa) {
+            this.inception = inception;
+            this.wrapped = wrapped;
+            this.copy = copy;
+            this.username = username;
+            this.loginKey = loginKey;
+            this.auth = auth;
+            this.mfa = mfa;
+        }
+
+        public Migration withAuth(byte[] auth, MultiFactorAuthResponse mfa) {
+            return new Migration(inception, wrapped, copy, username, loginKey, auth, Optional.of(mfa));
+        }
+
+        @Override
+        public CborObject toCbor() {
+            SortedMap<String, Cborable> m = new TreeMap<>();
+            m.put("r", inception);
+            m.put("w", wrapped);
+            m.put("c", copy);
+            m.put("u", new CborObject.CborString(username));
+            m.put("k", loginKey);
+            m.put("a", new CborObject.CborByteArray(auth));
+            mfa.ifPresent(f -> m.put("f", f));
+            return CborObject.CborMap.build(m);
+        }
+
+        public static Migration fromCbor(Cborable cbor) {
+            CborObject.CborMap m = RoutingCbor.map(cbor, "IdentityRouting.Migration");
+            return new Migration(IdentityInception.fromCbor(m.get("r")),
+                    RecoveryCopy.WrappedKey.fromCbor(m.get("w")),
+                    RecoveryCopy.fromCbor(m.get("c")),
+                    m.getString("u"),
+                    PublicSigningKey.fromCbor(m.get("k")),
+                    m.getByteArray("a"),
+                    m.getOptional("f", MultiFactorAuthResponse::fromCbor));
+        }
+    }
+
+    static CborObject.CborMap secondFactor(Optional<MultiFactorAuthRequest> req) {
+        SortedMap<String, Cborable> m = new TreeMap<>();
+        req.ifPresent(r -> m.put("f", r));
+        return CborObject.CborMap.build(m);
     }
 
     /** What the next key signs to fetch the recovery data, bound to the identity and the time against replay. */
@@ -226,6 +302,13 @@ public interface IdentityRouting {
         public CompletableFuture<Boolean> commit(IdentityInception inception, RecoveryCopy.WrappedKey wrapped, RecoveryCopy copy) {
             return poster.post(Constants.IDENTITY_ROUTING_URL + "commit", recovery(inception, wrapped, copy).serialize(), false)
                     .thenApply(HTTP::bool);
+        }
+
+        @Override
+        public CompletableFuture<Optional<MultiFactorAuthRequest>> migrate(Migration migration) {
+            return poster.post(Constants.IDENTITY_ROUTING_URL + "migrate", migration.serialize(), false)
+                    .thenApply(res -> ((CborObject.CborMap) CborObject.fromByteArray(res))
+                            .getOptional("f", MultiFactorAuthRequest::fromCbor));
         }
 
         @Override
