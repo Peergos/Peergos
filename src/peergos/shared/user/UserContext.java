@@ -3160,7 +3160,7 @@ public class UserContext {
                                     return getLoginData(username, existingLogin.getUser().publicSigningKey, existingLoginSecret,
                                             existingLogin.getRoot(), mfa, false, false, network)
                                             .thenApply(p -> p.right).thenCompose(entry -> {
-                                        UserStaticData updatedEntry = new UserStaticData(entry.entries, updatedLogin.getRoot(), entry.identity, entry.boxer);
+                                        UserStaticData updatedEntry = new UserStaticData(entry, updatedLogin.getRoot());
                                         // need to commit new login algorithm too in the same call
                                         return WriterData.getWriterData(signer.publicKeyHash, signer.publicKeyHash, network.mutable, network.dhtClient).thenCompose(cwd -> {
                                             WriterData newIdBlock = cwd.props.get().withAlgorithm(newAlgorithm);
