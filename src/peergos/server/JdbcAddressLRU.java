@@ -21,7 +21,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.*;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -33,11 +33,11 @@ public class JdbcAddressLRU implements AddressBook {
     // Milliseconds, so the LRU can order peers used within the same second; sorts with older second-resolution rows
     private static final String NOW = "strftime('%Y-%m-%d %H:%M:%f', 'now')";
     private static final String SET = "INSERT OR REPLACE INTO addressbook (peerid, addresses, lastaccess) VALUES(?, ?, " + NOW + ")";
-    private static final String GET = "SELECT addresses, lastaccess < datetime('now', '-1 hour') AS stale FROM addressbook WHERE peerid = ?;";
+    private static final String GET_ALL = "SELECT peerid, addresses FROM addressbook;";
     private static final String TOUCH = "UPDATE addressbook SET lastaccess=" + NOW + " WHERE peerid = ?;";
     private static final String COUNT = "SELECT COUNT(*) FROM addressbook;";
-    private static final String DELETE = "DELETE FROM addressbook WHERE peerid IN " +
-            "(SELECT peerid FROM addressbook ORDER BY lastaccess ASC LIMIT ?);";
+    private static final String OLDEST = "SELECT peerid FROM addressbook ORDER BY lastaccess ASC LIMIT ?;";
+    private static final String DELETE = "DELETE FROM addressbook WHERE peerid = ?;";
 
     /** A peer legitimately announces a handful of addresses. The LRU bounds how many peers we hold,
      *  but a peer we keep serving is touched on every read and never evicted, so without this its
@@ -53,13 +53,19 @@ public class JdbcAddressLRU implements AddressBook {
     private Supplier<Connection> conn;
     private final int maxSize;
     private final Supplier<Long> time;
-    /** Mirrors the table, as the DHT reads ~20 peers' addresses per request it serves. */
+    /** The whole table, loaded at startup. Netty calls into the address book from its event loop, where waiting on
+     *  the db, which a stuck write holds, stalls every connection on that loop, so reads never touch the db. */
     private final LRUCache<PeerId, Cached> cache;
     /** Peers read (getAddrs) since lastaccess was last written for them. Reads only write lastaccess hourly, but DHT
      *  churn can turn the whole book over in minutes, so these are touched in one batch before evicting. */
     private final LRUCache<PeerId, Boolean> readSinceTouch;
+    /** All db writes run here, with a peer's queued writes coalesced. */
+    private final ThreadPoolExecutor writer;
+    private final ConcurrentHashMap<PeerId, PendingWrite> pending = new ConcurrentHashMap<>();
 
     private record Cached(Map<Multiaddr, Long> addrs, long lastTouched) {}
+
+    private record PendingWrite(Map<Multiaddr, Long> addrs, boolean newPeer) {}
 
     public JdbcAddressLRU(int maxSize, Supplier<Connection> conn, SqlSupplier commands) {
         this(maxSize, conn, commands, System::currentTimeMillis);
@@ -69,9 +75,18 @@ public class JdbcAddressLRU implements AddressBook {
         this.maxSize = maxSize;
         this.conn = conn;
         this.time = time;
-        this.cache = new LRUCache<>(maxSize + 1);
+        // room for peers whose write was dropped, so the cache never evicts one the table still holds
+        this.cache = new LRUCache<>(2 * maxSize + 1);
         this.readSinceTouch = new LRUCache<>(maxSize + 1);
+        // a cache, so when the db can't keep up we drop writes rather than queue without bound
+        this.writer = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(maxSize),
+                r -> {
+                    Thread t = new Thread(r, "address-book-writer");
+                    t.setDaemon(true);
+                    return t;
+                }, new ThreadPoolExecutor.AbortPolicy());
         init(commands);
+        loadAll();
     }
 
     private Connection getConnection() {
@@ -96,6 +111,27 @@ public class JdbcAddressLRU implements AddressBook {
                     "CREATE INDEX IF NOT EXISTS addressbooklru_index ON addressbook (lastaccess);", conn);
         } catch (Exception e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    private void loadAll() {
+        long now = time.get();
+        try (Connection conn = getConnection();
+             PreparedStatement all = conn.prepareStatement(GET_ALL)) {
+            ResultSet rs = all.executeQuery();
+            while (rs.next()) {
+                try {
+                    PeerId peer = PeerId.fromBase58(rs.getString("peerid"));
+                    Map<Multiaddr, Long> addrs = parseAddresses(rs.getString("addresses"), now);
+                    prune(addrs);
+                    cache.put(peer, new Cached(Map.copyOf(addrs), now));
+                } catch (Exception e) {
+                    LOG.log(Level.WARNING, "Skipping unreadable address book row: " + e.getMessage());
+                }
+            }
+        } catch (SQLException sqe) {
+            LOG.log(Level.WARNING, sqe.getMessage(), sqe);
+            throw new RuntimeException(sqe);
         }
     }
 
@@ -134,21 +170,16 @@ public class JdbcAddressLRU implements AddressBook {
         synchronized (cache) {
             cached = cache.get(peerId);
         }
-        if (cached != null) {
-            if (cached.lastTouched < now - REFRESH_MILLIS) {
-                touch(peerId);
-                synchronized (cache) {
-                    cache.put(peerId, new Cached(cached.addrs, now));
-                }
+        if (cached == null)
+            return new HashMap<>();
+        if (cached.lastTouched < now - REFRESH_MILLIS) {
+            submit(() -> touch(peerId));
+            synchronized (cache) {
+                cache.put(peerId, new Cached(cached.addrs, now));
             }
-            Map<Multiaddr, Long> addrs = new HashMap<>(cached.addrs);
-            prune(addrs);
-            return addrs;
         }
-        Map<Multiaddr, Long> addrs = readAddrsFromDb(peerId);
-        synchronized (cache) {
-            cache.put(peerId, new Cached(Map.copyOf(addrs), now));
-        }
+        Map<Multiaddr, Long> addrs = new HashMap<>(cached.addrs);
+        prune(addrs);
         return addrs;
     }
 
@@ -165,32 +196,6 @@ public class JdbcAddressLRU implements AddressBook {
             touch.executeUpdate();
         } catch (SQLException sqe) {
             LOG.log(Level.WARNING, sqe.getMessage(), sqe);
-        }
-    }
-
-    private Map<Multiaddr, Long> readAddrsFromDb(@NotNull PeerId peerId) {
-        String id = peerId.toBase58();
-        try (Connection conn = getConnection();
-             PreparedStatement present = conn.prepareStatement(GET);
-             PreparedStatement touch = conn.prepareStatement(TOUCH)) {
-            conn.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
-            present.setString(1, id);
-            ResultSet rs = present.executeQuery();
-            if (rs.next()) {
-                // The DHT reads addresses for ~20 peers per request it serves, so a write per read
-                // makes every DHT query cost ~20 fsync'd transactions. Hourly recency is plenty for the LRU.
-                if (rs.getBoolean("stale")) {
-                    touch.setString(1, id);
-                    touch.executeUpdate();
-                }
-                Map<Multiaddr, Long> addrs = parseAddresses(rs.getString("addresses"), time.get());
-                prune(addrs);
-                return addrs;
-            } else
-                return Collections.emptyMap();
-        } catch (SQLException sqe) {
-            LOG.log(Level.WARNING, sqe.getMessage(), sqe);
-            throw new RuntimeException(sqe);
         }
     }
 
@@ -248,10 +253,12 @@ public class JdbcAddressLRU implements AddressBook {
         }
         try (Connection conn = getConnection();
              PreparedStatement touch = conn.prepareStatement(TOUCH);
+             PreparedStatement oldest = conn.prepareStatement(OLDEST);
              PreparedStatement delete = conn.prepareStatement(DELETE)) {
             conn.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
             boolean autoCommit = conn.getAutoCommit();
             conn.setAutoCommit(false);
+            List<PeerId> removed = new ArrayList<>();
             try {
                 for (String id : recent) {
                     touch.setString(1, id);
@@ -259,8 +266,22 @@ public class JdbcAddressLRU implements AddressBook {
                 }
                 if (! recent.isEmpty())
                     touch.executeBatch();
-                delete.setInt(1, toRemove);
-                delete.executeUpdate();
+                oldest.setInt(1, toRemove);
+                ResultSet rs = oldest.executeQuery();
+                List<String> ids = new ArrayList<>();
+                while (rs.next())
+                    ids.add(rs.getString("peerid"));
+                for (String id : ids) {
+                    PeerId peer = PeerId.fromBase58(id);
+                    // a queued write would put it straight back
+                    if (pending.containsKey(peer))
+                        continue;
+                    delete.setString(1, id);
+                    delete.addBatch();
+                    removed.add(peer);
+                }
+                if (! removed.isEmpty())
+                    delete.executeBatch();
                 conn.commit();
             } catch (SQLException e) {
                 conn.rollback();
@@ -269,7 +290,7 @@ public class JdbcAddressLRU implements AddressBook {
                 conn.setAutoCommit(autoCommit);
             }
             synchronized (cache) {
-                cache.clear();
+                removed.forEach(cache::remove);
             }
         } catch (SQLException sqe) {
             LOG.log(Level.WARNING, sqe.getMessage(), sqe);
@@ -294,6 +315,52 @@ public class JdbcAddressLRU implements AddressBook {
 
     private void writeAddrs(@NotNull PeerId peerId, Map<Multiaddr, Long> addrs, boolean newPeer) {
         prune(addrs);
+        Map<Multiaddr, Long> copy = Map.copyOf(addrs);
+        synchronized (cache) {
+            cache.put(peerId, new Cached(copy, time.get()));
+        }
+        boolean[] queue = {false};
+        pending.compute(peerId, (k, old) -> {
+            queue[0] = old == null;
+            return new PendingWrite(copy, newPeer || (old != null && old.newPeer));
+        });
+        if (queue[0] && ! submit(() -> flush(peerId)))
+            pending.remove(peerId);
+    }
+
+    private boolean submit(Runnable task) {
+        if (isClosed)
+            return false;
+        try {
+            writer.execute(() -> {
+                try {
+                    task.run();
+                } catch (Throwable t) {
+                    LOG.log(Level.WARNING, t.getMessage(), t);
+                }
+            });
+            return true;
+        } catch (RejectedExecutionException e) {
+            return false;
+        }
+    }
+
+    private void flush(PeerId peerId) {
+        PendingWrite write = pending.remove(peerId);
+        if (write != null)
+            persist(peerId, write.addrs, write.newPeer);
+    }
+
+    /** Waits for the writes queued so far to reach the db. */
+    public void awaitWrites() {
+        try {
+            writer.submit(() -> {}).get();
+        } catch (InterruptedException | ExecutionException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private void persist(@NotNull PeerId peerId, Map<Multiaddr, Long> addrs, boolean newPeer) {
         try (Connection conn = getConnection();
              PreparedStatement insert = conn.prepareStatement(SET)) {
             conn.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
@@ -303,9 +370,6 @@ public class JdbcAddressLRU implements AddressBook {
                     .map(e -> e.getKey().toString() + TIME_SEPARATOR + e.getValue())
                     .collect(Collectors.joining(",")));
             insert.executeUpdate();
-            synchronized (cache) {
-                cache.put(peerId, new Cached(Map.copyOf(addrs), time.get()));
-            }
             if (newPeer) {
                 int size = size();
                 if (size > maxSize) {
@@ -322,6 +386,7 @@ public class JdbcAddressLRU implements AddressBook {
             return;
 
         isClosed = true;
+        writer.shutdown();
     }
 
     public static JdbcAddressLRU buildSqlite(int maxSize, String db) {
