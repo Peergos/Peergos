@@ -34,6 +34,7 @@ public class JdbcAccount implements LoginCache {
     private static final String CREATE = "INSERT INTO login (username, entry, reader) VALUES(?, ?, ?)";
     private static final String REMOVE = "DELETE FROM login WHERE username=?;";
     private static final String UPDATE = "UPDATE login SET entry=?, reader=? WHERE username = ?";
+    private static final String UPDATE_IF = "UPDATE login SET entry=?, reader=? WHERE username = ? AND entry = ?";
     private static final String GET_LOGIN = "SELECT * FROM login WHERE username = ? AND reader = ? LIMIT 1;";
     private static final String GET = "SELECT * FROM login WHERE username = ? LIMIT 1;";
     private static final String CREATE_PENDING = "INSERT INTO pendinglogin (username, entry, reader, writer, target, created) VALUES(?, ?, ?, ?, ?, ?)";
@@ -140,7 +141,19 @@ public class JdbcAccount implements LoginCache {
 
     public CompletableFuture<Boolean> setLoginData(LoginData login) {
         boolean written;
-        if (hasEntry(login.username)) {
+        if (login.expected.isPresent()) {
+            try (Connection conn = getConnection();
+                 PreparedStatement update = conn.prepareStatement(UPDATE_IF)) {
+                update.setString(1, new String(Base64.getEncoder().encode(login.entryPoints.serialize())));
+                update.setString(2, new String(Base64.getEncoder().encode(login.authorisedReader.serialize())));
+                update.setString(3, login.username);
+                update.setString(4, new String(Base64.getEncoder().encode(login.expected.get().serialize())));
+                written = update.executeUpdate() > 0;
+            } catch (SQLException sqe) {
+                LOG.log(Level.WARNING, sqe.getMessage(), sqe);
+                throw new RuntimeException(sqe);
+            }
+        } else if (hasEntry(login.username)) {
             try (Connection conn = getConnection();
                  PreparedStatement insert = conn.prepareStatement(UPDATE)) {
                 conn.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
