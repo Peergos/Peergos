@@ -1059,8 +1059,10 @@ public class Main extends Builder {
             Optional<String> publicHostname = tlsHostname.isPresent() ? tlsHostname : a.getOptionalArg("public-domain");
             Origin origin = new Origin(publicHostname.map(host -> (isLanIP(host) ? "http://" : "https://") + host).orElse("http://localhost:" + webPort));
             String rpId = publicHostname.orElse("localhost");
-            JdbcAccount rawAccount = new JdbcAccount(getDBConnector(a, "account-sql-file", dbConnectionPool), sqlCommands, origin, rpId);
-            AuthKeyStore authKeys = new AuthKeyStore(getDBConnector(a, "account-sql-file", dbConnectionPool), sqlCommands);
+            // one sqlite connection per file, a second one gets SQLITE_BUSY whenever the other writes
+            Supplier<Connection> accountDb = getDBConnector(a, "account-sql-file", dbConnectionPool);
+            JdbcAccount rawAccount = new JdbcAccount(accountDb, sqlCommands, origin, rpId);
+            AuthKeyStore authKeys = new AuthKeyStore(accountDb, sqlCommands);
             TimeLimitedAuth timeLimitedAuth = new TimeLimitedAuth(authKeys, hasher);
             Account account = new AccountWithStorage(localStorageForLinks, localPointers, rawAccount);
             AccountProxy accountProxy = new HttpAccount(p2pHttpProxy, pkiServerNodeId);
