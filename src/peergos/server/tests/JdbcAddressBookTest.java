@@ -6,6 +6,11 @@ import org.junit.Assert;
 import org.junit.Test;
 import peergos.server.JdbcAddressLRU;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
 import java.util.HashMap;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -19,12 +24,14 @@ public class JdbcAddressBookTest {
         Multiaddr addr = new Multiaddr("/ip4/127.0.0.0/tcp/8000");
         HashMap<PeerId, Multiaddr> ram = new HashMap<>();
         for (int i=0; i < 10; i++) {
+            lru.awaitWrites();
             Assert.assertEquals(i, lru.size());
             PeerId peer = PeerId.random();
             lru.setAddrs(peer, 0, addr);
             ram.put(peer, addr);
         }
         lru.setAddrs(PeerId.random(), 0, addr);
+        lru.awaitWrites();
         Assert.assertEquals(8, lru.size());
     }
 
@@ -39,6 +46,7 @@ public class JdbcAddressBookTest {
         for (int i = 0; i < 50; i++) {
             Thread.sleep(2);
             lru.setAddrs(PeerId.random(), 0, addr);
+            lru.awaitWrites();
             Assert.assertEquals("evicted after " + i + " new peers", Set.of(addr),
                     lru.getAddrs(inUse).join().stream().collect(Collectors.toSet()));
         }
@@ -115,6 +123,63 @@ public class JdbcAddressBookTest {
         Assert.assertEquals("a mix of legacy and timestamped entries still loads",
                 Set.of(addr1, addr2),
                 JdbcAddressLRU.parseAddresses(addr1 + "|500," + addr2, now).keySet());
+    }
+
+    /** Netty calls the address book from its event loop, so a db locked by another connection mustn't stall it. */
+    @Test(timeout = 10_000)
+    public void lockedDbDoesNotBlockCallers() throws Exception {
+        Path db = Files.createTempFile("address-book", ".sqlite");
+        try {
+            JdbcAddressLRU lru = JdbcAddressLRU.buildSqlite(10, db.toString());
+            PeerId peer = PeerId.random();
+            Multiaddr addr1 = new Multiaddr("/ip4/8.1.1.1/tcp/4001");
+            Multiaddr addr2 = new Multiaddr("/ip4/8.2.2.2/tcp/4001");
+            try (Connection other = DriverManager.getConnection("jdbc:sqlite:" + db);
+                 Statement lock = other.createStatement()) {
+                lock.execute("PRAGMA busy_timeout=0;");
+                lock.execute("BEGIN EXCLUSIVE;");
+                long start = System.currentTimeMillis();
+                lru.addAddrs(peer, 0, addr1);
+                lru.addAddrs(peer, 0, addr2);
+                lru.setAddrs(PeerId.random(), 0, addr1);
+                Assert.assertEquals(Set.of(addr1, addr2), Set.copyOf(lru.getAddrs(peer).join()));
+                long took = System.currentTimeMillis() - start;
+                Assert.assertTrue("took " + took + "ms with the db locked", took < 1_000);
+                lock.execute("ROLLBACK;");
+            }
+            lru.awaitWrites();
+            lru.close();
+
+            JdbcAddressLRU reopened = JdbcAddressLRU.buildSqlite(10, db.toString());
+            Assert.assertEquals("writes queued while locked land once it's released",
+                    Set.of(addr1, addr2), Set.copyOf(reopened.getAddrs(peer).join()));
+            reopened.close();
+        } finally {
+            Files.deleteIfExists(db);
+            Files.deleteIfExists(Path.of(db + "-wal"));
+            Files.deleteIfExists(Path.of(db + "-shm"));
+        }
+    }
+
+    @Test
+    public void reloadsFromDb() throws Exception {
+        Path db = Files.createTempFile("address-book", ".sqlite");
+        try {
+            JdbcAddressLRU lru = JdbcAddressLRU.buildSqlite(10, db.toString());
+            PeerId peer = PeerId.random();
+            Multiaddr addr = new Multiaddr("/ip4/8.1.1.1/tcp/4001");
+            lru.addAddrs(peer, 0, addr);
+            lru.awaitWrites();
+            lru.close();
+
+            JdbcAddressLRU reopened = JdbcAddressLRU.buildSqlite(10, db.toString());
+            Assert.assertEquals(Set.of(addr), Set.copyOf(reopened.getAddrs(peer).join()));
+            reopened.close();
+        } finally {
+            Files.deleteIfExists(db);
+            Files.deleteIfExists(Path.of(db + "-wal"));
+            Files.deleteIfExists(Path.of(db + "-shm"));
+        }
     }
 
     @Test
