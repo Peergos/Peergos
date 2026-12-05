@@ -616,11 +616,13 @@ public abstract class UserTests {
                         context.network, context.crypto, () -> false, l -> {}).join();
 
         byte[] data = randomData(4 * Chunk.LEGACY_SIZE);
+        // held mid flight until we've done some reads, else a fast machine finishes the upload first
+        BlockingReader blocking = new BlockingReader(AsyncReader.build(data), Chunk.LEGACY_SIZE);
         ExecutorService pool = Executors.newFixedThreadPool(2);
         CompletableFuture<Boolean> firstDone = new CompletableFuture<>();
         pool.submit(() -> {
             try {
-                context.getUserRoot().join().uploadFileJS("big.bin", AsyncReader.build(data), 0, data.length,
+                context.getUserRoot().join().uploadFileJS("big.bin", blocking, 0, data.length,
                         false, context.mirrorBatId(), network, crypto, l -> {}, txns, f -> Futures.of(true)).join();
                 firstDone.complete(true);
             } catch (Throwable t) {
@@ -641,6 +643,8 @@ public abstract class UserTests {
             FileWrapper existing = context.getByPath(PathUtil.get(username, "subdir", "existing.bin")).join().get();
             Serialize.readFully(existing.getInputStream(network, crypto, x -> {}).join(), existingData.length).join();
             reads++;
+            if (reads == 5)
+                blocking.unblock();
             if (reads == 3 && ! startedSecond) {
                 startedSecond = true;
                 byte[] secondData = randomData(1024);

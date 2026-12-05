@@ -51,6 +51,7 @@ public class JdbcAddressLRU implements AddressBook {
 
     private volatile boolean isClosed;
     private Supplier<Connection> conn;
+    private Runnable closeDb = () -> {};
     private final int maxSize;
     private final Supplier<Long> time;
     /** The whole table, loaded at startup. Netty calls into the address book from its event loop, where waiting on
@@ -387,6 +388,12 @@ public class JdbcAddressLRU implements AddressBook {
 
         isClosed = true;
         writer.shutdown();
+        try {
+            writer.awaitTermination(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        closeDb.run();
     }
 
     public static JdbcAddressLRU buildSqlite(int maxSize, String db) {
@@ -402,8 +409,16 @@ public class JdbcAddressLRU implements AddressBook {
                 s.execute("PRAGMA synchronous=NORMAL;");
             }
             // We need a connection that ignores close
-            Connection instance = new Sqlite.UncloseableConnection(file);
-            return new JdbcAddressLRU(maxSize, () -> instance, new SqliteCommands(), time);
+            Sqlite.UncloseableConnection instance = new Sqlite.UncloseableConnection(file);
+            JdbcAddressLRU lru = new JdbcAddressLRU(maxSize, () -> instance, new SqliteCommands(), time);
+            lru.closeDb = () -> {
+                try {
+                    instance.closeTarget();
+                } catch (SQLException e) {
+                    LOG.log(Level.WARNING, e.getMessage(), e);
+                }
+            };
+            return lru;
         } catch (SQLException e) {
             throw new RuntimeException(e);
         }
