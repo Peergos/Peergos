@@ -502,6 +502,180 @@ public class IdentityRotationTests {
                 crypto.hasher, Arrays.asList("peergos"), false);
     }
 
+    private static NetworkAccess withCore(CoreNode core) {
+        return NetworkAccess.buildBuffered(service.storage, service.bats, core, service.account,
+                service.mutable, 0, service.social, service.controller, service.usage, service.serverMessages,
+                crypto.hasher, Arrays.asList("peergos"), false);
+    }
+
+    private static byte[] algorithm(PublicKeyHash identity) {
+        return WriterData.getWriterData(identity, identity, network.mutable, network.dhtClient)
+                .join().props.get().generationAlgorithm.get().serialize();
+    }
+
+    private static void assertLoginRefused(String username, String password) {
+        try {
+            signIn(username, password, true);
+            Assert.fail("Logged in with a password that was changed");
+        } catch (Exception expected) {}
+    }
+
+    /** A session open since before the upgrade changes our password while another device replaces our identity, after
+     *  the new identity copied the old one's data and before the chain names it */
+    @Test
+    public void aPasswordChangeFromAnOpenSessionDuringARotationIsKept() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword(), newPassword = generatePassword();
+        UserContext open = ensureSignedUp(username, password, network.clear(), crypto);
+        byte[] data = upload(open, "a.bin");
+        PublicKeyHash old = open.signer.publicKeyHash;
+
+        java.util.concurrent.atomic.AtomicBoolean changed = new java.util.concurrent.atomic.AtomicBoolean();
+        CoreNode changing = proxy(CoreNode.class, service.coreNode, (m, a) -> {
+            if (m.getName().equals("updateChain") && changed.compareAndSet(false, true))
+                open.changePassword(password, newPassword, UserTests::noMfa).join();
+            return Optional.empty();
+        });
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+        UserContext.signIn(username, password, UserTests::noMfa, withCore(changing), crypto).join();
+        Assert.assertTrue(changed.get());
+        PublicKeyHash rotated = chainTail(username);
+        Assert.assertNotEquals(old, rotated);
+        // the rotating session gave the new identity the changed password's login algorithm
+        Assert.assertArrayEquals(algorithm(old), algorithm(rotated));
+
+        UserContext after = signIn(username, newPassword, true);
+        Assert.assertEquals(rotated, after.signer.publicKeyHash);
+        Assert.assertFalse(after.needsIdentityRotation());
+        assertWorks(after, PathUtil.get(username, "a.bin"), data);
+        assertLoginRefused(username, password);
+    }
+
+    /** The same, with the rotating device stopped just after its chain update, which leaves the new identity with the
+     *  login algorithm of neither password: a login finds the changed password's in the previous identity's data */
+    @Test
+    public void anAccountLeftWithTheOldLoginAlgorithmLogsIn() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword(), newPassword = generatePassword();
+        UserContext open = ensureSignedUp(username, password, network.clear(), crypto);
+        byte[] data = upload(open, "a.bin");
+        PublicKeyHash old = open.signer.publicKeyHash;
+
+        java.util.concurrent.atomic.AtomicBoolean changed = new java.util.concurrent.atomic.AtomicBoolean();
+        CoreNode stopping = proxy(CoreNode.class, service.coreNode, (m, a) -> {
+            if (! m.getName().equals("updateChain") || ! changed.compareAndSet(false, true))
+                return Optional.empty();
+            open.changePassword(password, newPassword, UserTests::noMfa).join();
+            try {
+                ((CompletableFuture<?>) m.invoke(service.coreNode, a)).join();
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+            return Optional.of(Futures.errored(new IllegalStateException("Stopped after the chain update")));
+        });
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+        UserContext.signIn(username, password, UserTests::noMfa, withCore(stopping), crypto).join();
+        PublicKeyHash rotated = chainTail(username);
+        Assert.assertNotEquals(old, rotated);
+        Assert.assertFalse(Arrays.equals(algorithm(old), algorithm(rotated)));
+
+        UserContext after = signIn(username, newPassword, true);
+        Assert.assertEquals(rotated, after.signer.publicKeyHash);
+        Assert.assertFalse(after.needsIdentityRotation());
+        Assert.assertArrayEquals(algorithm(old), algorithm(rotated));
+        assertWorks(after, PathUtil.get(username, "a.bin"), data);
+        // and from now on without looking at the previous identity
+        assertWorks(signIn(username, newPassword, true), PathUtil.get(username, "a.bin"), data);
+        assertLoginRefused(username, password);
+    }
+
+    /** Another device upgrading an old boxing key read our entry points before this one stored the identity it is
+     *  replacing ours with, and writes after: its write is refused, rather than erasing the new identity */
+    @Test
+    public void aBoxingKeyUpgradeDoesntEraseARotatingIdentity() throws Exception {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword();
+        byte[] data = upload(ensureSignedUp(username, password, network.clear(), crypto), "a.bin");
+        PublicKeyHash old = chainTail(username);
+
+        java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicReference<Boolean> boxerWritten = new java.util.concurrent.atomic.AtomicReference<>();
+        Account holding = proxy(Account.class, service.account, (m, a) -> {
+            if (! m.getName().equals("setLoginData") || ! armed.compareAndSet(true, false))
+                return Optional.empty();
+            // the other device stores its new identity first, and writes ours once it has
+            java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
+            Account rotating = proxy(Account.class, service.account, (m2, a2) -> {
+                if (! m2.getName().equals("setLoginData") || writes.incrementAndGet() != 2)
+                    return Optional.empty();
+                try {
+                    Object stored = ((CompletableFuture<?>) m2.invoke(service.account, a2)).join();
+                    boxerWritten.set((Boolean) ((CompletableFuture<?>) m.invoke(service.account, a)).join());
+                    return Optional.of(Futures.of(stored));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            SigningKeyPair.SLHDSA_IDENTITIES = true;
+            UserContext.signIn(username, password, UserTests::noMfa, withAccount(rotating), crypto).join();
+            return Optional.of(Futures.of(boxerWritten.get()));
+        });
+        UserContext upgrading = UserContext.signIn(username, password, UserTests::noMfa, withAccount(holding), crypto).join();
+        java.lang.reflect.Field boxer = UserContext.class.getDeclaredField("boxer");
+        boxer.setAccessible(true);
+        boxer.set(upgrading, BoxingKeyPair.randomCurve25519(crypto.random, crypto.boxer));
+        armed.set(true);
+        Assert.assertFalse(upgrading.ensurePostQuantum(password, UserTests::noMfa, x -> {}).join());
+        Assert.assertEquals(Boolean.FALSE, boxerWritten.get());
+
+        UserContext after = signIn(username, password, true);
+        Assert.assertNotEquals(old, after.signer.publicKeyHash);
+        Assert.assertEquals(after.signer.publicKeyHash, chainTail(username));
+        Assert.assertEquals(PublicSigningKey.Type.SlhdsaSha2_128f, identityType(after));
+        assertWorks(after, PathUtil.get(username, "a.bin"), data);
+    }
+
+    /** An older client's login write, which isn't conditional, lands just after we stored our new identity: we stop
+     *  before our chain names it, and the next login replaces our identity with another */
+    @Test
+    public void anUnconditionalLoginWriteStopsARotationBeforeItsChainUpdate() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword();
+        UserContext older = ensureSignedUp(username, password, network.clear(), crypto);
+        byte[] data = upload(older, "a.bin");
+        PublicKeyHash old = older.signer.publicKeyHash;
+        SecretGenerationAlgorithm algorithm = WriterData.getWriterData(old, old, network.mutable, network.dhtClient)
+                .join().props.get().generationAlgorithm.get();
+        UserWithRoot credentials = UserUtil.generateUser(username, password, crypto, algorithm).join();
+        UserStaticData read = network.account.getLoginData(username, credentials.getUser().publicSigningKey,
+                        TimeLimitedClient.signNow(credentials.getUser().secretSigningKey).join(),
+                        Optional.empty(), Optional.empty(), false, false, false).join().resp.a();
+
+        java.util.concurrent.atomic.AtomicInteger writes = new java.util.concurrent.atomic.AtomicInteger();
+        Account overwriting = proxy(Account.class, service.account, (m, a) -> {
+            if (! m.getName().equals("setLoginData") || writes.incrementAndGet() != 2)
+                return Optional.empty();
+            try {
+                Object stored = ((CompletableFuture<?>) m.invoke(service.account, a)).join();
+                Assert.assertTrue(service.account.setLoginData(new LoginData(username, read,
+                        credentials.getUser().publicSigningKey, Optional.empty()), older.signer, false).join());
+                return Optional.of(Futures.of(stored));
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+        UserContext.signIn(username, password, UserTests::noMfa, withAccount(overwriting), crypto).join();
+        Assert.assertEquals(old, chainTail(username));
+
+        UserContext after = signIn(username, password, true);
+        Assert.assertNotEquals(old, after.signer.publicKeyHash);
+        Assert.assertEquals(after.signer.publicKeyHash, chainTail(username));
+        Assert.assertEquals(PublicSigningKey.Type.SlhdsaSha2_128f, identityType(after));
+        Assert.assertFalse(after.needsIdentityRotation());
+        assertWorks(after, PathUtil.get(username, "a.bin"), data);
+    }
+
     /** The target, except for the calls the override answers */
     @SuppressWarnings("unchecked")
     private static <T> T proxy(Class<T> type, T target, java.util.function.BiFunction<java.lang.reflect.Method, Object[], Optional<Object>> override) {
