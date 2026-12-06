@@ -21,11 +21,15 @@ import java.util.concurrent.CompletableFuture;
 
 public class JavaMlkem implements Mlkem {
 
-    private static FIPS203 fips203 = MimicloneFIPS203.create(ParameterSet.ML_KEM_1024);
+    // one for the whole JVM, and its hashes keep state between calls, so only one thread at a time may use it
+    private static final FIPS203 fips203 = MimicloneFIPS203.create(ParameterSet.ML_KEM_1024);
 
     @Override
     public CompletableFuture<MlkemKeyPair> generateKeyPair() {
-        KeyPair keyPair = fips203.generateKeyPair();
+        KeyPair keyPair;
+        synchronized (fips203) {
+            keyPair = fips203.generateKeyPair();
+        }
         MlkemPublicKey publicKey = new MlkemPublicKey(keyPair.getEncapsulationKey().getBytes(), this);
         MlkemSecretKey secretKey = new MlkemSecretKey(keyPair.getDecapsulationKey().getBytes(), this);
         return Futures.of(new MlkemKeyPair(publicKey, secretKey));
@@ -34,7 +38,10 @@ public class JavaMlkem implements Mlkem {
     @Override
     public CompletableFuture<Encapsulation> encapsulate(byte[] publicKeyBytes) {
         EncapsulationKey publicKey = MLKEMEncapsulationKey.create(publicKeyBytes);
-        peergos.server.crypto.asymmetric.mlkem.fips203.encaps.Encapsulation encapsulated = fips203.encapsulate(publicKey);
+        peergos.server.crypto.asymmetric.mlkem.fips203.encaps.Encapsulation encapsulated;
+        synchronized (fips203) {
+            encapsulated = fips203.encapsulate(publicKey);
+        }
         return Futures.of(new Encapsulation(encapsulated.getSharedSecretKey().getBytes(), encapsulated.getCipherText().getBytes()));
     }
 
@@ -47,6 +54,8 @@ public class JavaMlkem implements Mlkem {
     public CompletableFuture<byte[]> decapsulate(byte[] cipherTextBytes, byte[] secretKeyBytes) {
         CipherText cipherText = MLKEMCipherText.create(cipherTextBytes);
         DecapsulationKey secretKey = MLKEMDecapsulationKey.create(secretKeyBytes);
-        return Futures.of(fips203.decapsulate(secretKey, cipherText).getBytes());
+        synchronized (fips203) {
+            return Futures.of(fips203.decapsulate(secretKey, cipherText).getBytes());
+        }
     }
 }
