@@ -13,15 +13,26 @@ public class LoginData implements Cborable {
     public final UserStaticData entryPoints;
     public final PublicSigningKey authorisedReader;
     public final Optional<Pair<OpLog.BlockWrite, OpLog.PointerWrite>> identityUpdate;
+    /** Only write if these are the entry points stored, so two devices can't both start an identity rotation */
+    public final Optional<UserStaticData> expected;
+
+    public LoginData(String username,
+                     UserStaticData entryPoints,
+                     PublicSigningKey authorisedReader,
+                     Optional<Pair<OpLog.BlockWrite, OpLog.PointerWrite>> identityUpdate,
+                     Optional<UserStaticData> expected) {
+        this.username = username;
+        this.entryPoints = entryPoints;
+        this.authorisedReader = authorisedReader;
+        this.identityUpdate = identityUpdate;
+        this.expected = expected;
+    }
 
     public LoginData(String username,
                      UserStaticData entryPoints,
                      PublicSigningKey authorisedReader,
                      Optional<Pair<OpLog.BlockWrite, OpLog.PointerWrite>> identityUpdate) {
-        this.username = username;
-        this.entryPoints = entryPoints;
-        this.authorisedReader = authorisedReader;
-        this.identityUpdate = identityUpdate;
+        this(username, entryPoints, authorisedReader, identityUpdate, Optional.empty());
     }
 
     @Override
@@ -34,6 +45,7 @@ public class LoginData implements Cborable {
             state.put("b", p.left);
             state.put("p", p.right);
         });
+        expected.ifPresent(e -> state.put("x", e));
         return CborObject.CborMap.build(state);
     }
 
@@ -47,6 +59,7 @@ public class LoginData implements Cborable {
         Optional<Pair<OpLog.BlockWrite, OpLog.PointerWrite>> identityUpdate = m.containsKey("b") && m.containsKey("p") ?
                 Optional.of(new Pair<>(m.get("b", OpLog.BlockWrite::fromCbor), m.get("p", OpLog.PointerWrite::fromCbor))) :
                 Optional.empty();
-        return new LoginData(username, entry, authorisedReader, identityUpdate);
+        Optional<UserStaticData> expected = m.getOptional("x", UserStaticData::fromCbor);
+        return new LoginData(username, entry, authorisedReader, identityUpdate, expected);
     }
 }

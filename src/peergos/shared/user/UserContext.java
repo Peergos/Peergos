@@ -658,7 +658,11 @@ public class UserContext {
                                 SecretGenerationAlgorithm.withNewSalt(alg, crypto.random).withoutBoxerOrIdentity(),
                                 LocalDate.now().plusMonths(2), mfa, ownedSigners)) :
                         rotateIdentityChecked(password, mfa, p -> {}, ownedSigners)
-                                .thenCompose(done -> signIn(username, password, mfa, network, crypto)));
+                                .thenCompose(done -> {
+                                    if (! done)
+                                        throw new IllegalStateException("Our home server can't make a login write conditional");
+                                    return signIn(username, password, mfa, network, crypto);
+                                }));
     }
 
     private CompletableFuture<Set<PublicKeyHash>> uncoveredOwnedKeys(Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
@@ -705,15 +709,13 @@ public class UserContext {
                 .thenCompose(credentials -> {
                     SymmetricKey loginRoot = credentials.getRoot();
                     PublicSigningKey loginPub = credentials.getUser().publicSigningKey;
-                    return getLoginData(username, loginPub, credentials.getUser().secretSigningKey, loginRoot, mfa, false, false, network)
-                            .thenCompose(login -> {
-                                UserStaticData.EntryPoints current = login.right;
-                                if (current.previousIdentity.isPresent())
-                                    return Futures.of(current);
-                                UserStaticData.EntryPoints started = current.rotatingTo(SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa));
-                                return setEntryPoints(started, loginRoot, loginPub, signer).thenApply(x -> started);
-                            })
-                            .thenCompose(entries -> {
+                    SecretSigningKey loginSecret = credentials.getUser().secretSigningKey;
+                    return getLoginData(username, loginPub, loginSecret, loginRoot, mfa, false, false, network)
+                            .thenCompose(login -> startRotation(login, loginRoot, loginPub, loginSecret, mfa))
+                            .thenCompose(started -> {
+                                if (started.isEmpty())
+                                    return Futures.of(false);
+                                UserStaticData.EntryPoints entries = started.get();
                                 SigningPrivateKeyAndPublicHash oldId = withHash(entries.previousIdentity.get());
                                 SigningPrivateKeyAndPublicHash newId = withHash(entries.identity.get());
                                 return network.coreNode.getChain(username).thenCompose(chain -> {
@@ -734,6 +736,45 @@ public class UserContext {
                                 });
                             });
                 });
+    }
+
+    /** Store a new identity beside ours, or take the one another device stored first. Two devices starting at once
+     *  would otherwise each store their own, and one could put a key in our chain that the other's write erased.
+     *
+     * @return empty if our home server can't make the write conditional, so we mustn't start
+     */
+    private CompletableFuture<Optional<UserStaticData.EntryPoints>> startRotation(Pair<UserStaticData, UserStaticData.EntryPoints> login,
+                                                                                  SymmetricKey loginRoot,
+                                                                                  PublicSigningKey loginPub,
+                                                                                  SecretSigningKey loginSecret,
+                                                                                  Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa) {
+        UserStaticData.EntryPoints current = login.right;
+        if (current.previousIdentity.isPresent())
+            return Futures.of(Optional.of(current));
+        return homeChecksLoginWrites(login.left, loginPub).thenCompose(checks -> {
+            if (! checks) {
+                LOG.info("Not replacing the identity of " + username + ", as our home server can't make a login write conditional");
+                return Futures.of(Optional.empty());
+            }
+            UserStaticData.EntryPoints started = current.rotatingTo(SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa));
+            LoginData write = new LoginData(username, new UserStaticData(started, loginRoot), loginPub, Optional.empty(), Optional.of(login.left));
+            return network.account.setLoginData(write, signer, false).thenCompose(set -> set ?
+                    Futures.of(Optional.of(started)) :
+                    getLoginData(username, loginPub, loginSecret, loginRoot, mfa, false, false, network).thenApply(again -> {
+                        if (again.right.previousIdentity.isEmpty())
+                            throw new IllegalStateException("Our entry points changed as we started replacing our identity");
+                        return Optional.of(again.right);
+                    }));
+        });
+    }
+
+    /** Whether our home server refuses a login write whose condition doesn't hold. An older one ignores the condition
+     *  and rewrites the entry points it holds.
+     */
+    private CompletableFuture<Boolean> homeChecksLoginWrites(UserStaticData stored, PublicSigningKey loginPub) {
+        UserStaticData never = new UserStaticData(Collections.emptyList(), SymmetricKey.random(), Optional.empty(), Optional.empty());
+        LoginData probe = new LoginData(username, stored, loginPub, Optional.empty(), Optional.of(never));
+        return network.account.setLoginData(probe, signer, false).thenApply(written -> ! written);
     }
 
     private static SigningPrivateKeyAndPublicHash withHash(SigningKeyPair pair) {
@@ -3160,7 +3201,7 @@ public class UserContext {
                                     return getLoginData(username, existingLogin.getUser().publicSigningKey, existingLoginSecret,
                                             existingLogin.getRoot(), mfa, false, false, network)
                                             .thenApply(p -> p.right).thenCompose(entry -> {
-                                        UserStaticData updatedEntry = new UserStaticData(entry.entries, updatedLogin.getRoot(), entry.identity, entry.boxer);
+                                        UserStaticData updatedEntry = new UserStaticData(entry, updatedLogin.getRoot());
                                         // need to commit new login algorithm too in the same call
                                         return WriterData.getWriterData(signer.publicKeyHash, signer.publicKeyHash, network.mutable, network.dhtClient).thenCompose(cwd -> {
                                             WriterData newIdBlock = cwd.props.get().withAlgorithm(newAlgorithm);
