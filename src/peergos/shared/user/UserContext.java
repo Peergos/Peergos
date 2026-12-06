@@ -70,6 +70,7 @@ public class UserContext {
     private final SymmetricKey rootKey;
     // set at login, from our entry points
     private Optional<SigningKeyPair> previousIdentity = Optional.empty();
+    private boolean identityRotationFailed = false;
     private boolean legacyAccount;
 
     private final WriteSynchronizer writeSynchronizer;
@@ -217,6 +218,7 @@ public class UserContext {
                 .thenCompose(ctx -> ! ctx.needsIdentityRotation() ? Futures.of(ctx) :
                         Futures.asyncExceptionally(() -> ctx.rotateIdentity(password, mfa, progressCallback), t -> {
                                     LOG.log(Level.WARNING, "Couldn't replace our identity, which the next login retries", t);
+                                    ctx.identityRotationFailed = true;
                                     return Futures.of(false);
                                 })
                                 .thenCompose(rotated -> rotated ?
@@ -224,7 +226,9 @@ public class UserContext {
                                         Futures.of(ctx)))
                 // moving to hybrid writers: the home first, then the rest from a fresh login, which reaches the
                 // new home through the link the old one holds until our entry point names it
-                .thenCompose(ctx -> ctx.startsHybridWriterMove().thenCompose(legacy -> legacy ?
+                // not from an identity whose replacement stopped part way: the chain may name the new one already, whose
+                // WriterData wouldn't get what we wrote under the old one
+                .thenCompose(ctx -> ctx.identityRotationFailed ? Futures.of(ctx) : ctx.startsHybridWriterMove().thenCompose(legacy -> legacy ?
                         Futures.asyncExceptionally(() -> ctx.switchHomeToHybridWriter(progressCallback), t -> {
                                     LOG.log(Level.WARNING, "Couldn't move our home to a hybrid writer", t);
                                     return Futures.of(false);
