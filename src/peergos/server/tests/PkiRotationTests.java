@@ -171,6 +171,46 @@ public class PkiRotationTests {
         PkiRotation.requireNotPartRotated(args, pki.withSigner(newPki));
     }
 
+    /** The keyfile swap is four renames, and a rerun finishes one that stopped at any of them */
+    @Test
+    public void aKeyfileSwapStoppedPartWayIsFinished() throws Exception {
+        Path dir = Files.createTempDirectory("pki-swap");
+        Args a = args.with(Main.PEERGOS_PATH, dir.toString());
+        Path secret = a.fromPeergosDir("pki.secret.key.path"), pub = a.fromPeergosDir("pki.public.key.path");
+        Path newSecret = suffixed(secret, PkiRotation.NEW_SUFFIX), newPub = suffixed(pub, PkiRotation.NEW_SUFFIX);
+        Files.copy(args.fromPeergosDir("pki.secret.key.path"), secret);
+        Files.copy(args.fromPeergosDir("pki.public.key.path"), pub);
+        PublicSigningKey next = PkiRotation.newKey(a, crypto).publicSigningKey;
+        byte[] secretBefore = Files.readAllBytes(secret), pubBefore = Files.readAllBytes(pub);
+        byte[] secretAfter = Files.readAllBytes(newSecret), pubAfter = Files.readAllBytes(newPub);
+
+        Assert.assertFalse("new keyfiles alone aren't a swap", PkiRotation.swapStarted(a));
+
+        // stopped after the old secret keyfile was moved aside, after the new one took its place, and after the old
+        // public keyfile was moved aside
+        for (int i = 0; i < 3; i++) {
+            for (Path f : List.of(secret, pub, newSecret, newPub))
+                Files.deleteIfExists(f);
+            Files.write(secret, secretBefore);
+            Files.write(pub, pubBefore);
+            Files.write(newSecret, secretAfter);
+            Files.write(newPub, pubAfter);
+            Files.delete(secret);
+            if (i >= 1)
+                Files.move(newSecret, secret);
+            if (i >= 2)
+                Files.delete(pub);
+            Assert.assertTrue("state " + i, PkiRotation.swapStarted(a));
+            PkiRotation.useNewKeyfiles(a);
+            Assert.assertFalse("state " + i, PkiRotation.swapStarted(a));
+            Assert.assertEquals("state " + i, next, PkiRotation.currentKey(a, crypto).publicSigningKey);
+        }
+    }
+
+    private static Path suffixed(Path p, String suffix) {
+        return p.resolveSibling(p.getFileName() + suffix);
+    }
+
     /** As for a peergos user that isn't legacy */
     @Test
     public void anIdentityWithANamedKeyIsReplacedGivenItsSigner() {

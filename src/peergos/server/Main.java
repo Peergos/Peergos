@@ -476,6 +476,12 @@ public class Main extends Builder {
                         throw new IllegalStateException("pki-rotate is interactive: run it from a terminal");
                     Crypto crypto = initCrypto();
                     PublicSigningKey.addProvider(PublicSigningKey.Type.Ed25519, crypto.signer);
+                    if (PkiRotation.swapStarted(args)) {
+                        // the rotation itself was done
+                        PkiRotation.useNewKeyfiles(args);
+                        System.out.println("Done: the keyfiles of a rotation that had finished are now in place. Restart the pki server.");
+                        System.exit(0);
+                    }
                     // checks the keyfile password before anything else
                     PkiRotation.currentKey(args, crypto);
                     String peergosPassword = new String(console.readPassword("Password of the peergos user: "));

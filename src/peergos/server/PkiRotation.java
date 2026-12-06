@@ -103,16 +103,31 @@ public class PkiRotation {
                     + "Run pki-rotate again to finish it before starting the pki server.");
     }
 
-    /** The server starts on the new key from now on; the old one is kept beside it */
+    /** The server starts on the new key from now on; the old one is kept beside it. Each keyfile is two renames, so
+     *  one that stopped part way is finished by calling this again.
+     */
     public static void useNewKeyfiles(Args a) {
         try {
             for (Path p : List.of(a.fromPeergosDir("pki.secret.key.path"), a.fromPeergosDir("pki.public.key.path"))) {
-                Files.move(p, withSuffix(p, OLD_SUFFIX), StandardCopyOption.REPLACE_EXISTING);
-                Files.move(withSuffix(p, NEW_SUFFIX), p);
+                Path next = withSuffix(p, NEW_SUFFIX);
+                if (! Files.exists(next))
+                    continue;
+                if (Files.exists(p))
+                    Files.move(p, withSuffix(p, OLD_SUFFIX), StandardCopyOption.REPLACE_EXISTING);
+                Files.move(next, p);
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /** Whether the keyfiles were being swapped, which is the last thing a rotation does, when it stopped: the secret
+     *  keyfile goes first, so it is missing, or new already while the public one isn't
+     */
+    public static boolean swapStarted(Args a) {
+        Path secret = a.fromPeergosDir("pki.secret.key.path"), pub = a.fromPeergosDir("pki.public.key.path");
+        boolean newSecret = Files.exists(withSuffix(secret, NEW_SUFFIX)), newPublic = Files.exists(withSuffix(pub, NEW_SUFFIX));
+        return (! Files.exists(secret) && newSecret) || (! newSecret && newPublic);
     }
 
     /**
