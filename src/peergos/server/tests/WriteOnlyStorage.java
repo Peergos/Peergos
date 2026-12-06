@@ -104,7 +104,8 @@ public class WriteOnlyStorage implements DeletableContentAddressedStorage {
 
     @Override
     public CompletableFuture<Optional<CborObject>> get(List<Multihash> peerIds, PublicKeyHash owner, Cid hash, String auth, boolean persistBlock) {
-        throw new IllegalStateException("Not implemented!");
+        // no block data is kept
+        return Futures.of(Optional.empty());
     }
 
     @Override
