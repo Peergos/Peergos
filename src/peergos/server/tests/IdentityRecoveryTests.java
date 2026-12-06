@@ -67,7 +67,7 @@ public class IdentityRecoveryTests {
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
         Assert.assertEquals(username, named.username);
         Assert.assertEquals(user.signer.publicKeyHash, named.signer.publicKeyHash);
-        Assert.assertEquals(username + "@" + server, LoginName.parse(user.getMigrationId().join()).toString());
+        Assert.assertEquals(username + "@" + server, LoginName.parse(named.getMigrationId().join()).toString());
 
         Cid elsewhere = Cid.decodePeerId(ServerKeys.peerId(SigningKeyPair.random(crypto.random, crypto.signer).publicSigningKey).toString());
         Assert.assertTrue("a server that can't be reached knows no one", failed(() -> UserContext.signIn(username + "@" + elsewhere,
