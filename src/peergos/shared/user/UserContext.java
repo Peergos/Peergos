@@ -670,14 +670,47 @@ public class UserContext {
         return WriterData.getWriterData(identity, identity, network.mutable, network.dhtClient)
                 .thenCompose(cwd -> getUserRoot().thenCompose(home -> {
                     WriterData wd = cwd.props.get();
-                    return wd.directOwnedKeys(identity, network.dhtClient, crypto.hasher).thenApply(direct -> {
+                    return wd.directOwnedKeys(identity, network.dhtClient, crypto.hasher).thenCompose(direct -> {
                         Set<PublicKeyHash> missing = new HashSet<>(direct);
                         wd.namedOwnedKeys.values().forEach(p -> missing.add(p.ownedKey));
                         missing.remove(home.writer());
                         missing.removeAll(ownedSigners.keySet());
-                        return missing;
+                        if (missing.isEmpty() || ! legacyAccount)
+                            return Futures.of(missing);
+                        // a password change leaves these behind
+                        return abandonedIdentities(wd, missing).thenApply(abandoned -> {
+                            missing.removeAll(abandoned);
+                            return missing;
+                        });
                     });
                 }));
+    }
+
+    /** Those of the keys our identity owns that are new identities a password change made for a legacy account and
+     *  never got to, as it was interrupted: their secret keys are lost. One has no writer data yet, or an identity's,
+     *  which names a login algorithm. It owns nothing our identity doesn't, so the next change leaves it behind.
+     */
+    private CompletableFuture<Set<PublicKeyHash>> abandonedIdentities(WriterData wd, Set<PublicKeyHash> unknown) {
+        Set<PublicKeyHash> named = wd.namedOwnedKeys.values().stream().map(p -> p.ownedKey).collect(Collectors.toSet());
+        return network.coreNode.getChain(username).thenCompose(chain -> {
+            Set<PublicKeyHash> inChain = chain.stream().map(link -> link.owner).collect(Collectors.toSet());
+            List<PublicKeyHash> candidates = unknown.stream()
+                    .filter(k -> ! named.contains(k) && ! inChain.contains(k))
+                    .collect(Collectors.toList());
+            return abandonedIdentities(candidates);
+        });
+    }
+
+    private CompletableFuture<Set<PublicKeyHash>> abandonedIdentities(List<PublicKeyHash> candidates) {
+        PublicKeyHash identity = signer.publicKeyHash;
+        return Futures.combineAllInOrder(candidates.stream()
+                        .map(k -> getWriterDataIfPresent(network.dhtClient, network.mutable, identity, k)
+                                .thenApply(cwd -> cwd.flatMap(c -> c.props).map(props -> props.generationAlgorithm.isPresent()).orElse(true)))
+                        .collect(Collectors.toList()))
+                .thenApply(abandoned -> IntStream.range(0, candidates.size())
+                        .filter(abandoned::get)
+                        .mapToObj(candidates::get)
+                        .collect(Collectors.toSet()));
     }
 
     private CompletableFuture<Boolean> canMoveOwnedKeys() {
@@ -3250,7 +3283,15 @@ public class UserContext {
                                                 // auth new key by adding to existing writer data first
                                                 return OwnerProof.build(newIdentity, signer.publicKeyHash).thenCompose(proof -> {
                                                     return writeSynchronizer.applyUpdate(signer.publicKeyHash, signer, (wd, tid) ->
-                                                                    wd.addOwnedKey(signer.publicKeyHash, signer, proof, network.dhtClient, network.hasher))
+                                                                    // new identities that earlier changes, interrupted, never got to
+                                                                    wd.directOwnedKeys(signer.publicKeyHash, network.dhtClient, network.hasher)
+                                                                            .thenCompose(direct -> abandonedIdentities(wd, direct.stream()
+                                                                                    .filter(k -> ! ownedKeys.containsKey(k))
+                                                                                    .collect(Collectors.toSet())))
+                                                                            .thenCompose(abandoned -> Futures.reduceAll(abandoned, wd,
+                                                                                    (w, k) -> w.removeOwnedKey(signer.publicKeyHash, signer, k, network.dhtClient, network.hasher),
+                                                                                    (a, b) -> b))
+                                                                            .thenCompose(cleaned -> cleaned.addOwnedKey(signer.publicKeyHash, signer, proof, network.dhtClient, network.hasher)))
                                                             .thenCompose(version -> version.get(signer).props.get().changeKeys(username,
                                                                     signer,
                                                                     newIdentity,

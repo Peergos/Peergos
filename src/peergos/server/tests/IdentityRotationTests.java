@@ -287,6 +287,45 @@ public class IdentityRotationTests {
         upload(upgraded, "b.bin");
     }
 
+    /** A legacy password change stopped before its chain update leaves a new identity owned by the old one whose
+     *  secret key is lost. The next change drops it, rather than failing to prove it owned by its own new identity. */
+    @Test
+    public void aLegacyPasswordChangeStoppedBeforeTheChainUpdateDoesntBlockTheNext() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword(), newPassword = generatePassword();
+        UserContext.signUpGeneral(username, password, "", Optional.empty(), id -> {},
+                Optional.empty(), java.time.LocalDate.now().plusMonths(2), network.clear(), crypto,
+                SecretGenerationAlgorithm.getLegacy(crypto.random), x -> {}).join();
+        byte[] data = upload(signIn(username, password, true), "a.bin");
+
+        CoreNode refusing = (CoreNode) java.lang.reflect.Proxy.newProxyInstance(CoreNode.class.getClassLoader(), new Class[]{CoreNode.class},
+                (proxy, m, a) -> {
+                    if (m.getName().equals("updateChain"))
+                        return Futures.errored(new IllegalStateException("Stopped"));
+                    try {
+                        return m.invoke(service.coreNode, a);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        NetworkAccess stopping = NetworkAccess.buildBuffered(service.storage, service.bats, refusing, service.account,
+                service.mutable, 0, service.social, service.controller, service.usage, service.serverMessages,
+                crypto.hasher, Arrays.asList("peergos"), false);
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+        UserContext stopped = UserContext.signIn(username, password, UserTests::noMfa, stopping, crypto).join();
+        try {
+            stopped.changePassword(password, generatePassword(), UserTests::noMfa).join();
+            Assert.fail("The password change wasn't stopped");
+        } catch (Exception expected) {}
+
+        UserContext again = signIn(username, password, true);
+        again.changePassword(password, newPassword, UserTests::noMfa).join();
+        UserContext changed = signIn(username, newPassword, true);
+        Assert.assertEquals(changed.signer.publicKeyHash, chainTail(username));
+        Assert.assertEquals(PublicSigningKey.Type.SlhdsaSha2_128f, identityType(changed));
+        assertWorks(changed, PathUtil.get(username, "a.bin"), data);
+    }
+
     /** Whoever still holds the old Ed25519 key can't take the username back once the chain names the new one */
     @Test
     public void aForgedKeyChangeFromTheOldIdentityIsRejected() {
