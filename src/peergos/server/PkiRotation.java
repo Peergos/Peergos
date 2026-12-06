@@ -26,6 +26,8 @@ import java.util.function.*;
 public class PkiRotation {
     public static final String PKI_KEY_NAME = "pki";
     public static final String NEW_SUFFIX = ".new", OLD_SUFFIX = ".old";
+    /** Set by pki-rotate, whose own server is the one that may start part way through a rotation */
+    public static volatile boolean rotating = false;
 
     public static SigningKeyPair readKey(Path secretFile, Path publicFile, String keyfilePassword, Crypto crypto) {
         try {
@@ -70,6 +72,37 @@ public class PkiRotation {
         return new SigningPrivateKeyAndPublicHash(ContentAddressedStorage.hashKey(pair.publicSigningKey), pair.secretSigningKey);
     }
 
+    /** A pki server mustn't start between an interrupted rotation and its rerun. The pki is under its new key by
+     *  then, so the server, on the old keyfile, would write where the rerun doesn't look, and the rerun would drop
+     *  those writes. The new keyfile alone doesn't stop it, as that is written before anything moves.
+     */
+    public static void requireNotPartRotated(Args a, IpfsCoreNode pki) {
+        if (rotating)
+            return;
+        Path publicFile = withSuffix(a.fromPeergosDir("pki.public.key.path"), NEW_SUFFIX);
+        if (! Files.exists(publicFile))
+            return;
+        byte[] raw;
+        try {
+            raw = Files.readAllBytes(publicFile);
+        } catch (IOException e) {
+            // it may name the key the pki is under now, so don't start without knowing
+            throw new UncheckedIOException("Couldn't read " + publicFile + ", the public keyfile of a pki key rotation that was begun", e);
+        }
+        PublicSigningKey pending;
+        try {
+            pending = PublicSigningKey.fromByteArray(raw);
+        } catch (Exception e) {
+            // cut short as it was written, which is before anything moved
+            return;
+        }
+        if (ContentAddressedStorage.hashKey(pending).equals(pki.signer()))
+            return;
+        if (pki.hasMovedTo(pending))
+            throw new IllegalStateException("A rotation of the pki key was interrupted after the pki had moved to its new key. "
+                    + "Run pki-rotate again to finish it before starting the pki server.");
+    }
+
     /** The server starts on the new key from now on; the old one is kept beside it */
     public static void useNewKeyfiles(Args a) {
         try {
@@ -96,6 +129,10 @@ public class PkiRotation {
                                      Consumer<String> progress) {
         SigningKeyPair.SLHDSA_IDENTITIES = true;
         SigningPrivateKeyAndPublicHash newPki = withHash(newPkiPair);
+        // what an interrupted rotation wrote after its move, the peergos chain's new identity among it, is under the
+        // new key, so that is the pki to sign in to
+        if (pki.hasMovedTo(newPkiPair.publicSigningKey))
+            pki.moveToKey(newPki);
         UserContext peergos = UserContext.signIn("peergos", peergosPassword, mfa, network, crypto).join();
 
         // the pki key first, so that the chain servers follow to the new identity is signed by the new key

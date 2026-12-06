@@ -123,6 +123,54 @@ public class PkiRotationTests {
         Assert.assertEquals(newPkiPair.publicSigningKey, PkiRotation.currentKey(args, crypto).publicSigningKey);
     }
 
+    /** Between an interrupted rotation and its rerun the pki is under its new key already. A server started on the old
+     *  keyfile would write under the old key, and the rerun, which carries on from the new one, would drop that.
+     */
+    @Test
+    public void aPkiServerWontStartPartWayThroughARotation() throws Exception {
+        IpfsCoreNode pki = server.pki.get();
+        String password = args.getArg("peergos.password");
+        SigningPrivateKeyAndPublicHash current = PkiRotation.withHash(PkiRotation.currentKey(args, crypto));
+        Assert.assertEquals(current.publicKeyHash, pki.signer());
+
+        // the new keyfiles are written before anything moves, and don't stop a server alone
+        SigningKeyPair newPkiPair = PkiRotation.newKey(args, crypto);
+        SigningPrivateKeyAndPublicHash newPki = PkiRotation.withHash(newPkiPair);
+        PkiRotation.requireNotPartRotated(args, pki.withSigner(current));
+
+        // a rotation that stops once the pki has moved, as PkiRotation.rotate does it
+        UserContext peergos = UserContext.signIn("peergos", password, UserTests::noMfa, network.clear(), crypto).join();
+        IpfsTransaction.call(peergos.signer.publicKeyHash,
+                tid -> peergos.network.dhtClient.putSigningKey(peergos.signer.publicKeyHash, peergos.signer,
+                        newPkiPair.publicSigningKey, crypto.hasher, tid),
+                peergos.network.dhtClient).join();
+        peergos.addNamedOwnedKeyAndCommit(PkiRotation.PKI_KEY_NAME, newPki).join();
+        pki.moveToKey(newPki);
+
+        // the keyfiles are still the old ones, which is what a restart would use
+        Assert.assertEquals(current.publicKeyHash, PkiRotation.withHash(PkiRotation.currentKey(args, crypto)).publicKeyHash);
+        try {
+            PkiRotation.requireNotPartRotated(args, pki.withSigner(current));
+            Assert.fail("A pki server started on the old key after the pki had moved to the new one");
+        } catch (IllegalStateException refused) {
+            Assert.assertTrue(refused.getMessage(), refused.getMessage().contains("Run pki-rotate again"));
+        }
+        // the server pki-rotate itself starts, to finish the rotation, may
+        PkiRotation.rotating = true;
+        try {
+            PkiRotation.requireNotPartRotated(args, pki.withSigner(current));
+        } finally {
+            PkiRotation.rotating = false;
+        }
+
+        // as may one that is on the new key already
+        PkiRotation.requireNotPartRotated(args, pki.withSigner(newPki));
+
+        // and once the rotation has put its keyfiles in place, so does any
+        PkiRotation.useNewKeyfiles(args);
+        PkiRotation.requireNotPartRotated(args, pki.withSigner(newPki));
+    }
+
     /** As for a peergos user that isn't legacy */
     @Test
     public void anIdentityWithANamedKeyIsReplacedGivenItsSigner() {

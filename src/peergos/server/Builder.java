@@ -457,8 +457,10 @@ public class Builder {
             LOG.info("PKI key: " + pkiPublicHash);
             SigningPrivateKeyAndPublicHash pkiSigner = new SigningPrivateKeyAndPublicHash(pkiPublicHash, pkiSecretKey);
 
-            return new IpfsCoreNode(pkiSigner, a.getInt("max-daily-signups"), dht, crypto, mutable,
+            IpfsCoreNode pki = new IpfsCoreNode(pkiSigner, a.getInt("max-daily-signups"), dht, crypto, mutable,
                     account, batCave, peergosIdentity);
+            PkiRotation.requireNotPartRotated(a, pki);
+            return pki;
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
