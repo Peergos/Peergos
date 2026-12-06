@@ -61,7 +61,7 @@ public class RamPki implements CoreNode {
 
     @Override
     public CompletableFuture<List<UserPublicKeyLink>> getChain(String username) {
-        return null;
+        return Futures.of(List.of());
     }
 
     @Override

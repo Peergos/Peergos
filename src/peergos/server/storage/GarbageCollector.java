@@ -1,17 +1,19 @@
 package peergos.server.storage;
 
 import peergos.server.corenode.*;
+import peergos.server.crypto.hash.*;
 import peergos.server.space.*;
 import peergos.server.util.*;
 import peergos.shared.*;
 import peergos.shared.cbor.*;
-import peergos.shared.corenode.CoreNode;
+import peergos.shared.corenode.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.Multihash;
 import peergos.shared.mutable.*;
 import peergos.shared.storage.*;
+import peergos.shared.user.*;
 import peergos.shared.util.*;
 
 import java.io.IOException;
@@ -116,7 +118,29 @@ public class GarbageCollector {
         garbageCollector.start();
     }
 
+    /** Every identity the user has had. A write is recorded under the identity its cap names, which is the one the
+     *  user had when the cap was made, so after a rotation a user's blocks and transactions are under several. Empty
+     *  if they can't be found, as collecting under only some of them could delete a block a write is still using. */
+    private static Optional<Set<PublicKeyHash>> identities(String username, PublicKeyHash owner, CoreNode core) {
+        try {
+            Set<PublicKeyHash> res = new HashSet<>();
+            res.add(owner);
+            core.getChain(username).join().forEach(link -> res.add(link.owner));
+            return Optional.of(res);
+        } catch (Exception e) {
+            LOG.log(Level.SEVERE, "Skipping GC for " + username + ": couldn't get its identities", e);
+            return Optional.empty();
+        }
+    }
+
+    private static List<Cid> openTransactionBlocks(Set<PublicKeyHash> identities, DeletableContentAddressedStorage storage) {
+        return identities.stream()
+                .flatMap(id -> storage.getOpenTransactionBlocks(id).stream())
+                .toList();
+    }
+
     private static void listBlocks(PublicKeyHash owner,
+                                   Set<PublicKeyHash> identities,
                                    SqliteBlockReachability reachability,
                                    CidVersionInfiniFilter inRdb,
                                    boolean listFromBlockstore,
@@ -131,9 +155,10 @@ public class GarbageCollector {
             storage.getAllRawBlockVersions(owner, versions -> reachability.addBlocks(versions.stream()
                     .filter(v ->  !inRdb.has(v))
                     .toList()));
-            metadata.listCbor(owner, versions -> reachability.addBlocks(versions.stream()
-                    .filter(v ->  !inRdb.has(v))
-                    .toList()));
+            for (PublicKeyHash identity : identities)
+                metadata.listCbor(identity, versions -> reachability.addBlocks(versions.stream()
+                        .filter(v ->  !inRdb.has(v))
+                        .toList()));
         }
     }
 
@@ -425,7 +450,6 @@ public class GarbageCollector {
             String username = p.left;
 
             // TODO: do GC in O(1) RAM with a bloom filter?: mark into bloom. Then list and check bloom to delete.
-            storage.clearOldTransactions(owner, System.currentTimeMillis() - 24*3600*1000L);
             long t0 = System.nanoTime();
             Path reachabilityDbFile = reachabilityDbDir.resolve("reachability")
                     .resolve("reachability-" + username + ".sqlite");
@@ -452,6 +476,11 @@ public class GarbageCollector {
                 }
             }
             LOG.info("Starting GC for " + username);
+            Optional<Set<PublicKeyHash>> identities = identities(username, owner, core);
+            if (identities.isEmpty())
+                continue;
+            for (PublicKeyHash identity : identities.get())
+                storage.clearOldTransactions(identity, System.currentTimeMillis() - 24*3600*1000L);
             SqliteBlockReachability reachability = SqliteBlockReachability.createReachabilityDb(reachabilityDbFile);
             // First build a bloom (infini) filter of the block versions in RDB
             // then use this to efficiently filter the blockstore listing
@@ -461,22 +490,19 @@ public class GarbageCollector {
             reachability.applyToAllVersions(versions -> versions.forEach(inRdb::add));
             // Versions are only relevant for versioned S3 buckets, otherwise version is null
             // For S3, clients write raw blocks directly, we need to get their version directly from S3
-            listBlocks(owner, reachability, inRdb, listFromBlockstore, storage, metadata);
+            listBlocks(owner, identities.get(), reachability, inRdb, listFromBlockstore, storage, metadata);
             long t1 = System.nanoTime();
             long nBlocks = reachability.size();
             LOG.info("Listing " + nBlocks + " blocks took " + (t1 - t0) / 1_000_000_000 + "s");
 
-            List<Cid> pending = storage.getOpenTransactionBlocks(owner);
+            List<Cid> pending = openTransactionBlocks(identities.get(), storage);
             long t2 = System.nanoTime();
             if (! pending.isEmpty())
                 LOG.info("Listing " + pending.size() + " pending blocks took " + (t2 - t1) / 1_000_000_000 + "s");
 
             // This pointers call must happen AFTER the block and pending listing for correctness
-            Set<PublicKeyHash> writers = usage.getAllWriters(username);
-            Map<PublicKeyHash, byte[]> allPointers = writers.stream()
-                    .flatMap(w -> pointers.getPointer(w).join()
-                            .map(d -> Map.entry(w, d)).stream())
-                    .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+            AtomicLong markFailures = new AtomicLong(0);
+            Map<PublicKeyHash, byte[]> allPointers = writerPointers(owner, username, usage, pointers, storage, markFailures);
             long t3 = System.nanoTime();
             LOG.info("Listing " + allPointers.size() + " pointers took " + (t3 - t2) / 1_000_000_000 + "s");
 
@@ -486,7 +512,6 @@ public class GarbageCollector {
             int markParallelism = 10;
             ForkJoinPool markPool = Threads.newFJPool(markParallelism, "GC-mark-");
             AtomicLong totalReachable = new AtomicLong(0);
-            AtomicLong markFailures = new AtomicLong(0);
             List<ForkJoinTask<Boolean>> usageMarked = usageRoots.stream()
                     .map(r -> markPool.submit(() -> markReachable(owner, storage, (Cid) r.left, r.middle, reachability, metadata, totalReachable, markFailures)))
                     .collect(Collectors.toList());
@@ -539,11 +564,10 @@ public class GarbageCollector {
             // A write that started after the pending listing above may have reused a block we listed as
             // unreachable. Pending must be re-read before pointers, as a write commits its pointer before
             // closing its transaction.
-            List<Cid> pendingAgain = storage.getOpenTransactionBlocks(owner);
-            Map<PublicKeyHash, byte[]> changedPointers = usage.getAllWriters(username).stream()
-                    .flatMap(w -> pointers.getPointer(w).join()
-                            .filter(d -> ! allPointers.containsKey(w) || ! Arrays.equals(d, allPointers.get(w)))
-                            .map(d -> Map.entry(w, d)).stream())
+            List<Cid> pendingAgain = openTransactionBlocks(identities.get(), storage);
+            Map<PublicKeyHash, byte[]> changedPointers = writerPointers(owner, username, usage, pointers, storage, markFailures)
+                    .entrySet().stream()
+                    .filter(e -> ! allPointers.containsKey(e.getKey()) || ! Arrays.equals(e.getValue(), allPointers.get(e.getKey())))
                     .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
             if (! changedPointers.isEmpty()) {
                 ForkJoinPool remarkPool = Threads.newFJPool(markParallelism, "GC-remark-");
@@ -597,6 +621,73 @@ public class GarbageCollector {
         }
         long ts1 = System.currentTimeMillis();
         LOG.info("Finished complete GC in " + (ts1 - ts0)/1_000 + "s");
+    }
+
+    /** The pointers of the user's writers in the usage store, and of any writers their trees name. The usage store
+     *  lags pointer updates, and a writer can be missing from it while its pointer is live, e.g. after a move between
+     *  parents is processed out of order, or an event is dropped. */
+    private static Map<PublicKeyHash, byte[]> writerPointers(PublicKeyHash owner,
+                                                            String username,
+                                                            UsageStore usage,
+                                                            JdbcIpnsAndSocial pointers,
+                                                            DeletableContentAddressedStorage storage,
+                                                            AtomicLong markFailures) {
+        Hasher hasher = new ScryptJava();
+        Cid ourId = storage.id().join();
+        List<Multihash> us = List.of(ourId.bareMultihash());
+        Set<PublicKeyHash> registered = usage.getAllWriters(username);
+        Deque<PublicKeyHash> toVisit = new ArrayDeque<>(registered);
+        Set<PublicKeyHash> seen = new HashSet<>();
+        Map<PublicKeyHash, byte[]> res = new HashMap<>();
+        while (! toVisit.isEmpty()) {
+            PublicKeyHash writer = toVisit.poll();
+            if (! seen.add(writer))
+                continue;
+            Optional<byte[]> pointer = pointers.getPointer(writer).join();
+            if (pointer.isEmpty())
+                continue;
+            res.put(writer, pointer.get());
+            try {
+                MaybeMultihash root = parsePointerTarget(owner, writer, pointer.get(), storage);
+                if (! root.isPresent() || ((Cid) root.get()).isRaw())
+                    continue;
+                Optional<CborObject> rootBlock = storage.get(us, owner, (Cid) root.get(), Optional.empty(), ourId, hasher, false).join();
+                if (rootBlock.isEmpty())
+                    continue;
+                WriterData wd;
+                try {
+                    wd = WriterData.fromCbor(rootBlock.get());
+                } catch (Exception notWriterData) {
+                    // a writer can point at any block, which then names no writers
+                    continue;
+                }
+                CommittedWriterData committed = new CommittedWriterData(root, wd, Optional.empty());
+                Set<PublicKeyHash> named = DeletableContentAddressedStorage.getDirectOwnedKeys(owner, writer, root,
+                        (h, seq) -> Futures.of(committed), storage, hasher).join();
+                for (PublicKeyHash key : named)
+                    if (! seen.contains(key) && ! ownedByOtherUser(key, username, usage))
+                        toVisit.add(key);
+            } catch (Exception e) {
+                if (Exceptions.getRootCause(e) instanceof BlockAbsentException)
+                    continue;
+                // a writer it names could be missed
+                markFailures.incrementAndGet();
+                LOG.log(Level.SEVERE, "Error listing writers owned by " + writer + " for user " + username + ": " + e.getMessage(), e);
+            }
+        }
+        Set<PublicKeyHash> unregistered = new HashSet<>(res.keySet());
+        unregistered.removeAll(registered);
+        if (! unregistered.isEmpty())
+            LOG.warning("Writers of user " + username + " named in their tree but missing from the usage store: " + unregistered);
+        return res;
+    }
+
+    private static boolean ownedByOtherUser(PublicKeyHash writer, String username, UsageStore usage) {
+        try {
+            return ! username.equals(usage.getOwner(writer));
+        } catch (IllegalStateException unregistered) {
+            return false;
+        }
     }
 
     private static MaybeMultihash parsePointerTarget(PublicKeyHash owner,
