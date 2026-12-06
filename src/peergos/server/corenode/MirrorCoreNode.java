@@ -611,8 +611,9 @@ public class MirrorCoreNode implements CoreNode {
                                                                        String token) {
         return writeTarget.updateChain(username, chain, proof, token)
                 .thenApply(x -> {
+                    // wait for an update in flight, which may have read the pki before this change
                     if (x.isEmpty())
-                        this.update();
+                        this.forceUpdate();
                     return x;
                 });
     }
