@@ -594,6 +594,34 @@ public class WriterQuotaTests {
         Assert.assertEquals(owner.username, vOwner);
     }
 
+    /** A call can land a new writer's pointer before that of the writer naming it, which is what registers it. Its
+     *  own event is prepared again after, so its children are linked under it before the queue judges them. */
+    @Test
+    public void aNewWritersChildrenAreLinkedWhateverOrderACallLandsThemIn() throws Exception {
+        UserContext owner = signUp();
+        UserContext sharee = signUp();
+        PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(sharee));
+        Path dir = sharedDir(owner, "team", sharee);
+        owner.getByPath(dir).join().get().mkdir("inner", owner.network, false, owner.mirrorBatId(), crypto).join();
+        Path inner = dir.resolve("inner");
+        owner.shareWriteAccessWith(inner, Set.of(sharee.username)).join();
+        awaitUsageUpdate();
+        PublicKeyHash ownerKey = owner.signer.publicKeyHash;
+        PublicKeyHash home = owner.getUserRoot().join().writer();
+        PublicKeyHash p = owner.getByPath(dir).join().get().writer();
+        PublicKeyHash w = owner.getByPath(inner).join().get().writer();
+        UsageStore store = usageStore();
+        Assert.assertTrue(store.getOwnedKeys(p).contains(w));
+
+        // as if P's registration were still to come, from its parent's update later in the call
+        store.removeWriter(p);
+        byte[] pPointer = service.mutable.getPointer(ownerKey, p).join().get();
+        byte[] homePointer = service.mutable.getPointer(ownerKey, home).join().get();
+        quotaFilter().accept(List.of(new MutableEvent(ownerKey, p, pPointer), new MutableEvent(ownerKey, home, homePointer)));
+        Assert.assertTrue(store.getOwnedKeys(home).contains(p));
+        Assert.assertTrue(store.getOwnedKeys(p).contains(w));
+    }
+
     private void assertCannotCommit(SigningPrivateKeyAndPublicHash key, PublicKeyHash owner, String what) {
         try {
             write(owner, key, 1, KiB);

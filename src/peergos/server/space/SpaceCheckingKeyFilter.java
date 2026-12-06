@@ -254,12 +254,26 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
      *  cap with it. The pointers have moved by now, so a full queue mustn't fail the call that moved them: a writer's
      *  usage is behind until its next update. */
     public void accept(List<MutableEvent> landed) {
-        for (MutableEvent event : landed) {
-            try {
-                prepareMutablePointerChange(event, dht, usageStore, hasher);
-            } catch (Exception e) {
-                LOG.log(Level.WARNING, "Error registering owned keys for writer " + event.writer + ": " + e.getMessage(), e);
+        // A writer the call adds is registered by the event of the writer that names it, which may come later in the
+        // call, so one that fails is tried again until a pass registers nothing more. Left out, its children could be
+        // judged dropped by the queue and forgotten.
+        List<MutableEvent> unprepared = landed;
+        while (! unprepared.isEmpty()) {
+            List<MutableEvent> failed = new ArrayList<>();
+            Map<MutableEvent, Exception> errors = new HashMap<>();
+            for (MutableEvent event : unprepared) {
+                try {
+                    prepareMutablePointerChange(event, dht, usageStore, hasher);
+                } catch (Exception e) {
+                    failed.add(event);
+                    errors.put(event, e);
+                }
             }
+            if (failed.size() == unprepared.size()) {
+                errors.forEach((event, e) -> LOG.log(Level.WARNING, "Error registering owned keys for writer " + event.writer + ": " + e.getMessage(), e));
+                break;
+            }
+            unprepared = failed;
         }
         for (MutableEvent event : landed)
             if (! mutableQueue.offer(event))
@@ -1122,6 +1136,28 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                 (h, s) -> DeletableContentAddressedStorage.getWriterData(us, owner, h, s, false, ourId, hasher, dht), dht, hasher).join();
     }
 
+    /** Link a writer found in an owner's tree under the writer that names it, registering again either of them, and
+     *  what that one was found under in turn, if it has been forgotten meanwhile */
+    private void link(String username,
+                      PublicKeyHash parent,
+                      PublicKeyHash child,
+                      Map<PublicKeyHash, PublicKeyHash> foundUnder,
+                      List<PublicKeyHash> added) {
+        for (PublicKeyHash w : List.of(parent, child)) {
+            try {
+                usageStore.getOwner(w);
+            } catch (IllegalStateException forgotten) {
+                usageStore.addWriter(username, w);
+                if (! added.contains(w))
+                    added.add(w);
+                PublicKeyHash above = foundUnder.get(w);
+                if (above != null)
+                    link(username, above, w, foundUnder, added);
+            }
+        }
+        usageStore.addOwnedKey(parent, child);
+    }
+
     /** A write was attempted with a writer that is absent from the usage store. If the writer is reachable through
      *  the chain of ownership proofs from the owner's identity key then register it, and any other missing owned
      *  keys, and account their current usage.
@@ -1159,6 +1195,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                 Set<PublicKeyHash> known = usageStore.getAllWriters(username);
                 List<Multihash> us = List.of(ourId.bareMultihash());
                 Set<PublicKeyHash> visited = new HashSet<>();
+                Map<PublicKeyHash, PublicKeyHash> foundUnder = new HashMap<>();
                 Deque<PublicKeyHash> toVisit = new ArrayDeque<>();
                 toVisit.add(identity);
                 List<PublicKeyHash> added = new ArrayList<>();
@@ -1174,9 +1211,10 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                             (h, s) -> DeletableContentAddressedStorage.getWriterData(us, owner, h, s, false, ourId, hasher, dht),
                             dht, hasher).join();
                     for (PublicKeyHash child : named) {
-                        if (added.contains(child))
+                        if (child.equals(current) || child.equals(identity) || added.contains(child))
                             continue;
                         if (known.contains(child)) {
+                            foundUnder.putIfAbsent(child, current);
                             toVisit.add(child);
                             continue;
                         }
@@ -1188,10 +1226,22 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                         } catch (IllegalStateException unregistered) {}
                         usageStore.addWriter(username, child);
                         added.add(child);
+                        foundUnder.putIfAbsent(child, current);
                         // under the writer it was found named by, as any key the queue registers is: with no edge
                         // it would write under no cap, and outlive the revocation of what names it
-                        usageStore.addOwnedKey(current, child);
+                        link(username, current, child, foundUnder, added);
                         toVisit.add(child);
+                    }
+                }
+                // The queue may have forgotten a writer of the snapshot while we walked, edges and all. Each was
+                // reached from the identity, so is owned, and is registered again where it was found.
+                for (PublicKeyHash found : visited) {
+                    if (found.equals(identity))
+                        continue;
+                    try {
+                        usageStore.getOwner(found);
+                    } catch (IllegalStateException forgotten) {
+                        link(username, foundUnder.get(found), found, foundUnder, added);
                     }
                 }
                 for (PublicKeyHash newWriter : added) {
