@@ -66,4 +66,28 @@ public class GCUsageLagTests {
         AsyncReader in = file.getInputStream(again.network, crypto, x -> {}).join();
         Assert.assertArrayEquals(data, Serialize.readFully(in, file.getFileProperties().size).join());
     }
+
+    /** With its identity missing from the usage store, a user's owner key is their home writer, not an identity. Their
+     *  collection fails, with nothing deleted, and the round goes on to the other users. */
+    @Test
+    public void identityMissingFromUsageStoreLosesNothing() throws Exception {
+        String password = generatePassword();
+        UserContext owner = ensureSignedUp(generateUsername(random), password, network.clear(), crypto);
+        FileWrapper home = owner.getUserRoot().join();
+        byte[] data = new byte[5000];
+        random.nextBytes(data);
+        home.uploadOrReplaceFile("data.bin", AsyncReader.build(data), data.length, owner.network, crypto, () -> false, x -> {}).join();
+
+        Connection db = Sqlite.build(Sqlite.getDbPath(args, "space-usage-sql-file", "space-usage.sql"));
+        UsageStore usage = new JdbcUsageStore(() -> new Sqlite.UncloseableConnection(db), new SqliteCommands());
+        usage.removeWriter(owner.signer.publicKeyHash);
+        Assert.assertTrue(usage.getAllOwners().stream().anyMatch(p -> p.left.equals(owner.username) && p.right.equals(home.writer())));
+
+        service.gc.collect(x -> Futures.of(true));
+
+        UserContext again = ensureSignedUp(owner.username, password, network.clear(), crypto);
+        FileWrapper file = again.getByPath(PathUtil.get(owner.username, "data.bin")).join().get();
+        AsyncReader in = file.getInputStream(again.network, crypto, x -> {}).join();
+        Assert.assertArrayEquals(data, Serialize.readFully(in, file.getFileProperties().size).join());
+    }
 }
