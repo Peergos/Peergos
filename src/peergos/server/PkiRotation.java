@@ -76,12 +76,11 @@ public class PkiRotation {
      *  then, so the server, on the old keyfile, would write where the rerun doesn't look, and the rerun would drop
      *  those writes. The new keyfile alone doesn't stop it, as that is written before anything moves.
      */
-    public static void requireNotPartRotated(Args a, IpfsCoreNode pki) {
-        if (rotating)
-            return;
+    /** The new key of a rotation that was begun and hasn't finished */
+    private static Optional<PublicSigningKey> pendingKey(Args a) {
         Path publicFile = withSuffix(a.fromPeergosDir("pki.public.key.path"), NEW_SUFFIX);
         if (! Files.exists(publicFile))
-            return;
+            return Optional.empty();
         byte[] raw;
         try {
             raw = Files.readAllBytes(publicFile);
@@ -89,13 +88,39 @@ public class PkiRotation {
             // it may name the key the pki is under now, so don't start without knowing
             throw new UncheckedIOException("Couldn't read " + publicFile + ", the public keyfile of a pki key rotation that was begun", e);
         }
-        PublicSigningKey pending;
         try {
-            pending = PublicSigningKey.fromByteArray(raw);
+            return Optional.of(PublicSigningKey.fromByteArray(raw));
         } catch (Exception e) {
             // cut short as it was written, which is before anything moved
-            return;
+            return Optional.empty();
         }
+    }
+
+    /** Killed after naming its new key and before moving to it, a rotation leaves the peergos identity naming a key with
+     *  no root. Mirrors can't follow that, and a collection here would find the pki's tree named by no key. This needs
+     *  the pki's chains loaded, so is checked once it has initialised, before anything collects.
+     */
+    public static void requireNamedKeyInUse(Args a, IpfsCoreNode pki) {
+        if (rotating)
+            return;
+        Optional<PublicSigningKey> pending = pendingKey(a);
+        if (pending.isEmpty())
+            return;
+        PublicKeyHash pendingHash = ContentAddressedStorage.hashKey(pending.get());
+        if (pendingHash.equals(pki.signer()))
+            return;
+        if (pki.namedKey(PKI_KEY_NAME).equals(Optional.of(pendingHash)))
+            throw new IllegalStateException("A rotation of the pki key was interrupted after naming its new key. "
+                    + "Run pki-rotate again to finish it before starting the pki server.");
+    }
+
+    public static void requireNotPartRotated(Args a, IpfsCoreNode pki) {
+        if (rotating)
+            return;
+        Optional<PublicSigningKey> pendingKey = pendingKey(a);
+        if (pendingKey.isEmpty())
+            return;
+        PublicSigningKey pending = pendingKey.get();
         if (ContentAddressedStorage.hashKey(pending).equals(pki.signer()))
             return;
         if (pki.hasMovedTo(pending))

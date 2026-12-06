@@ -161,8 +161,17 @@ public class PkiRotationTests {
                 tid -> peergos.network.dhtClient.putSigningKey(peergos.signer.publicKeyHash, peergos.signer,
                         newPkiPair.publicSigningKey, crypto.hasher, tid),
                 peergos.network.dhtClient).join();
+        PkiRotation.requireNamedKeyInUse(args, pki);
         peergos.addNamedOwnedKeyAndCommit(PkiRotation.PKI_KEY_NAME, newPki).join();
+        // stopped here, the peergos identity names a key the pki isn't under yet
+        try {
+            PkiRotation.requireNamedKeyInUse(args, pki);
+            Assert.fail("A pki server started with its named key not moved to");
+        } catch (IllegalStateException refused) {
+            Assert.assertTrue(refused.getMessage(), refused.getMessage().contains("Run pki-rotate again"));
+        }
         pki.moveToKey(newPki);
+        PkiRotation.requireNamedKeyInUse(args, pki);
 
         // the keyfiles are still the old ones, which is what a restart would use
         Assert.assertEquals(current.publicKeyHash, PkiRotation.withHash(PkiRotation.currentKey(args, crypto)).publicKeyHash);
