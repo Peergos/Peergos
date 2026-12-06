@@ -70,6 +70,23 @@ public class PkiRotationTests {
         // a rerun finds the same new key
         Assert.assertEquals(newPkiPair.publicSigningKey, PkiRotation.newKey(args, crypto).publicSigningKey);
         PublicKeyHash newPki = PkiRotation.withHash(newPkiPair).publicKeyHash;
+        // with no auth key, the legacy upgrade makes an Ed25519 identity, which mustn't pass for done
+        NetworkAccess noAuthKeys = network.clear().withAccountCache(a -> (Account) java.lang.reflect.Proxy.newProxyInstance(
+                Account.class.getClassLoader(), new Class<?>[]{Account.class}, (proxy, m, margs) -> {
+                    if (m.getName().equals("registerAuthKey"))
+                        return Futures.errored(new IllegalStateException("refused"));
+                    try {
+                        return m.invoke(a, margs);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                }));
+        try {
+            PkiRotation.rotate(pki, newPkiPair, password, UserTests::noMfa, noAuthKeys, crypto, System.out::println);
+            Assert.fail("Finished with an identity that isn't SLH-DSA");
+        } catch (Exception expected) {
+            Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("not SLH-DSA"));
+        }
         UserContext peergos = PkiRotation.rotate(pki, newPkiPair, password, UserTests::noMfa, network.clear(), crypto, System.out::println);
 
         Assert.assertEquals(PublicSigningKey.Type.SlhdsaSha2_128f, keyType(peergos.signer.publicKeyHash));

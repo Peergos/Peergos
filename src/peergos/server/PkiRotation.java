@@ -174,6 +174,10 @@ public class PkiRotation {
             throw new IllegalStateException("The peergos chain doesn't name its new identity");
         if (! rotated.getNamedKey(PKI_KEY_NAME).join().equals(Optional.of(newPki.publicKeyHash)))
             throw new IllegalStateException("The new peergos identity doesn't own the new pki key");
+        // a legacy account's new identity is Ed25519 if registering an auth key failed, which a rerun replaces
+        if (rotated.signer.secret.type() != PublicSigningKey.Type.SlhdsaSha2_128f)
+            throw new IllegalStateException("The new peergos identity " + rotated.signer.publicKeyHash + " is "
+                    + rotated.signer.secret.type() + ", not SLH-DSA: run pki-rotate again");
         progress.accept("The peergos identity is now " + rotated.signer.publicKeyHash);
         return rotated;
     }
