@@ -71,11 +71,23 @@ public class BufferedNetworkAccess extends NetworkAccess {
     @Override
     public Committer buildCommitter(Committer c, PublicKeyHash owner, Supplier<Set<PublicKeyHash>> updateWriters, Supplier<Boolean> commitWatcher) {
         return (o, w, wd, e, tid) -> (wd.isEmpty() ? Futures.of(MaybeMultihash.empty()) :
-                blockBuffer.put(o, w.publicKeyHash, new byte[0], wd.get().serialize(), tid).thenApply(MaybeMultihash::new))
-                .thenCompose(newHash -> {
-                    PointerUpdate update = pointerBuffer.addWrite(o, w, newHash, e.hash, e.sequence);
-                    return maybeCommit(o, commitWatcher, updateWriters.get())
-                            .thenApply(x -> new Snapshot(w.publicKeyHash, new CommittedWriterData(newHash, wd, update.sequence)));
+                blockBuffer.hashToCid(wd.get().serialize(), false).thenApply(MaybeMultihash::new))
+                .thenCompose(unchanged -> {
+                    // nothing has changed, as WriterData.commit has it: a step redone after an interruption
+                    if (unchanged.equals(e.hash)) {
+                        // what the step buffered on its way here is stored already or unused, as after a commit
+                        synchronized (this) {
+                            blockBuffer.gc(pointerBuffer.getRoots(), Collections.singleton(w.publicKeyHash));
+                        }
+                        return Futures.of(new Snapshot(w.publicKeyHash, new CommittedWriterData(unchanged, wd, e.sequence)));
+                    }
+                    return (wd.isEmpty() ? Futures.of(MaybeMultihash.empty()) :
+                            blockBuffer.put(o, w.publicKeyHash, new byte[0], wd.get().serialize(), tid).thenApply(MaybeMultihash::new))
+                            .thenCompose(newHash -> {
+                                PointerUpdate update = pointerBuffer.addWrite(o, w, newHash, e.hash, e.sequence);
+                                return maybeCommit(o, commitWatcher, updateWriters.get())
+                                        .thenApply(x -> new Snapshot(w.publicKeyHash, new CommittedWriterData(newHash, wd, update.sequence)));
+                            });
                 });
     }
 
