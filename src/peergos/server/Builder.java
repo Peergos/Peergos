@@ -438,6 +438,8 @@ public class Builder {
                                             Args a) {
         try {
             PublicKeyHash peergosIdentity = PublicKeyHash.fromString(a.getArg("peergos.identity.hash"));
+            if (! PkiRotation.rotating && PkiRotation.swapStarted(a))
+                throw new IllegalStateException("A rotation of the pki key finished, apart from putting its keyfiles in place. Run pki-rotate again, which does that, before starting the pki server.");
 
             String pkiSecretKeyfilePassword = a.getArg("pki.keyfile.password");
 
@@ -457,8 +459,10 @@ public class Builder {
             LOG.info("PKI key: " + pkiPublicHash);
             SigningPrivateKeyAndPublicHash pkiSigner = new SigningPrivateKeyAndPublicHash(pkiPublicHash, pkiSecretKey);
 
-            return new IpfsCoreNode(pkiSigner, a.getInt("max-daily-signups"), dht, crypto, mutable,
+            IpfsCoreNode pki = new IpfsCoreNode(pkiSigner, a.getInt("max-daily-signups"), dht, crypto, mutable,
                     account, batCave, peergosIdentity);
+            PkiRotation.requireNotPartRotated(a, pki);
+            return pki;
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

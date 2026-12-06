@@ -123,6 +123,94 @@ public class PkiRotationTests {
         Assert.assertEquals(newPkiPair.publicSigningKey, PkiRotation.currentKey(args, crypto).publicSigningKey);
     }
 
+    /** Between an interrupted rotation and its rerun the pki is under its new key already. A server started on the old
+     *  keyfile would write under the old key, and the rerun, which carries on from the new one, would drop that.
+     */
+    @Test
+    public void aPkiServerWontStartPartWayThroughARotation() throws Exception {
+        IpfsCoreNode pki = server.pki.get();
+        String password = args.getArg("peergos.password");
+        SigningPrivateKeyAndPublicHash current = PkiRotation.withHash(PkiRotation.currentKey(args, crypto));
+        Assert.assertEquals(current.publicKeyHash, pki.signer());
+
+        // the new keyfiles are written before anything moves, and don't stop a server alone
+        SigningKeyPair newPkiPair = PkiRotation.newKey(args, crypto);
+        SigningPrivateKeyAndPublicHash newPki = PkiRotation.withHash(newPkiPair);
+        PkiRotation.requireNotPartRotated(args, pki.withSigner(current));
+
+        // a rotation that stops once the pki has moved, as PkiRotation.rotate does it
+        UserContext peergos = UserContext.signIn("peergos", password, UserTests::noMfa, network.clear(), crypto).join();
+        IpfsTransaction.call(peergos.signer.publicKeyHash,
+                tid -> peergos.network.dhtClient.putSigningKey(peergos.signer.publicKeyHash, peergos.signer,
+                        newPkiPair.publicSigningKey, crypto.hasher, tid),
+                peergos.network.dhtClient).join();
+        peergos.addNamedOwnedKeyAndCommit(PkiRotation.PKI_KEY_NAME, newPki).join();
+        pki.moveToKey(newPki);
+
+        // the keyfiles are still the old ones, which is what a restart would use
+        Assert.assertEquals(current.publicKeyHash, PkiRotation.withHash(PkiRotation.currentKey(args, crypto)).publicKeyHash);
+        try {
+            PkiRotation.requireNotPartRotated(args, pki.withSigner(current));
+            Assert.fail("A pki server started on the old key after the pki had moved to the new one");
+        } catch (IllegalStateException refused) {
+            Assert.assertTrue(refused.getMessage(), refused.getMessage().contains("Run pki-rotate again"));
+        }
+        // the server pki-rotate itself starts, to finish the rotation, may
+        PkiRotation.rotating = true;
+        try {
+            PkiRotation.requireNotPartRotated(args, pki.withSigner(current));
+        } finally {
+            PkiRotation.rotating = false;
+        }
+
+        // as may one that is on the new key already
+        PkiRotation.requireNotPartRotated(args, pki.withSigner(newPki));
+
+        // and once the rotation has put its keyfiles in place, so does any
+        PkiRotation.useNewKeyfiles(args);
+        PkiRotation.requireNotPartRotated(args, pki.withSigner(newPki));
+    }
+
+    /** The keyfile swap is four renames, and a rerun finishes one that stopped at any of them */
+    @Test
+    public void aKeyfileSwapStoppedPartWayIsFinished() throws Exception {
+        Path dir = Files.createTempDirectory("pki-swap");
+        Args a = args.with(Main.PEERGOS_PATH, dir.toString());
+        Path secret = a.fromPeergosDir("pki.secret.key.path"), pub = a.fromPeergosDir("pki.public.key.path");
+        Path newSecret = suffixed(secret, PkiRotation.NEW_SUFFIX), newPub = suffixed(pub, PkiRotation.NEW_SUFFIX);
+        Files.copy(args.fromPeergosDir("pki.secret.key.path"), secret);
+        Files.copy(args.fromPeergosDir("pki.public.key.path"), pub);
+        PublicSigningKey next = PkiRotation.newKey(a, crypto).publicSigningKey;
+        byte[] secretBefore = Files.readAllBytes(secret), pubBefore = Files.readAllBytes(pub);
+        byte[] secretAfter = Files.readAllBytes(newSecret), pubAfter = Files.readAllBytes(newPub);
+
+        Assert.assertFalse("new keyfiles alone aren't a swap", PkiRotation.swapStarted(a));
+
+        // stopped after the old secret keyfile was moved aside, after the new one took its place, and after the old
+        // public keyfile was moved aside
+        for (int i = 0; i < 3; i++) {
+            for (Path f : List.of(secret, pub, newSecret, newPub))
+                Files.deleteIfExists(f);
+            Files.write(secret, secretBefore);
+            Files.write(pub, pubBefore);
+            Files.write(newSecret, secretAfter);
+            Files.write(newPub, pubAfter);
+            Files.delete(secret);
+            if (i >= 1)
+                Files.move(newSecret, secret);
+            if (i >= 2)
+                Files.delete(pub);
+            Assert.assertTrue("state " + i, PkiRotation.swapStarted(a));
+            PkiRotation.useNewKeyfiles(a);
+            Assert.assertFalse("state " + i, PkiRotation.swapStarted(a));
+            Assert.assertEquals("state " + i, next, PkiRotation.currentKey(a, crypto).publicSigningKey);
+        }
+    }
+
+    private static Path suffixed(Path p, String suffix) {
+        return p.resolveSibling(p.getFileName() + suffix);
+    }
+
     /** As for a peergos user that isn't legacy */
     @Test
     public void anIdentityWithANamedKeyIsReplacedGivenItsSigner() {

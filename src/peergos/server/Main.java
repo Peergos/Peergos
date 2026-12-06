@@ -476,11 +476,19 @@ public class Main extends Builder {
                         throw new IllegalStateException("pki-rotate is interactive: run it from a terminal");
                     Crypto crypto = initCrypto();
                     PublicSigningKey.addProvider(PublicSigningKey.Type.Ed25519, crypto.signer);
+                    if (PkiRotation.swapStarted(args)) {
+                        // the rotation itself was done
+                        PkiRotation.useNewKeyfiles(args);
+                        System.out.println("Done: the keyfiles of a rotation that had finished are now in place. Restart the pki server.");
+                        System.exit(0);
+                    }
                     // checks the keyfile password before anything else
                     PkiRotation.currentKey(args, crypto);
                     String peergosPassword = new String(console.readPassword("Password of the peergos user: "));
                     SigningKeyPair newKey = PkiRotation.newKey(args, crypto);
 
+                    // our own server is the one that may start part way through a rotation
+                    PkiRotation.rotating = true;
                     // only reachable from here meanwhile, so nothing else writes
                     Args localOnly = args.with("listen-host", "localhost")
                             .with("ipfs-swarm-addrs", "/ip4/127.0.0.1/tcp/" + args.getArg("ipfs-swarm-port", "4001"))

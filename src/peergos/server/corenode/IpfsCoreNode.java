@@ -9,6 +9,7 @@ import peergos.shared.*;
 import peergos.shared.cbor.*;
 import peergos.shared.corenode.*;
 import peergos.shared.crypto.*;
+import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.hamt.*;
 import peergos.shared.io.ipfs.Cid;
@@ -95,6 +96,15 @@ public class IpfsCoreNode implements CoreNode {
     }
     public PublicKeyHash signer() {
         return signer.publicKeyHash;
+    }
+
+    /** Whether the pki has been moved to this key already, by a rotation that was interrupted. This takes the key
+     *  itself, so it reads nothing from the block store, which can't find a hybrid key until the server has its pki.
+     */
+    public boolean hasMovedTo(PublicSigningKey pkiKey) {
+        Optional<byte[]> pointer = mutable.getPointer(peergosIdentity, ContentAddressedStorage.hashKey(pkiKey)).join();
+        return pointer.isPresent() && PointerUpdate.fromCbor(CborObject.fromByteArray(
+                pkiKey.unsignMessage(pointer.get(), SigningDomain.POINTER).join())).updated.isPresent();
     }
 
     /** Write under a new pki key from now on, as its rotation does. The key takes our current root, unless it has
