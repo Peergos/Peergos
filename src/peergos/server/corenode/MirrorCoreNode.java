@@ -888,7 +888,9 @@ public class MirrorCoreNode implements CoreNode {
                                     if (last == null || ! last.owner.equals(key) || ! last.claim.username.equals(username))
                                         throw new IllegalStateException("Unknown identity key: " + key);
                                     CorenodeState current = state;
-                                    current.chains.putIfAbsent(username, chain);
+                                    // a chain we hold that doesn't name this key yet is stale: the user rotated
+                                    // through another instance since our last mirror update
+                                    current.chains.merge(username, chain, (held, fetched) -> fetched.size() > held.size() ? fetched : held);
                                     current.reverseLookup.putIfAbsent(key, username);
                                     if (! current.usernames.contains(username))
                                         current.usernames.add(username);
