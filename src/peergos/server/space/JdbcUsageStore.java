@@ -424,17 +424,19 @@ public class JdbcUsageStore implements UsageStore {
 
     private PublicKeyHash getOwnerKey(PublicKeyHash writer, Connection conn) {
         try (PreparedStatement search = conn.prepareStatement(
-                "SELECT parent_id FROM ownedkeys WHERE owned_id = ?;")) {
+                // by key hash, as a writer removed during the climb, as the queue may, then just has no parent
+                "SELECT p.key_hash FROM ownedkeys o INNER JOIN writers p ON o.parent_id = p.id " +
+                        "INNER JOIN writers c ON o.owned_id = c.id WHERE c.key_hash = ?;")) {
+            getWriterId(writer, conn);
             PublicKeyHash current = writer;
             // a key named under itself, or a cycle of them, ends the walk as a key with no parent does
             Set<PublicKeyHash> seen = new HashSet<>();
             while (seen.add(current)) {
-                int writerId = getWriterId(current, conn);
-                search.setInt(1, writerId);
+                search.setBytes(1, current.toBytes());
                 ResultSet resultSet = search.executeQuery();
                 PublicKeyHash next = null;
                 while (next == null && resultSet.next()) {
-                    PublicKeyHash parent = getWriter(resultSet.getInt(1), conn);
+                    PublicKeyHash parent = PublicKeyHash.decode(resultSet.getBytes(1));
                     if (! seen.contains(parent))
                         next = parent;
                 }
@@ -764,18 +766,6 @@ public class JdbcUsageStore implements UsageStore {
                     owners.put(writer, owner);
             }
             return owner;
-        } catch (SQLException sqe) {
-            LOG.log(Level.WARNING, sqe.getMessage(), sqe);
-            throw new RuntimeException(sqe);
-        }
-    }
-
-    private PublicKeyHash getWriter(int writerId, Connection conn) {
-        try (PreparedStatement search = conn.prepareStatement("SELECT key_hash FROM writers WHERE id = ?;")) {
-            search.setInt(1, writerId);
-            ResultSet resultSet = search.executeQuery();
-            resultSet.next();
-            return PublicKeyHash.decode(resultSet.getBytes(1));
         } catch (SQLException sqe) {
             LOG.log(Level.WARNING, sqe.getMessage(), sqe);
             throw new RuntimeException(sqe);
