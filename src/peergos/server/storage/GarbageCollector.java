@@ -6,7 +6,7 @@ import peergos.server.space.*;
 import peergos.server.util.*;
 import peergos.shared.*;
 import peergos.shared.cbor.*;
-import peergos.shared.corenode.CoreNode;
+import peergos.shared.corenode.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.Cid;
@@ -118,7 +118,29 @@ public class GarbageCollector {
         garbageCollector.start();
     }
 
+    /** Every identity the user has had. A write is recorded under the identity its cap names, which is the one the
+     *  user had when the cap was made, so after a rotation a user's blocks and transactions are under several. Empty
+     *  if they can't be found, as collecting under only some of them could delete a block a write is still using. */
+    private static Optional<Set<PublicKeyHash>> identities(String username, PublicKeyHash owner, CoreNode core) {
+        try {
+            Set<PublicKeyHash> res = new HashSet<>();
+            res.add(owner);
+            core.getChain(username).join().forEach(link -> res.add(link.owner));
+            return Optional.of(res);
+        } catch (Exception e) {
+            LOG.log(Level.SEVERE, "Skipping GC for " + username + ": couldn't get its identities", e);
+            return Optional.empty();
+        }
+    }
+
+    private static List<Cid> openTransactionBlocks(Set<PublicKeyHash> identities, DeletableContentAddressedStorage storage) {
+        return identities.stream()
+                .flatMap(id -> storage.getOpenTransactionBlocks(id).stream())
+                .toList();
+    }
+
     private static void listBlocks(PublicKeyHash owner,
+                                   Set<PublicKeyHash> identities,
                                    SqliteBlockReachability reachability,
                                    CidVersionInfiniFilter inRdb,
                                    boolean listFromBlockstore,
@@ -133,9 +155,10 @@ public class GarbageCollector {
             storage.getAllRawBlockVersions(owner, versions -> reachability.addBlocks(versions.stream()
                     .filter(v ->  !inRdb.has(v))
                     .toList()));
-            metadata.listCbor(owner, versions -> reachability.addBlocks(versions.stream()
-                    .filter(v ->  !inRdb.has(v))
-                    .toList()));
+            for (PublicKeyHash identity : identities)
+                metadata.listCbor(identity, versions -> reachability.addBlocks(versions.stream()
+                        .filter(v ->  !inRdb.has(v))
+                        .toList()));
         }
     }
 
@@ -427,7 +450,6 @@ public class GarbageCollector {
             String username = p.left;
 
             // TODO: do GC in O(1) RAM with a bloom filter?: mark into bloom. Then list and check bloom to delete.
-            storage.clearOldTransactions(owner, System.currentTimeMillis() - 24*3600*1000L);
             long t0 = System.nanoTime();
             Path reachabilityDbFile = reachabilityDbDir.resolve("reachability")
                     .resolve("reachability-" + username + ".sqlite");
@@ -454,6 +476,11 @@ public class GarbageCollector {
                 }
             }
             LOG.info("Starting GC for " + username);
+            Optional<Set<PublicKeyHash>> identities = identities(username, owner, core);
+            if (identities.isEmpty())
+                continue;
+            for (PublicKeyHash identity : identities.get())
+                storage.clearOldTransactions(identity, System.currentTimeMillis() - 24*3600*1000L);
             SqliteBlockReachability reachability = SqliteBlockReachability.createReachabilityDb(reachabilityDbFile);
             // First build a bloom (infini) filter of the block versions in RDB
             // then use this to efficiently filter the blockstore listing
@@ -463,12 +490,12 @@ public class GarbageCollector {
             reachability.applyToAllVersions(versions -> versions.forEach(inRdb::add));
             // Versions are only relevant for versioned S3 buckets, otherwise version is null
             // For S3, clients write raw blocks directly, we need to get their version directly from S3
-            listBlocks(owner, reachability, inRdb, listFromBlockstore, storage, metadata);
+            listBlocks(owner, identities.get(), reachability, inRdb, listFromBlockstore, storage, metadata);
             long t1 = System.nanoTime();
             long nBlocks = reachability.size();
             LOG.info("Listing " + nBlocks + " blocks took " + (t1 - t0) / 1_000_000_000 + "s");
 
-            List<Cid> pending = storage.getOpenTransactionBlocks(owner);
+            List<Cid> pending = openTransactionBlocks(identities.get(), storage);
             long t2 = System.nanoTime();
             if (! pending.isEmpty())
                 LOG.info("Listing " + pending.size() + " pending blocks took " + (t2 - t1) / 1_000_000_000 + "s");
@@ -537,7 +564,7 @@ public class GarbageCollector {
             // A write that started after the pending listing above may have reused a block we listed as
             // unreachable. Pending must be re-read before pointers, as a write commits its pointer before
             // closing its transaction.
-            List<Cid> pendingAgain = storage.getOpenTransactionBlocks(owner);
+            List<Cid> pendingAgain = openTransactionBlocks(identities.get(), storage);
             Map<PublicKeyHash, byte[]> changedPointers = writerPointers(owner, username, usage, pointers, storage, markFailures)
                     .entrySet().stream()
                     .filter(e -> ! allPointers.containsKey(e.getKey()) || ! Arrays.equals(e.getValue(), allPointers.get(e.getKey())))

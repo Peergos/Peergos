@@ -106,6 +106,35 @@ public class IdentityRotationTests {
         Assert.assertArrayEquals(later, read(UserContext.fromSecretLinkV2(laterLink, () -> Futures.of(""), network.clear(), crypto).join(), laterFile));
     }
 
+    /** GC protects an open write recorded under the new identity, though it reaches the old one through the usage
+     *  store: it looks under every identity the user has had */
+    @Test
+    public void gcProtectsAnOpenWriteUnderTheNewIdentity() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword();
+        PublicKeyHash oldId = ensureSignedUp(username, password, network.clear(), crypto).signer.publicKeyHash;
+        SigningPrivateKeyAndPublicHash newId = signIn(username, password, true).signer;
+        Assert.assertNotEquals(oldId, newId.publicKeyHash);
+        PublicKeyHash owner = newId.publicKeyHash;
+
+        TransactionId open = service.storage.startTransaction(owner).join();
+        Cid inFlight = service.storage.putRawBatch(owner, newId, List.of(crypto.random.randomBytes(1000)), open, x -> {}, crypto.hasher)
+                .join().get(0);
+
+        service.gc.collect(x -> Futures.of(true));
+
+        Assert.assertTrue("an open write's block is kept", present(owner, inFlight));
+        service.storage.closeTransaction(owner, open).join();
+    }
+
+    private static boolean present(PublicKeyHash owner, Cid block) {
+        try {
+            return service.storage.getRaw(owner, block, Optional.empty()).join().isPresent();
+        } catch (Exception absent) {
+            return false;
+        }
+    }
+
     /** With hybrid writers too, the identity moves first, so the writers' move sends our shares again under it */
     @Test
     public void theHybridWriterMoveFollowsTheNewIdentity() {
