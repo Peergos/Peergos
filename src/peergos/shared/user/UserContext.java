@@ -209,7 +209,8 @@ public class UserContext {
                         progressCallback.accept("Logging in");
                         return login(username, userWithRoot, mfa, cacheMfaLoginData, forceProxy, pair, network, crypto, progressCallback, Optional.empty());
                     });
-                }).thenCompose(ctx -> ctx.isPostQuantum() ? Futures.of(ctx) : ctx.ensurePostQuantum(password, mfa, progressCallback)
+                }).thenCompose(ctx -> ctx.refreshOwnChain().thenApply(x -> ctx))
+                .thenCompose(ctx -> ctx.isPostQuantum() ? Futures.of(ctx) : ctx.ensurePostQuantum(password, mfa, progressCallback)
                         .thenCompose(updated -> updated ?
                                 signIn(username, password, mfa, false, forceProxy, network, crypto, t -> {}):
                                 Futures.of(ctx)))
@@ -251,6 +252,20 @@ public class UserContext {
                     return ctx;
                 })
                 .exceptionally(Futures::logAndThrow);
+    }
+
+    /** Our chain as we pinned it is from before an identity change that stopped after its chain update, when it
+     *  doesn't name the identity we sign as: take the server's, which is checked against ours.
+     */
+    private CompletableFuture<Boolean> refreshOwnChain() {
+        return Futures.asyncExceptionally(() -> network.coreNode.getChain(username)
+                        .thenCompose(chain -> chain.isEmpty() || chain.get(chain.size() - 1).owner.equals(signer.publicKeyHash) ?
+                                Futures.of(true) :
+                                network.coreNode.updateUser(username)),
+                t -> {
+                    LOG.log(Level.WARNING, "Couldn't refresh our own chain", t);
+                    return Futures.of(false);
+                });
     }
 
     public static CompletableFuture<UserContext> signIn(String username,
@@ -715,13 +730,14 @@ public class UserContext {
                             .thenCompose(started -> {
                                 if (started.isEmpty())
                                     return Futures.of(false);
-                                UserStaticData.EntryPoints entries = started.get();
+                                UserStaticData stored = started.get().left;
+                                UserStaticData.EntryPoints entries = started.get().right;
                                 SigningPrivateKeyAndPublicHash oldId = withHash(entries.previousIdentity.get());
                                 SigningPrivateKeyAndPublicHash newId = withHash(entries.identity.get());
                                 return network.coreNode.getChain(username).thenCompose(chain -> {
                                     UserPublicKeyLink tail = chain.get(chain.size() - 1);
                                     if (tail.owner.equals(newId.publicKeyHash))
-                                        return setEntryPoints(entries.rotated(), loginRoot, loginPub, newId);
+                                        return finishRotation(stored, entries, loginRoot, loginPub, loginSecret, newId, mfa);
                                     if (! tail.owner.equals(oldId.publicKeyHash))
                                         throw new IllegalStateException("Our chain names neither our identity nor the one replacing it");
                                     return registerIdentity(oldId, newId, ownedSigners)
@@ -731,7 +747,7 @@ public class UserContext {
                                             .thenCompose(updated -> {
                                                 if (! updated)
                                                     throw new IllegalStateException("Couldn't register our new identity");
-                                                return setEntryPoints(entries.rotated(), loginRoot, loginPub, newId);
+                                                return finishRotation(stored, entries, loginRoot, loginPub, loginSecret, newId, mfa);
                                             });
                                 });
                             });
@@ -743,14 +759,14 @@ public class UserContext {
      *
      * @return empty if our home server can't make the write conditional, so we mustn't start
      */
-    private CompletableFuture<Optional<UserStaticData.EntryPoints>> startRotation(Pair<UserStaticData, UserStaticData.EntryPoints> login,
+    private CompletableFuture<Optional<Pair<UserStaticData, UserStaticData.EntryPoints>>> startRotation(Pair<UserStaticData, UserStaticData.EntryPoints> login,
                                                                                   SymmetricKey loginRoot,
                                                                                   PublicSigningKey loginPub,
                                                                                   SecretSigningKey loginSecret,
                                                                                   Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa) {
         UserStaticData.EntryPoints current = login.right;
         if (current.previousIdentity.isPresent())
-            return Futures.of(Optional.of(current));
+            return Futures.of(Optional.of(login));
         return homeChecksLoginWrites(login.left, loginPub).thenCompose(checks -> {
             if (! checks) {
                 LOG.info("Not replacing the identity of " + username + ", as our home server can't make a login write conditional");
@@ -759,13 +775,36 @@ public class UserContext {
             UserStaticData.EntryPoints started = current.rotatingTo(SigningKeyPair.randomSlhdsa(crypto.random, crypto.slhdsa));
             LoginData write = new LoginData(username, new UserStaticData(started, loginRoot), loginPub, Optional.empty(), Optional.of(login.left));
             return network.account.setLoginData(write, signer, false).thenCompose(set -> set ?
-                    Futures.of(Optional.of(started)) :
+                    Futures.of(Optional.of(new Pair<>(write.entryPoints, started))) :
                     getLoginData(username, loginPub, loginSecret, loginRoot, mfa, false, false, network).thenApply(again -> {
                         if (again.right.previousIdentity.isEmpty())
                             throw new IllegalStateException("Our entry points changed as we started replacing our identity");
-                        return Optional.of(again.right);
+                        return Optional.of(again);
                     }));
         });
+    }
+
+    /** Drop the previous identity from our entry points, if they are still the ones we began from. A device that
+     *  stalled here would otherwise put them back over a password change made since on another, with the old
+     *  password's login key, and neither password would log in.
+     */
+    private CompletableFuture<Boolean> finishRotation(UserStaticData stored,
+                                                      UserStaticData.EntryPoints entries,
+                                                      SymmetricKey loginRoot,
+                                                      PublicSigningKey loginPub,
+                                                      SecretSigningKey loginSecret,
+                                                      SigningPrivateKeyAndPublicHash newId,
+                                                      Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa) {
+        LoginData write = new LoginData(username, new UserStaticData(entries.rotated(), loginRoot), loginPub, Optional.empty(), Optional.of(stored));
+        return network.account.setLoginData(write, newId, false).thenCompose(set -> set ?
+                Futures.of(true) :
+                // another device finished it, or the password changed and our login key is no longer the reader
+                getLoginData(username, loginPub, loginSecret, loginRoot, mfa, false, false, network).thenApply(again -> {
+                    if (again.right.previousIdentity.isPresent() || again.right.identity.isEmpty()
+                            || ! again.right.identity.get().publicSigningKey.equals(entries.identity.get().publicSigningKey))
+                        throw new IllegalStateException("Our entry points changed as we replaced our identity");
+                    return true;
+                }));
     }
 
     /** Whether our home server refuses a login write whose condition doesn't hold. An older one ignores the condition
@@ -809,26 +848,34 @@ public class UserContext {
                     return Futures.errored(new IllegalStateException("Can't give our new identity the key " + owned));
                 return OwnerProof.build(ownedSigner, newHash);
             };
-            return OwnerProof.build(newId, oldHash)
-                    .thenCompose(proof -> writeSynchronizer.applyUpdate(oldHash, oldId, (wd, tid) -> wd.directOwnedKeys(oldHash, network.dhtClient, crypto.hasher)
-                            .thenCompose(owned -> owned.contains(newHash) ?
-                                    Futures.of(wd) :
-                                    wd.addOwnedKey(oldHash, oldId, proof, network.dhtClient, crypto.hasher))))
-                    .thenCompose(v -> {
-                        WriterData old = v.get(oldHash).props.get();
-                        return getWriterDataIfPresent(network.dhtClient, network.mutable, oldHash, newHash)
-                                .thenCompose(existing -> {
-                                    if (existing.isEmpty())
-                                        writeSynchronizer.putEmpty(oldHash, newHash);
-                                    return Futures.reduceAll(old.namedOwnedKeys.entrySet(), new TreeMap<String, OwnerProof>(),
+            // What the new identity has as we begin: nothing, or the copy an earlier try of ours made. Another
+            // device may finish this rotation while we are part way, and go on to use the new identity, whose
+            // data is then no longer ours to replace with a copy of the old one's.
+            return getWriterDataIfPresent(network.dhtClient, network.mutable, oldHash, newHash).thenCompose(atStart -> {
+                Optional<byte[]> seen = atStart.flatMap(c -> c.props).map(WriterData::serialize);
+                if (atStart.isEmpty())
+                    writeSynchronizer.putEmpty(oldHash, newHash);
+                return OwnerProof.build(newId, oldHash)
+                        .thenCompose(proof -> writeSynchronizer.applyUpdate(oldHash, oldId, (wd, tid) -> wd.directOwnedKeys(oldHash, network.dhtClient, crypto.hasher)
+                                .thenCompose(owned -> owned.contains(newHash) ?
+                                        Futures.of(wd) :
+                                        wd.addOwnedKey(oldHash, oldId, proof, network.dhtClient, crypto.hasher))))
+                        .thenCompose(v -> {
+                            WriterData old = v.get(oldHash).props.get();
+                            return Futures.reduceAll(old.namedOwnedKeys.entrySet(), new TreeMap<String, OwnerProof>(),
                                             (acc, e) -> reprove.apply(e.getValue().ownedKey).thenApply(p -> {
                                                 acc.put(e.getKey(), p);
                                                 return acc;
                                             }),
-                                            (a, b) -> b);
-                                })
-                                .thenCompose(named -> writeSynchronizer.applyUpdate(oldHash, newId,
-                                        (current, tid) -> OwnedKeyChamp.createEmpty(oldHash, newId, network.dhtClient, crypto.hasher, tid)
+                                            (a, b) -> b)
+                                    .thenCompose(named -> writeSynchronizer.applyUpdate(oldHash, newId, (current, tid) -> {
+                                        // an identity's data names its login algorithm, which the empty one we began from doesn't
+                                        boolean asWeBegan = seen.isPresent() ?
+                                                Arrays.equals(current.serialize(), seen.get()) :
+                                                current.generationAlgorithm.isEmpty();
+                                        if (! asWeBegan)
+                                            return Futures.of(current);
+                                        return OwnedKeyChamp.createEmpty(oldHash, newId, network.dhtClient, crypto.hasher, tid)
                                                 .thenCompose(ownedRoot -> {
                                                     WriterData base = new WriterData(newHash, old.generationAlgorithm, old.publicData,
                                                             old.followRequestReceiver, Optional.of(ownedRoot), named, Optional.empty(),
@@ -840,8 +887,10 @@ public class UserContext {
                                                                             reprove.apply(p.left).thenCompose(proof ->
                                                                                     nwd.addOwnedKey(oldHash, newId, proof, network.dhtClient, crypto.hasher)),
                                                                     network.dhtClient));
-                                                })));
-                    });
+                                                });
+                                    }));
+                        });
+            });
         });
     }
 

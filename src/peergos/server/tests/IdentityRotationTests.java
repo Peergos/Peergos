@@ -234,6 +234,43 @@ public class IdentityRotationTests {
         assertWorks(finished, PathUtil.get(username, "a.bin"), data);
     }
 
+    /** Stopped once the old identity owns the new one and the new one has its WriterData, before the chain names it:
+     *  the next login redoes those commits, which change nothing now, and finishes */
+    @Test
+    public void aRotationStoppedBeforeTheChainUpdateIsFinished() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword();
+        UserContext user = ensureSignedUp(username, password, network.clear(), crypto);
+        byte[] data = upload(user, "a.bin");
+        PublicKeyHash old = user.signer.publicKeyHash;
+
+        CoreNode refusing = (CoreNode) java.lang.reflect.Proxy.newProxyInstance(CoreNode.class.getClassLoader(), new Class[]{CoreNode.class},
+                (proxy, m, a) -> {
+                    if (m.getName().equals("updateChain"))
+                        return Futures.errored(new IllegalStateException("Stopped"));
+                    try {
+                        return m.invoke(service.coreNode, a);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        NetworkAccess stopping = NetworkAccess.buildBuffered(service.storage, service.bats, refusing, service.account,
+                service.mutable, 0, service.social, service.controller, service.usage, service.serverMessages,
+                crypto.hasher, Arrays.asList("peergos"), false);
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+        UserContext stopped = UserContext.signIn(username, password, UserTests::noMfa, stopping, crypto).join();
+        Assert.assertEquals(old, stopped.signer.publicKeyHash);
+        Assert.assertEquals(old, chainTail(username));
+        Assert.assertTrue(entryPoints(username, password, old).previousIdentity.isPresent());
+
+        UserContext finished = signIn(username, password, true);
+        Assert.assertNotEquals(old, finished.signer.publicKeyHash);
+        Assert.assertEquals(finished.signer.publicKeyHash, chainTail(username));
+        Assert.assertEquals(PublicSigningKey.Type.SlhdsaSha2_128f, identityType(finished));
+        Assert.assertFalse(finished.needsIdentityRotation());
+        assertWorks(finished, PathUtil.get(username, "a.bin"), data);
+    }
+
     /** Stopped once the chain names the new identity, before our entry points drop the old one: the next login signs
      *  as the new identity, and finishes */
     @Test
