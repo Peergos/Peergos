@@ -247,7 +247,7 @@ public class MoveAcrossWritingSpacesTests {
         FileWrapper from = owner.getByPath(moved.getParent()).join().get();
         FileWrapper to = owner.getByPath(target).join().get();
         RetrievedCapability root = dir.getPointer();
-        CryptreeNode reparented = root.fileAccess.withParentLink(root.getParentKey(),
+        CryptreeNode reparented = root.fileAccess.withParentLink(root.capability.rBaseKey,
                 new RelativeCapability(Optional.empty(), to.getLocation().getMapKey(), to.writableFilePointer().bat,
                         to.getParentKey(), Optional.empty()));
         List<FileWrapper> descendants = dir.getChildren(crypto.hasher, owner.network).join().stream()
