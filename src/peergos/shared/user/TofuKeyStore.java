@@ -83,8 +83,6 @@ public class TofuKeyStore implements Cborable {
                     // lookups of different users complete on different threads
                     return mergedFuture.thenApply(merged -> {
                         synchronized (this) {
-                            if (isExpired)
-                                expired.remove(username);
                             chains.put(username, merged);
                             reverseLookup.put(last.owner, username);
                         }
@@ -127,7 +125,8 @@ public class TofuKeyStore implements Cborable {
                 Stream.concat(chains.entrySet().stream(), expired.entrySet().stream())
                         .collect(Collectors.toMap(
                                 e -> e.getValue().get(e.getValue().size() - 1).owner,
-                                e -> e.getKey())));
+                                e -> e.getKey(),
+                                (live, old) -> live)));
     }
 
     @Override
@@ -137,8 +136,9 @@ public class TofuKeyStore implements Cborable {
                 new CborObject.CborList(chain.stream()
                         .map(link -> link.toCbor())
                         .collect(Collectors.toList()))));
-        serialise.accept(chains);
+        // the pki is append only, so a renewed chain stays in expired too, and the live one wins
         serialise.accept(expired);
+        serialise.accept(chains);
         return CborObject.CborMap.build(state);
     }
 

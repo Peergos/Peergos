@@ -134,6 +134,22 @@ public class UserPublicKeyLinkTests {
     }
 
     @Test
+    public void aRenewedExpiredChainIsKeptAndTheRenewalWins() throws Exception {
+        SigningKeyPair user = SigningKeyPair.random(new SafeRandomJava(), new Ed25519Java());
+        SigningPrivateKeyAndPublicHash signer = new SigningPrivateKeyAndPublicHash(putPublicSigningKey(user), user.secretSigningKey);
+        String username = "someuser";
+        List<UserPublicKeyLink> lapsed = UserPublicKeyLink.createInitial(signer, username, LocalDate.now().minusDays(1), id).join();
+        List<UserPublicKeyLink> renewed = UserPublicKeyLink.createInitial(signer, username, LocalDate.now().plusYears(1), id).join();
+
+        TofuKeyStore store = new TofuKeyStore(new HashMap<>(), new HashMap<>(Map.of(username, lapsed)));
+        Assert.assertTrue(store.updateChain(username, renewed, ipfs).join());
+        Assert.assertEquals(renewed, store.getChain(username));
+        Assert.assertEquals(Optional.of(username), store.getUsername(signer.publicKeyHash));
+        TofuKeyStore reloaded = TofuKeyStore.fromCbor(CborObject.fromByteArray(store.serialize()));
+        Assert.assertEquals(renewed, reloaded.getChain(username));
+    }
+
+    @Test
     public void repeatedPassword() throws Exception {
         SigningKeyPair oldUser = SigningKeyPair.random(new SafeRandomJava(), new Ed25519Java());
         SigningKeyPair newUser = SigningKeyPair.random(new SafeRandomJava(), new Ed25519Java());
