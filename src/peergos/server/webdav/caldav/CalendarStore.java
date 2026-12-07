@@ -2,11 +2,17 @@ package peergos.server.webdav.caldav;
 
 import peergos.shared.user.UserContext;
 import peergos.shared.user.fs.FileWrapper;
+import peergos.shared.util.Futures;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.stream.Collectors;
 
 /**
  * The calendar data the web calendar app reads and writes, presented as flat collections.
@@ -47,23 +53,69 @@ public class CalendarStore extends AppDataStore {
                 "default", "My Calendar", "#00a9ff");
     }
 
+    /** Every shard at once: one after another, a calendar spanning years costs a round trip per month. */
     @Override
     protected List<ObjectRef> readObjects(String directory) {
-        List<ObjectRef> objects = new ArrayList<>();
+        List<CompletableFuture<List<ObjectRef>>> shards = new ArrayList<>();
         for (FileWrapper shard : children(collectionPath(directory))) {
             if (! shard.isDirectory())
                 continue;
-            if (shard.getName().equals(RECURRING_DIR) || shard.getName().equals(TASKS_DIR)
-                || shard.getName().equals(SHARED_DIR)) {
-                collect(shard, shard.getName(), objects);
-            } else if (isYear(shard.getName())) {
-                for (FileWrapper month : children(shard)) {
-                    if (month.isDirectory())
-                        collect(month, shard.getName() + "/" + month.getName(), objects);
-                }
+            String name = shard.getName();
+            if (name.equals(RECURRING_DIR) || name.equals(TASKS_DIR) || name.equals(SHARED_DIR)) {
+                shards.add(collect(shard, name));
+            } else if (isYear(name)) {
+                shards.add(childrenAsync(shard).thenCompose(months -> Futures.combineAllInOrder(months.stream()
+                                .filter(FileWrapper::isDirectory)
+                                .map(month -> collect(month, name + "/" + month.getName()))
+                                .collect(Collectors.toList())))
+                        .thenApply(CalendarStore::flatten));
             }
         }
-        return objects;
+        return flatten(Futures.combineAllInOrder(shards).join());
+    }
+
+    private static List<ObjectRef> flatten(List<List<ObjectRef>> parts) {
+        return parts.stream().flatMap(List::stream).collect(Collectors.toList());
+    }
+
+    /**
+     * Whether an object matches a query from where it is filed alone, so its content need not be
+     * fetched; empty when only the content can say. Only ever answers what shardFor guarantees:
+     * tasks and nothing else are in tasks/, and a month holds objects starting in it - give or
+     * take a day, for a writer that filed a floating or all-day start by its own zone.
+     */
+    public static Optional<Boolean> matchesByShard(ObjectRef object, Filter filter) {
+        Optional<String> type = filter.componentType();
+        if (object.shard.equals(TASKS_DIR))
+            return type.isPresent() && ! type.get().equals(TASK_COMPONENT) ? Optional.of(false) : Optional.empty();
+        Optional<Instant> monthStart = monthStart(object.shard);
+        if (monthStart.isEmpty() && ! object.shard.equals(RECURRING_DIR))
+            return Optional.empty();
+        if (type.isPresent() && type.get().equals(TASK_COMPONENT))
+            return Optional.of(false);
+        if (monthStart.isPresent() && filter.rangeEnd().isPresent()
+                && ! monthStart.get().minus(Duration.ofDays(1)).isBefore(filter.rangeEnd().get()))
+            return Optional.of(false);
+        // A query for events alone may match the odd journal entry too, which is allowed:
+        // the client filters again.
+        if (type.equals(Optional.of("VEVENT")) && filter.rangeStart().isEmpty() && filter.rangeEnd().isEmpty())
+            return Optional.of(true);
+        return Optional.empty();
+    }
+
+    private static Optional<Instant> monthStart(String shard) {
+        String[] parts = shard.split("/");
+        if (parts.length != 2 || ! isYear(parts[0]))
+            return Optional.empty();
+        try {
+            int month = Integer.parseInt(parts[1]);
+            if (month < 1 || month > 12)
+                return Optional.empty();
+            return Optional.of(java.time.LocalDate.of(Integer.parseInt(parts[0]), month, 1)
+                    .atStartOfDay(ZoneOffset.UTC).toInstant());
+        } catch (NumberFormatException e) {
+            return Optional.empty();
+        }
     }
 
     @Override

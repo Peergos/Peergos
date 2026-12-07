@@ -34,6 +34,18 @@ public final class Filter {
         return new Filter(Optional.empty(), Optional.empty(), Optional.empty());
     }
 
+    public Optional<String> componentType() {
+        return componentType;
+    }
+
+    public Optional<Instant> rangeStart() {
+        return rangeStart;
+    }
+
+    public Optional<Instant> rangeEnd() {
+        return rangeEnd;
+    }
+
     public boolean isEverything() {
         return componentType.isEmpty() && rangeStart.isEmpty() && rangeEnd.isEmpty();
     }
