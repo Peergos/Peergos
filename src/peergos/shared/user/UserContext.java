@@ -205,11 +205,13 @@ public class UserContext {
             SecretGenerationAlgorithm algorithm = WriterData.fromCbor(pair.right).generationAlgorithm
                     .orElseThrow(() -> new IllegalStateException("No login algorithm specified in user data!"));
             progressCallback.accept("Generating keys");
-            return UserUtil.generateUser(username, password, crypto, algorithm)
+            return Futures.asyncExceptionally(() -> UserUtil.generateUser(username, password, crypto, algorithm)
                     .thenCompose(userWithRoot -> {
                         progressCallback.accept("Logging in");
                         return login(username, userWithRoot, mfa, cacheMfaLoginData, forceProxy, pair, network, crypto, progressCallback, Optional.empty());
-                    });
+                    }),
+                    t -> loginWithPreviousAlgorithm(username, password, algorithm, mfa, cacheMfaLoginData, forceProxy, pair,
+                            network, crypto, progressCallback, t));
                 }).thenCompose(ctx -> ctx.refreshOwnChain().thenApply(x -> ctx))
                 .thenCompose(ctx -> ctx.isPostQuantum() ? Futures.of(ctx) : ctx.ensurePostQuantum(password, mfa, progressCallback)
                         .thenCompose(updated -> updated ?
@@ -256,6 +258,51 @@ public class UserContext {
                     return ctx;
                 })
                 .exceptionally(Futures::logAndThrow);
+    }
+
+    /** A password changed from a session signing as our previous identity, while another device replaced it, put
+     *  its new login algorithm in the previous identity's data, which the replacement had already copied. Log in with
+     *  that one, and give it to our identity, whose login algorithm then matches our login data again.
+     */
+    private static CompletableFuture<UserContext> loginWithPreviousAlgorithm(String username,
+                                                                             String password,
+                                                                             SecretGenerationAlgorithm tried,
+                                                                             Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                                             boolean cacheMfaLoginData,
+                                                                             boolean forceProxy,
+                                                                             Pair<PointerUpdate, CborObject> pair,
+                                                                             NetworkAccess network,
+                                                                             Crypto crypto,
+                                                                             Consumer<String> progressCallback,
+                                                                             Throwable failure) {
+        String message = Exceptions.getRootCause(failure).getMessage();
+        if (message == null || ! message.contains("Incorrect"))
+            return Futures.errored(failure);
+        return Futures.asyncExceptionally(() -> network.coreNode.getChain(username).thenCompose(chain -> {
+                    if (chain.size() < 2)
+                        return Futures.errored(failure);
+                    PublicKeyHash previous = chain.get(chain.size() - 2).owner;
+                    return getWriterDataCbor(network.dhtClient, network.mutable, previous, previous).thenCompose(prev -> {
+                        Optional<SecretGenerationAlgorithm> algorithm = WriterData.fromCbor(prev.right).generationAlgorithm;
+                        if (algorithm.isEmpty() || sameAlgorithm(algorithm.get(), tried))
+                            return Futures.errored(failure);
+                        return UserUtil.generateUser(username, password, crypto, algorithm.get())
+                                .thenCompose(userWithRoot -> login(username, userWithRoot, mfa, cacheMfaLoginData, forceProxy, pair,
+                                        network, crypto, progressCallback, Optional.empty()))
+                                .thenCompose(ctx -> ctx.takeAlgorithm(algorithm.get()).thenApply(x -> ctx));
+                    });
+                }),
+                t -> Futures.errored(failure));
+    }
+
+    private static boolean sameAlgorithm(SecretGenerationAlgorithm a, SecretGenerationAlgorithm b) {
+        return Arrays.equals(a.serialize(), b.serialize());
+    }
+
+    private CompletableFuture<Boolean> takeAlgorithm(SecretGenerationAlgorithm algorithm) {
+        LOG.info("Taking the login algorithm of the previous identity of " + username);
+        return writeSynchronizer.applyUpdate(signer.publicKeyHash, signer, (wd, tid) -> Futures.of(wd.withAlgorithm(algorithm)))
+                .thenApply(v -> true);
     }
 
     /** Our chain as we pinned it is from before an identity change that stopped after its chain update, when it
@@ -528,12 +575,18 @@ public class UserContext {
                             return (legacyAccount ?
                                     Futures.of(new Pair<>(userData.staticData.get(), userData.staticData.get())) :
                                     getLoginData(username, loginPub, loginSecret, loginRoot, mfa, false, false, network))
-                                    .thenCompose(entryData -> BoxingKeyPair.randomHybrid(crypto)
+                                    .thenCompose(entryData -> Futures.asyncExceptionally(() -> BoxingKeyPair.randomHybrid(crypto)
                                             .thenCompose(newBoxer -> writeSynchronizer.applyComplexUpdate(signer.publicKeyHash, signer,
                                                     (s, c) -> IpfsTransaction.call(signer.publicKeyHash,
                                                             tid -> updateBoxerAndCommit(s, username, newBoxer, entryData.left,
                                                                     loginPub, signer, loginRoot, c, crypto, network, tid), network.dhtClient)))
-                                            .thenApply(x -> true)
+                                            .thenApply(x -> true),
+                                            t -> {
+                                                if (! LOGIN_DATA_CHANGED.equals(Exceptions.getRootCause(t).getMessage()))
+                                                    return Futures.errored(t);
+                                                LOG.info("Not upgrading our boxing key this login, as our login data changed meanwhile");
+                                                return Futures.of(false);
+                                            })
                                     );
                         });
             });
@@ -710,21 +763,27 @@ public class UserContext {
      *  which names a login algorithm. It owns nothing our identity doesn't, so the next change leaves it behind.
      */
     private CompletableFuture<Set<PublicKeyHash>> abandonedIdentities(WriterData wd, Set<PublicKeyHash> unknown) {
+        return abandonedIdentities(wd, unknown, false);
+    }
+
+    /** @param stored whether only an identity whose data was stored counts, as a replacement of ours stores it before
+     *               it can be dropped, unlike a legacy password change */
+    private CompletableFuture<Set<PublicKeyHash>> abandonedIdentities(WriterData wd, Set<PublicKeyHash> unknown, boolean stored) {
         Set<PublicKeyHash> named = wd.namedOwnedKeys.values().stream().map(p -> p.ownedKey).collect(Collectors.toSet());
         return network.coreNode.getChain(username).thenCompose(chain -> {
             Set<PublicKeyHash> inChain = chain.stream().map(link -> link.owner).collect(Collectors.toSet());
             List<PublicKeyHash> candidates = unknown.stream()
                     .filter(k -> ! named.contains(k) && ! inChain.contains(k))
                     .collect(Collectors.toList());
-            return abandonedIdentities(candidates);
+            return abandonedIdentities(candidates, stored);
         });
     }
 
-    private CompletableFuture<Set<PublicKeyHash>> abandonedIdentities(List<PublicKeyHash> candidates) {
+    private CompletableFuture<Set<PublicKeyHash>> abandonedIdentities(List<PublicKeyHash> candidates, boolean stored) {
         PublicKeyHash identity = signer.publicKeyHash;
         return Futures.combineAllInOrder(candidates.stream()
                         .map(k -> getWriterDataIfPresent(network.dhtClient, network.mutable, identity, k)
-                                .thenApply(cwd -> cwd.flatMap(c -> c.props).map(props -> props.generationAlgorithm.isPresent()).orElse(true)))
+                                .thenApply(cwd -> cwd.flatMap(c -> c.props).map(props -> props.generationAlgorithm.isPresent()).orElse(! stored)))
                         .collect(Collectors.toList()))
                 .thenApply(abandoned -> IntStream.range(0, candidates.size())
                         .filter(abandoned::get)
@@ -739,8 +798,16 @@ public class UserContext {
                     WriterData wd = cwd.props.get();
                     if (! wd.namedOwnedKeys.isEmpty())
                         return Futures.of(false);
-                    return wd.directOwnedKeys(identity, network.dhtClient, crypto.hasher)
-                            .thenApply(owned -> owned.stream().allMatch(k -> k.equals(home.writer())));
+                    // an identity a replacement stored and then dropped, as it found our entry points changed, is left
+                    // behind
+                    return wd.directOwnedKeys(identity, network.dhtClient, crypto.hasher).thenCompose(owned -> {
+                        Set<PublicKeyHash> others = owned.stream()
+                                .filter(k -> ! k.equals(home.writer()))
+                                .collect(Collectors.toSet());
+                        if (others.isEmpty())
+                            return Futures.of(true);
+                        return abandonedIdentities(wd, others, true).thenApply(abandoned -> abandoned.containsAll(others));
+                    });
                 }));
     }
 
@@ -755,9 +822,10 @@ public class UserContext {
                                                              Consumer<String> progressCallback,
                                                              Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
         progressCallback.accept(UPGRADING_MESSAGE);
-        return WriterData.getWriterData(signer.publicKeyHash, signer.publicKeyHash, network.mutable, network.dhtClient)
-                .thenCompose(cwd -> UserUtil.generateUser(username, password, crypto, cwd.props.flatMap(wd -> wd.generationAlgorithm)
-                        .orElseThrow(() -> new IllegalStateException("No login algorithm specified in user data!"))))
+        CompletableFuture<SecretGenerationAlgorithm> begun = WriterData.getWriterData(signer.publicKeyHash, signer.publicKeyHash, network.mutable, network.dhtClient)
+                .thenApply(cwd -> cwd.props.flatMap(wd -> wd.generationAlgorithm)
+                        .orElseThrow(() -> new IllegalStateException("No login algorithm specified in user data!")));
+        return begun.thenCompose(algorithm -> UserUtil.generateUser(username, password, crypto, algorithm))
                 .thenCompose(credentials -> {
                     SymmetricKey loginRoot = credentials.getRoot();
                     PublicSigningKey loginPub = credentials.getUser().publicSigningKey;
@@ -778,17 +846,57 @@ public class UserContext {
                                     if (! tail.owner.equals(oldId.publicKeyHash))
                                         throw new IllegalStateException("Our chain names neither our identity nor the one replacing it");
                                     return registerIdentity(oldId, newId, ownedSigners)
+                                            .thenCompose(x -> requireStillRotatingTo(newId, loginRoot, loginPub, loginSecret, mfa))
                                             .thenCompose(x -> UserPublicKeyLink.createChain(oldId, newId, username,
                                                     LocalDate.now().plusMonths(2), tail.claim.storageProviders))
                                             .thenCompose(claimChain -> updateChainWithRetry(username, claimChain, "", crypto.hasher, network, x -> {}))
                                             .thenCompose(updated -> {
                                                 if (! updated)
                                                     throw new IllegalStateException("Couldn't register our new identity");
-                                                return finishRotation(stored, entries, loginRoot, loginPub, loginSecret, newId, mfa);
+                                                return begun.thenCompose(algorithm -> keepPasswordChange(oldId, newId, algorithm))
+                                                        .thenCompose(x -> finishRotation(stored, entries, loginRoot, loginPub, loginSecret, newId, mfa));
                                             });
                                 });
                             });
                 });
+    }
+
+    /** Our entry points must still hold the identity we are about to put in our chain. Another device's login write
+     *  that didn't make itself conditional on what it read, as an older client's doesn't, may have replaced them since
+     *  we stored it, and a chain naming a key that only our memory holds would lock us out.
+     */
+    private CompletableFuture<Boolean> requireStillRotatingTo(SigningPrivateKeyAndPublicHash newId,
+                                                              SymmetricKey loginRoot,
+                                                              PublicSigningKey loginPub,
+                                                              SecretSigningKey loginSecret,
+                                                              Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa) {
+        return getLoginData(username, loginPub, loginSecret, loginRoot, mfa, false, false, network).thenApply(login -> {
+            UserStaticData.EntryPoints entries = login.right;
+            if (entries.previousIdentity.isEmpty() || entries.identity.isEmpty()
+                    || ! ContentAddressedStorage.hashKey(entries.identity.get().publicSigningKey).equals(newId.publicKeyHash))
+                throw new IllegalStateException("Our entry points changed as we replaced our identity");
+            return true;
+        });
+    }
+
+    /** A session signing as our old identity can change our password until our chain names the new one. That puts the
+     *  new login algorithm in the old identity's data, after we copied it to the new one's: copy it again, or a login
+     *  would derive its key with the algorithm we began with, which matches neither password.
+     */
+    private CompletableFuture<Boolean> keepPasswordChange(SigningPrivateKeyAndPublicHash oldId,
+                                                          SigningPrivateKeyAndPublicHash newId,
+                                                          SecretGenerationAlgorithm begun) {
+        return WriterData.getWriterData(oldId.publicKeyHash, oldId.publicKeyHash, network.mutable, network.dhtClient).thenCompose(old -> {
+            Optional<SecretGenerationAlgorithm> now = old.props.flatMap(wd -> wd.generationAlgorithm);
+            if (now.isEmpty() || sameAlgorithm(now.get(), begun))
+                return Futures.of(true);
+            LOG.info("Our password changed as we replaced our identity, so our new identity takes its login algorithm");
+            return writeSynchronizer.applyUpdate(newId.publicKeyHash, newId, (wd, tid) -> Futures.of(
+                            wd.generationAlgorithm.isPresent() && sameAlgorithm(wd.generationAlgorithm.get(), now.get()) ?
+                                    wd :
+                                    wd.withAlgorithm(now.get())))
+                    .thenApply(v -> true);
+        });
     }
 
     /** Store a new identity beside ours, or take the one another device stored first. Two devices starting at once
@@ -899,7 +1007,11 @@ public class UserContext {
                                         wd.addOwnedKey(oldHash, oldId, proof, network.dhtClient, crypto.hasher))))
                         .thenCompose(v -> {
                             WriterData old = v.get(oldHash).props.get();
-                            return Futures.reduceAll(old.namedOwnedKeys.entrySet(), new TreeMap<String, OwnerProof>(),
+                            return old.directOwnedKeys(oldHash, network.dhtClient, crypto.hasher)
+                                    .thenCompose(owned -> abandonedIdentities(old, owned.stream()
+                                            .filter(k -> ! k.equals(newHash) && ! signers.containsKey(k))
+                                            .collect(Collectors.toSet()), true))
+                                    .thenCompose(abandoned -> Futures.reduceAll(old.namedOwnedKeys.entrySet(), new TreeMap<String, OwnerProof>(),
                                             (acc, e) -> reprove.apply(e.getValue().ownedKey).thenApply(p -> {
                                                 acc.put(e.getKey(), p);
                                                 return acc;
@@ -919,13 +1031,13 @@ public class UserContext {
                                                             old.tree, old.secretLinks, Optional.empty());
                                                     return old.getOwnedKeyChamp(oldHash, network.dhtClient, crypto.hasher)
                                                             .thenCompose(champ -> champ.applyToAllMappings(oldHash, base,
-                                                                    (nwd, p) -> p.left.equals(newHash) ?
+                                                                    (nwd, p) -> p.left.equals(newHash) || abandoned.contains(p.left) ?
                                                                             Futures.of(nwd) :
                                                                             reprove.apply(p.left).thenCompose(proof ->
                                                                                     nwd.addOwnedKey(oldHash, newId, proof, network.dhtClient, crypto.hasher)),
                                                                     network.dhtClient));
                                                 });
-                                    }));
+                                    })));
                         });
             });
         });
@@ -4995,6 +5107,8 @@ public class UserContext {
         }
     }
 
+    private static final String LOGIN_DATA_CHANGED = "Our login data changed since we read it";
+
     private static CompletableFuture<Snapshot> updateBoxerAndCommit(Snapshot version,
                                                                     String username,
                                                                     BoxingKeyPair newBoxer,
@@ -5010,10 +5124,12 @@ public class UserContext {
         WriterData wd = cwd.props.get();
         if (wd.staticData.isEmpty()) {
             UserStaticData updated = new UserStaticData(current.getData(rootKey).withBoxer(newBoxer), rootKey);
-            return network.account.setLoginData(new LoginData(username, updated, loginPublic, Optional.empty()), owner, false)
+            // only over the entry points we read, which another device may have changed since, e.g. to store the
+            // identity it is replacing ours with
+            return network.account.setLoginData(new LoginData(username, updated, loginPublic, Optional.empty(), Optional.of(current)), owner, false)
                     .thenCompose(x -> {
                         if (! x)
-                            throw new IllegalStateException("Couldn't store new social keypair for " + username);
+                            throw new IllegalStateException(LOGIN_DATA_CHANGED);
                         return crypto.hasher.sha256(newBoxer.publicBoxingKey.serialize())
                             .thenCompose(boxerHash -> owner.secret.signMessage(boxerHash, SigningDomain.BOXING_KEY)
                                     .thenCompose(signedBoxerHash -> network.dhtClient.putBoxingKey(owner.publicKeyHash, signedBoxerHash, newBoxer.publicBoxingKey, tid)
