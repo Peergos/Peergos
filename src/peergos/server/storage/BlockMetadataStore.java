@@ -11,21 +11,27 @@ import java.util.stream.*;
 
 public interface BlockMetadataStore {
 
-    Optional<BlockMetadata> get(Cid block);
+    /** The metadata for these blocks, where they are recorded under this owner. A null owner matches no row.
+     *
+     *  Lookups are always owner scoped: the bats in a block's metadata can be supplied by whoever wrote it,
+     *  so a row written under one owner must never be able to authorise a read under another. A miss is
+     *  safe - the caller falls back to reading the block itself and deriving its bats from the bytes.
+     */
+    Map<Cid, BlockMetadata> getAll(PublicKeyHash owner, List<Cid> blocks);
 
-    List<Cid> hasBlocks(List<Cid> blocks);
-
-    Map<Cid, BlockMetadata> getAll(List<Cid> blocks);
+    default Optional<BlockMetadata> get(PublicKeyHash owner, Cid block) {
+        return Optional.ofNullable(getAll(owner, List.of(block)).get(block));
+    }
 
     // within the bound sqlite puts on the parameters of one statement
     int MAX_LOOKUP = 500;
 
-    /** The blocks of these with no metadata recorded under any owner */
-    default List<Cid> unrecorded(List<Cid> blocks) {
+    /** The blocks of these with no metadata recorded under this owner */
+    default List<Cid> unrecorded(PublicKeyHash owner, List<Cid> blocks) {
         List<Cid> res = new ArrayList<>();
         for (int i = 0; i < blocks.size(); i += MAX_LOOKUP) {
             List<Cid> batch = blocks.subList(i, Math.min(i + MAX_LOOKUP, blocks.size()));
-            Map<Cid, BlockMetadata> present = getAll(batch);
+            Map<Cid, BlockMetadata> present = getAll(owner, batch);
             for (Cid c : batch)
                 if (! present.containsKey(c))
                     res.add(c);
@@ -33,36 +39,21 @@ public interface BlockMetadataStore {
         return res;
     }
 
-    /** The metadata for these blocks, but only where they are recorded under this owner.
-     *
-     *  Authorising a read has to use this rather than the owner blind lookup: the bats in a block's
-     *  metadata can be supplied by whoever wrote it, so a row written under one owner must never be
-     *  able to authorise a read under another. A miss is safe - the caller falls back to reading the
-     *  block itself and deriving its bats from the bytes.
-     *
-     *  Legacy rows predating partitioning have a null owner and match no owner, so callers gate this
-     *  on partitioning being complete. A null owner matches no row either.
-     */
-    Map<Cid, BlockMetadata> getAll(PublicKeyHash owner, List<Cid> blocks);
+    /** Update the version of an owner's existing row */
+    void setVersion(PublicKeyHash owner, Cid block, String version);
 
-    /**
-     *
-     * @param block
-     * @return The owner for a block or empty if it is a legacy block
-     */
-    Optional<PublicKeyHash> getOwner(Cid block);
-
-    void setOwner(PublicKeyHash owner, Cid block);
-
-    void setOwnerAndVersion(PublicKeyHash owner, Cid block, String version);
-
+    /** Rows are keyed by owner and cid, so each owner holding a block has its own row. A null owner is not stored. */
     void put(PublicKeyHash owner, Cid block, String version, BlockMetadata meta);
 
-    void remove(Cid block);
+    /** Remove only this owner's rows */
+    void remove(PublicKeyHash owner, List<Cid> blocks);
 
-    default void remove(List<Cid> blocks) {
-        blocks.forEach(this::remove);
+    /** Whether gc must list this owner's blocks from the blockstore once, to find blocks without a row */
+    default boolean needsBlockstoreListing(PublicKeyHash owner) {
+        return false;
     }
+
+    default void blockstoreListed(PublicKeyHash owner) {}
 
     long size(PublicKeyHash owner);
 
