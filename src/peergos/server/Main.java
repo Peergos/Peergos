@@ -1091,6 +1091,14 @@ public class Main extends Builder {
             userQuotas.setPki(core);
             userQuotas.setTimeLimitedAuth(timeLimitedAuth);
 
+            boolean mirrorUsers = a.getBoolean("mirror-users", true);
+            if (a.hasArg("mirror.username") || isPki) // mirror pki before starting user mirror
+                core.initialize(mirrorUsers);
+            else
+                new Thread(() -> core.initialize(mirrorUsers)).start();
+            if (core instanceof IpfsCoreNode)
+                PkiRotation.requireNamedKeyInUse(a, (IpfsCoreNode) core);
+
             boolean useS3 = S3Config.useS3(a);
             // without a local ipfs an S3 blockstore is gc'd separately
             boolean gcAvailable = useIPFS || ! useS3;
@@ -1105,11 +1113,6 @@ public class Main extends Builder {
                 }
             }
 
-            boolean mirrorUsers = a.getBoolean("mirror-users", true);
-            if (a.hasArg("mirror.username") || isPki) // mirror pki before starting user mirror
-                core.initialize(mirrorUsers);
-            else
-                new Thread(() -> core.initialize(mirrorUsers)).start();
             // A blockstore that is already partitioned needs nothing here, and asking the pki for the
             // key it would be partitioned with is a network call: doing it unconditionally means a
             // server whose pki is unreachable cannot start at all, long after it last had work to do.

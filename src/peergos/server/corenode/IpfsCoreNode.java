@@ -98,6 +98,18 @@ public class IpfsCoreNode implements CoreNode {
         return signer.publicKeyHash;
     }
 
+    /** The key the current peergos identity names as this one, which mirrors take as the pki's key. Our chains must be
+     *  loaded, to follow the peergos chain to its current identity.
+     */
+    public Optional<PublicKeyHash> namedKey(String name) {
+        PublicKeyHash identity = PeergosIdentity.current(peergosIdentity, getChain(PeergosIdentity.USERNAME).join(), ipfs).join();
+        PointerUpdate pointer = mutable.getPointerTarget(identity, identity, ipfs).join();
+        if (! pointer.updated.isPresent())
+            return Optional.empty();
+        WriterData wd = WriterData.getWriterData(identity, (Cid) pointer.updated.get(), pointer.sequence, ipfs).join().props.get();
+        return Optional.ofNullable(wd.namedOwnedKeys.get(name)).map(p -> p.ownedKey);
+    }
+
     /** Whether the pki has been moved to this key already, by a rotation that was interrupted. This takes the key
      *  itself, so it reads nothing from the block store, which can't find a hybrid key until the server has its pki.
      */
