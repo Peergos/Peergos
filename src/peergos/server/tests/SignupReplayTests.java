@@ -51,4 +51,20 @@ public class SignupReplayTests {
         NetworkAccess fresh = Builder.buildLocalJavaNetworkAccess(args.getInt("port")).join();
         UserContext.signIn(username, password, UserTests::noMfa, fresh, crypto).join();
     }
+
+    @Test
+    public void cannotPadAnotherUsersChain() {
+        String username = PeergosNetworkUtils.generateUsername(new Random());
+        UserContext.signUp(username, UserTests.randomString(), "", network, crypto).join();
+
+        List<UserPublicKeyLink> chain = core.getChain(username).join();
+        UserPublicKeyLink last = chain.get(chain.size() - 1);
+        UserPublicKeyLink padded = new UserPublicKeyLink(last.owner, last.claim, Optional.of(new byte[1024 * 1024]));
+        List<UserPublicKeyLink> attack = new ArrayList<>(chain.subList(0, chain.size() - 1));
+        attack.add(padded);
+        try {
+            core.updateChain(username, attack, ProofOfWork.empty(), "").join();
+        } catch (Exception expected) {}
+        Assert.assertEquals(chain, core.getChain(username).join());
+    }
 }

@@ -7,7 +7,9 @@ import peergos.server.tests.util.*;
 import peergos.server.util.*;
 import peergos.shared.*;
 import peergos.shared.corenode.*;
+import peergos.shared.crypto.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.storage.auth.BatWithId;
 import peergos.shared.io.ipfs.Multihash;
 import peergos.shared.user.*;
 
@@ -69,5 +71,32 @@ public class MigrateAuthTests {
         }
         Assert.fail("Unauthenticated migrateUser returned snapshot: login data present=" + leaked.login.isPresent()
                 + ", mirror bats=" + leaked.mirrorBats.size());
+    }
+
+    @Test
+    public void mirrorOnThisServerStillAuthorised() {
+        UserContext user = UserContext.signUp(PeergosNetworkUtils.generateUsername(new Random()), UserTests.randomString(), "", normal, crypto).join();
+        Assert.assertTrue(user.mirrorOnThisServer(Optional.empty(), x -> {}).join());
+    }
+
+    @Test
+    public void timeTokenFromOtherRequestCannotAddMirrorBat() throws Exception {
+        String username = PeergosNetworkUtils.generateUsername(new Random());
+        String password = UserTests.randomString();
+        UserContext user = UserContext.signUp(username, password, "", normal, crypto).join();
+        BatWithId original = user.getMirrorBat().join().get();
+
+        // the same kind of token the client sends with getQuota, getUsage and getFollowRequests
+        byte[] signedTime = peergos.shared.util.TimeLimitedClient.signNow(user.signer.secret).join();
+        peergos.shared.storage.auth.Bat attackerBat = peergos.shared.storage.auth.Bat.random(crypto.random);
+        peergos.shared.storage.auth.BatId attackerId = peergos.shared.storage.auth.BatId.sha256(attackerBat, crypto.hasher).join();
+        BatWithId injected = new BatWithId(attackerBat, attackerId.id);
+        HTTPCoreNode core = new HTTPCoreNode(new JavaPoster(new URL("http://localhost:" + normalArgs.getInt("port")), false));
+        try {
+            core.startMirror(username, injected, signedTime, ProofOfWork.empty()).join();
+        } catch (Exception expected) {}
+
+        UserContext relogin = UserContext.signIn(username, password, UserTests::noMfa, normal.clear(), crypto).join();
+        Assert.assertEquals("Mirror bat replaced via replayed time token", original, relogin.getMirrorBat().join().get());
     }
 }
