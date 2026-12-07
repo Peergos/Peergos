@@ -77,15 +77,14 @@ public class TofuKeyStore implements Cborable {
                             throw new IllegalStateException("Trying to update a username claim with a different key! "
                                     + ArrayOps.bytesToHex(existing.get(0).owner.toCbor().toByteArray()) + " != "
                                     + ArrayOps.bytesToHex(tail.get(0).owner.toCbor().toByteArray()));
-                        synchronized (this) {
-                            expired.remove(username);
-                        }
                     }
                     mergedFuture = UserPublicKeyLink.merge(username, existing, tail, ipfs);
 
                     // lookups of different users complete on different threads
                     return mergedFuture.thenApply(merged -> {
                         synchronized (this) {
+                            if (isExpired)
+                                expired.remove(username);
                             chains.put(username, merged);
                             reverseLookup.put(last.owner, username);
                         }
@@ -94,22 +93,32 @@ public class TofuKeyStore implements Cborable {
                 });
     }
 
-    /** Take the users another session of ours stored that we don't have; for one we both have, ours stands. */
-    public synchronized void addMissing(TofuKeyStore other) {
-        Map<String, List<UserPublicKeyLink>> otherChains, otherExpired;
+    /** Take what another session of ours stored: the users we don't have, and any chain of theirs that extends or
+     *  renews ours. Where theirs is older or doesn't merge, ours stands.
+     */
+    public CompletableFuture<Boolean> mergeFrom(TofuKeyStore other, ContentAddressedStorage ipfs) {
+        Map<String, List<UserPublicKeyLink>> theirs = new HashMap<>();
         synchronized (other) {
-            otherChains = new HashMap<>(other.chains);
-            otherExpired = new HashMap<>(other.expired);
+            theirs.putAll(other.expired);
+            theirs.putAll(other.chains);
         }
-        otherChains.forEach((name, chain) -> {
-            if (! chains.containsKey(name) && ! expired.containsKey(name))
-                chains.put(name, chain);
-        });
-        otherExpired.forEach((name, chain) -> {
-            if (! chains.containsKey(name) && ! expired.containsKey(name))
-                expired.put(name, chain);
-        });
-        updateReverseLookup();
+        List<Map.Entry<String, List<UserPublicKeyLink>>> differing = new ArrayList<>();
+        synchronized (this) {
+            theirs.forEach((name, chain) -> {
+                List<UserPublicKeyLink> ours = getChain(name);
+                if (ours.isEmpty()) {
+                    if (UserPublicKeyLink.isExpiredClaim(chain.get(chain.size() - 1)))
+                        expired.put(name, chain);
+                    else
+                        chains.put(name, chain);
+                } else if (! ours.get(ours.size() - 1).equals(chain.get(chain.size() - 1)))
+                    differing.add(Map.entry(name, chain));
+            });
+            updateReverseLookup();
+        }
+        return Futures.reduceAll(differing, true,
+                (b, e) -> Futures.asyncExceptionally(() -> updateChain(e.getKey(), e.getValue(), ipfs), t -> Futures.of(false)),
+                (a, b) -> a);
     }
 
     private void updateReverseLookup() {

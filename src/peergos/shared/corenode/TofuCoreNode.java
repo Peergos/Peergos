@@ -85,10 +85,10 @@ public class TofuCoreNode implements CoreNode {
         return Futures.asyncExceptionally(() -> network.synchronizer.applyComplexUpdate(file.owner(), file.signingPair(),
                         (s, committer) -> file.getUpdated(s, network)
                                 .thenCompose(current -> Serialize.readFully(current, crypto, network)
-                                        .thenCompose(raw -> {
-                                            tofu.addMissing(TofuKeyStore.fromCbor(CborObject.fromByteArray(raw)));
+                                        .thenCompose(raw -> tofu.mergeFrom(TofuKeyStore.fromCbor(CborObject.fromByteArray(raw)), network.dhtClient))
+                                        .thenCompose(x -> {
                                             byte[] data = tofu.serialize();
-                                            return current.overwriteFile(new AsyncReader.ArrayBacked(data), data.length, network, crypto, x -> {}, s, committer);
+                                            return current.overwriteFile(new AsyncReader.ArrayBacked(data), data.length, network, crypto, x2 -> {}, s, committer);
                                         })))
                         .thenCompose(v -> file.getUpdated(v, network))
                         .thenApply(f -> {
