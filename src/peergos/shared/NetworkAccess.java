@@ -724,9 +724,10 @@ public class NetworkAccess {
                                         if (!props.isLink)
                                             return Futures.of(new FileWrapper(rc, Optional.of(link), entryWriter, ownername, fullVersion));
                                         // We have a link chain! Be sure to use the name from the first link,
-                                        // and remaining properties from the final target
+                                        // and remaining properties from the final target, whose writer only the
+                                        // inner version holds
                                         return getFileFromLink(owner, rc, entryWriter, ownername, network, fullVersion)
-                                                .thenApply(f -> new FileWrapper(f.getPointer(), Optional.of(link), entryWriter, ownername, fullVersion));
+                                                .thenApply(f -> new FileWrapper(f.getPointer(), Optional.of(link), entryWriter, ownername, f.version));
                                     }));
                 });
     }
