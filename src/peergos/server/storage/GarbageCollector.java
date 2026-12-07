@@ -448,8 +448,9 @@ public class GarbageCollector {
         for (Pair<String, PublicKeyHash> p : allUsers) {
             try {
                 collectUser(p.left, p.right, storage, pointers, usage, core, reachabilityDbDir, snapshotSaver, metadata, deleteConfirm, listFromBlockstore);
-            } catch (Exception e) {
-                // nothing of this user's is deleted after a failure, and the other users are still collected
+            } catch (Exception | StackOverflowError e) {
+                // nothing of this user's is deleted after a failure, and the other users are still collected. Marking
+                // recurses, so a deep enough tree overflows the stack.
                 LOG.log(Level.SEVERE, "GC of " + p.left + " failed: " + e.getMessage(), e);
             }
         }

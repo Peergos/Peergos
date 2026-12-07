@@ -777,22 +777,19 @@ public class JdbcUsageStore implements UsageStore {
         String owner = getOwner(writer);
         Set<PublicKeyHash> owned = new HashSet<>();
         try (Connection conn = getConnection();
-             PreparedStatement ownedSearch = conn.prepareStatement("SELECT owned_id FROM ownedkeys WHERE parent_id = ?;");
-             PreparedStatement usageSearch = conn.prepareStatement("SELECT target, direct_size FROM writerusage WHERE writer_id = ?;");
-             PreparedStatement search = conn.prepareStatement("SELECT key_hash FROM writers WHERE id = ?;")) {
+             // in one query, as a child removed between two would leave its id naming no writer
+             PreparedStatement ownedSearch = conn.prepareStatement("SELECT w.key_hash FROM ownedkeys o " +
+                     "INNER JOIN writers w ON o.owned_id = w.id WHERE o.parent_id = ?;");
+             PreparedStatement usageSearch = conn.prepareStatement("SELECT target, direct_size FROM writerusage WHERE writer_id = ?;")) {
             int writerId = getWriterId(writer, conn);
             ownedSearch.setInt(1, writerId);
             ResultSet ownedRes = ownedSearch.executeQuery();
-            while (ownedRes.next()) {
-                search.setInt(1, ownedRes.getInt(1));
-                ResultSet resultSet = search.executeQuery();
-                resultSet.next();
-                PublicKeyHash ownedKey = PublicKeyHash.decode(resultSet.getBytes(1));
-                owned.add(ownedKey);
-            }
+            while (ownedRes.next())
+                owned.add(PublicKeyHash.decode(ownedRes.getBytes(1)));
             usageSearch.setInt(1, writerId);
             ResultSet usageRes = usageSearch.executeQuery();
-            usageRes.next();
+            if (! usageRes.next())
+                throw new IllegalStateException("Writer not present on this server: " + writer);
             MaybeMultihash target = Optional.ofNullable(usageRes.getBytes(1))
                     .map(x -> MaybeMultihash.of(Cid.cast(x)))
                     .orElse(MaybeMultihash.empty());
