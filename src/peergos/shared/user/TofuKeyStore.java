@@ -94,6 +94,24 @@ public class TofuKeyStore implements Cborable {
                 });
     }
 
+    /** Take the users another session of ours stored that we don't have; for one we both have, ours stands. */
+    public synchronized void addMissing(TofuKeyStore other) {
+        Map<String, List<UserPublicKeyLink>> otherChains, otherExpired;
+        synchronized (other) {
+            otherChains = new HashMap<>(other.chains);
+            otherExpired = new HashMap<>(other.expired);
+        }
+        otherChains.forEach((name, chain) -> {
+            if (! chains.containsKey(name) && ! expired.containsKey(name))
+                chains.put(name, chain);
+        });
+        otherExpired.forEach((name, chain) -> {
+            if (! chains.containsKey(name) && ! expired.containsKey(name))
+                expired.put(name, chain);
+        });
+        updateReverseLookup();
+    }
+
     private void updateReverseLookup() {
         reverseLookup.clear();
         reverseLookup.putAll(

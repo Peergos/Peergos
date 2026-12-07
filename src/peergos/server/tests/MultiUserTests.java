@@ -1309,6 +1309,25 @@ public class MultiUserTests {
     }
 
     @Test
+    public void keystoreUpdatesFromTwoSessions() throws Exception {
+        String password = random();
+        UserContext alice = PeergosNetworkUtils.ensureSignedUp(random(), password, network, crypto);
+        UserContext otherDevice = PeergosNetworkUtils.ensureSignedUp(alice.username, password, network.clear(), crypto);
+        UserContext bob = PeergosNetworkUtils.ensureSignedUp(random(), random(), network, crypto);
+        UserContext carol = PeergosNetworkUtils.ensureSignedUp(random(), random(), network, crypto);
+
+        Assert.assertEquals(Optional.of(bob.signer.publicKeyHash), alice.network.coreNode.getPublicKeyHash(bob.username).join());
+        // this session's keystore predates bob's
+        Assert.assertEquals(Optional.of(carol.signer.publicKeyHash), otherDevice.network.coreNode.getPublicKeyHash(carol.username).join());
+
+        UserContext fresh = PeergosNetworkUtils.ensureSignedUp(alice.username, password, network.clear(), crypto);
+        FileWrapper keystore = fresh.getByPath(alice.username + "/" + TofuCoreNode.KEY_STORE_NAME).join().get();
+        TofuKeyStore stored = TofuKeyStore.fromCbor(CborObject.fromByteArray(Serialize.readFully(keystore, crypto, fresh.network).join()));
+        Assert.assertEquals(Optional.of(bob.signer.publicKeyHash), stored.getPublicKey(bob.username));
+        Assert.assertEquals(Optional.of(carol.signer.publicKeyHash), stored.getPublicKey(carol.username));
+    }
+
+    @Test
     public void verifyFriend() {
         String username1 = random();
         String password1 = random();
