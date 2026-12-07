@@ -824,6 +824,68 @@ public class CalDavTests {
         Assert.assertEquals("the move is applied to the listing, not walked again", 1, walks.get());
     }
 
+    /**
+     * A query decides what it can from the month an event is filed under, without fetching it,
+     * and must still find what only the content can place: an event begun in an earlier month
+     * that runs into the range, and one filed a day off by a writer working in its own zone.
+     */
+    @Test
+    public void queriesSkipMonthsOnlyWhereTheyCannotMatch() throws Exception {
+        String username = "caldav-shards" + Math.abs(random.nextInt() % 1_000_000);
+        String password = "testpassword";
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, password, network, crypto);
+        App calendar = App.init(context, "calendar").join();
+        write(calendar, "work/2024/2/long.ics", event("long", "20240220T090000Z", "20240310T100000Z", ""));
+        write(calendar, "work/2024/2/short.ics", event("short", "20240210T090000Z", "20240210T100000Z", ""));
+        write(calendar, "work/2024/4/early.ics", event("early", "20240331T230000Z", "20240331T233000Z", ""));
+        write(calendar, "work/2024/5/may.ics", event("may", "20240515T090000Z", "20240515T100000Z", ""));
+        write(calendar, "work/recurring/weekly.ics",
+                event("weekly", "20240101T090000Z", "20240101T100000Z", "RRULE:FREQ=WEEKLY\r\n"));
+        write(calendar, "work/tasks/buy-milk.ics", todo("buy-milk", "DUE:20240320T170000Z\r\n"));
+
+        int port = TestPorts.getPort();
+        Server server = WebdavServer.startNonBlocking(port, WEBDAV_USER, WEBDAV_PASSWORD,
+                username, password, "http://localhost:" + args.getInt("port"), "basic", MountConfig.disabled());
+        try {
+            HttpClient client = HttpClient.newHttpClient();
+            String url = "http://localhost:" + port + "/dav/calendars/" + username + "/work/";
+            String auth = "Basic " + Base64.getEncoder()
+                    .encodeToString((WEBDAV_USER + ":" + WEBDAV_PASSWORD).getBytes());
+
+            String march = report(client, auth, url,
+                    "<C:calendar-query xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">"
+                            + "<D:prop><D:getetag/></D:prop>"
+                            + "<C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\">"
+                            + "<C:time-range start=\"20240301T000000Z\" end=\"20240401T000000Z\"/>"
+                            + "</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>").body();
+            Assert.assertTrue("runs into March: " + march, march.contains("long.ics"));
+            Assert.assertTrue("filed under April, starts in March: " + march, march.contains("early.ics"));
+            Assert.assertTrue("recurring: " + march, march.contains("weekly.ics"));
+            Assert.assertFalse(march, march.contains("short.ics"));
+            Assert.assertFalse(march, march.contains("may.ics"));
+            Assert.assertFalse(march, march.contains("buy-milk.ics"));
+
+            String events = report(client, auth, url,
+                    "<C:calendar-query xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">"
+                            + "<D:prop><D:getetag/><C:calendar-data/></D:prop>"
+                            + "<C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\"/>"
+                            + "</C:comp-filter></C:filter></C:calendar-query>").body();
+            for (String uid : List.of("long", "short", "early", "may", "weekly"))
+                Assert.assertTrue(uid + " with its data: " + events, events.contains("UID:" + uid));
+            Assert.assertFalse(events, events.contains("buy-milk.ics"));
+
+            String tasks = report(client, auth, url,
+                    "<C:calendar-query xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">"
+                            + "<D:prop><D:getetag/></D:prop>"
+                            + "<C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VTODO\"/>"
+                            + "</C:comp-filter></C:filter></C:calendar-query>").body();
+            Assert.assertTrue(tasks, tasks.contains("buy-milk.ics"));
+            Assert.assertFalse(tasks, tasks.contains("long.ics"));
+        } finally {
+            server.stop();
+        }
+    }
+
     /** The objects in a depth 1 PROPFIND, by name, with their ETags. */
     private static Map<String, String> members(HttpResponse<String> multistatus) {
         Assert.assertEquals(multistatus.body(), 207, multistatus.statusCode());

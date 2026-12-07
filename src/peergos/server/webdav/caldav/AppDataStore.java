@@ -9,6 +9,7 @@ import peergos.shared.user.fs.AsyncReader;
 import peergos.shared.user.fs.FileWrapper;
 import peergos.shared.util.ArrayOps;
 import peergos.shared.util.Futures;
+import peergos.shared.util.LRUCache;
 import peergos.shared.util.PathUtil;
 import peergos.shared.util.Serialize;
 
@@ -17,6 +18,7 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -41,6 +43,8 @@ public abstract class AppDataStore {
     public static final String CONFIG_FILENAME = "App.config";
     /** How many past states a collection remembers before a client has to resync in full. */
     private static final int MAX_REMEMBERED_STATES = 32;
+    private static final int CONTENT_CACHE_SIZE = 8192;
+    private static final int PARALLEL_READS = 32;
 
     /** One collection, as named by App.config and its own info file. */
     public static final class CollectionInfo {
@@ -71,8 +75,6 @@ public abstract class AppDataStore {
         /** Where it sits relative to the collection directory; empty for a flat collection. */
         public final String shard;
         public final FileWrapper file;
-        /** Filled in on first read, and kept when the ref is carried into a later listing: its file never changes. */
-        private byte[] content;
 
         public ObjectRef(String name, String shard, FileWrapper file) {
             this.name = name;
@@ -134,6 +136,21 @@ public abstract class AppDataStore {
     /** The writer's root each cached listing describes. */
     private final Map<String, MaybeMultihash> writerVersions = new HashMap<>();
     private final Map<String, Map<String, Map<String, String>>> history = new HashMap<>();
+    private final Map<String, Walk> walks = new HashMap<>();
+    /** Object contents by the hash of their file's metadata block, which changes whenever the content does.
+     *  Outlives listings, so a re-walk after a write elsewhere in the account does not download every object again. */
+    private final Map<String, byte[]> contents = Collections.synchronizedMap(new LRUCache<>(CONTENT_CACHE_SIZE));
+    private List<CollectionInfo> collections;
+    private MaybeMultihash collectionsVersion;
+
+    private static final class Walk {
+        final Optional<MaybeMultihash> version;
+        final CompletableFuture<Listing> result = new CompletableFuture<>();
+
+        Walk(Optional<MaybeMultihash> version) {
+            this.version = version;
+        }
+    }
 
     protected AppDataStore(UserContext context, String appName, String configKey, String infoFilename,
                            String suffix, String defaultDirectory, String defaultName, String defaultColour) {
@@ -176,6 +193,20 @@ public abstract class AppDataStore {
      * collection created outside the web app is never invisible.
      */
     public List<CollectionInfo> listCollections() {
+        Optional<MaybeMultihash> version = writerVersion(dataDir).map(v -> v.updated);
+        synchronized (this) {
+            if (collections != null && version.isPresent() && version.get().equals(collectionsVersion))
+                return collections;
+        }
+        List<CollectionInfo> fresh = readCollections();
+        synchronized (this) {
+            collections = fresh;
+            collectionsVersion = version.orElse(null);
+        }
+        return fresh;
+    }
+
+    private List<CollectionInfo> readCollections() {
         Map<String, CollectionInfo> byDirectory = new LinkedHashMap<>();
         for (Map<String, Object> entry : configuredCollections()) {
             Object directory = entry.get("directory");
@@ -199,7 +230,7 @@ public abstract class AppDataStore {
                 continue;
             byDirectory.put(child.getName(), readCollectionInfo(child.getName()));
         }
-        return new ArrayList<>(byDirectory.values());
+        return Collections.unmodifiableList(new ArrayList<>(byDirectory.values()));
     }
 
     public Optional<CollectionInfo> getCollection(String directory) {
@@ -213,12 +244,38 @@ public abstract class AppDataStore {
      * — but it is exactly right as a cheap "could anything have changed?" guard, and it is
      * one pointer read against a full directory walk.
      */
-    public synchronized Listing listing(String directory) {
-        Optional<MaybeMultihash> version = writerVersion(directory).map(v -> v.updated);
-        Listing cached = listings.get(directory);
-        if (cached != null && version.isPresent() && version.get().equals(writerVersions.get(directory)))
-            return cached;
-        return remember(directory, readObjects(directory), version);
+    public Listing listing(String directory) {
+        Optional<MaybeMultihash> version = writerVersion(collectionPath(directory)).map(v -> v.updated);
+        Walk walk;
+        boolean ours = false;
+        // The walk runs outside the lock, so a request that can be answered from the cache, or a
+        // write, is not held up behind it; requests wanting the same state share one walk.
+        synchronized (this) {
+            Listing cached = listings.get(directory);
+            if (cached != null && version.isPresent() && version.get().equals(writerVersions.get(directory)))
+                return cached;
+            walk = walks.get(directory);
+            if (walk == null || ! walk.version.equals(version)) {
+                walk = new Walk(version);
+                walks.put(directory, walk);
+                ours = true;
+            }
+        }
+        if (ours) {
+            try {
+                List<ObjectRef> objects = readObjects(directory);
+                synchronized (this) {
+                    walks.remove(directory, walk);
+                    walk.result.complete(remember(directory, objects, version));
+                }
+            } catch (Throwable t) {
+                synchronized (this) {
+                    walks.remove(directory, walk);
+                }
+                walk.result.completeExceptionally(t);
+            }
+        }
+        return walk.result.join();
     }
 
     private Listing remember(String directory, List<ObjectRef> objects, Optional<MaybeMultihash> version) {
@@ -249,11 +306,14 @@ public abstract class AppDataStore {
      * and writing a log into the user's app data would mean a second writer on files the
      * web app owns.
      */
-    public synchronized Optional<Changes> changesSince(String directory, String token) {
+    public Optional<Changes> changesSince(String directory, String token) {
         Listing now = listing(directory);
         if (now.token.equals(token))
             return Optional.of(new Changes(Collections.emptyList(), Collections.emptyList(), now.token));
-        Map<String, String> before = history.getOrDefault(directory, Collections.emptyMap()).get(token);
+        Map<String, String> before;
+        synchronized (this) {
+            before = history.getOrDefault(directory, Collections.emptyMap()).get(token);
+        }
         if (before == null)
             return Optional.empty();
         List<ObjectRef> changed = now.objects.stream()
@@ -278,17 +338,39 @@ public abstract class AppDataStore {
         return listObjects(directory).stream().filter(o -> o.name.equals(name)).findFirst();
     }
 
-    /**
-     * A query reads each object to filter it and then again to return its data, so the
-     * content is remembered on the ref after the first read.
-     */
     public byte[] read(ObjectRef object) {
-        if (object.content == null) {
-            long size = object.file.getSize();
-            object.content = Serialize.readFully(object.file
-                    .getInputStream(context.network, context.crypto, size, l -> {}).join(), size).join();
+        Optional<String> key = contentKey(object.file);
+        byte[] cached = key.map(contents::get).orElse(null);
+        if (cached != null)
+            return cached;
+        return download(object.file, key).join();
+    }
+
+    /** Fetches whichever of these objects are not already cached, several at a time. */
+    public void readAll(Collection<ObjectRef> objects) {
+        List<ObjectRef> missing = objects.stream()
+                .filter(o -> contentKey(o.file).map(k -> ! contents.containsKey(k)).orElse(false))
+                .collect(Collectors.toList());
+        for (int i = 0; i < missing.size(); i += PARALLEL_READS) {
+            Futures.combineAll(missing.subList(i, Math.min(missing.size(), i + PARALLEL_READS)).stream()
+                    .map(o -> download(o.file, contentKey(o.file)))
+                    .collect(Collectors.toList())).join();
         }
-        return object.content;
+    }
+
+    private CompletableFuture<byte[]> download(FileWrapper file, Optional<String> key) {
+        long size = file.getSize();
+        return file.getInputStream(context.network, context.crypto, size, l -> {})
+                .thenCompose(reader -> Serialize.readFully(reader, size))
+                .thenApply(data -> {
+                    key.ifPresent(k -> contents.put(k, data));
+                    return data;
+                });
+    }
+
+    private static Optional<String> contentKey(FileWrapper file) {
+        MaybeMultihash hash = file.getPointer().fileAccess.committedHash();
+        return hash.isPresent() ? Optional.of(hash + ":" + etag(file)) : Optional.empty();
     }
 
     // ------------------------------------------------------------------ writing
@@ -476,6 +558,7 @@ public abstract class AppDataStore {
     private synchronized void forget(String directory) {
         listings.remove(directory);
         writerVersions.remove(directory);
+        collections = null;
     }
 
     /**
@@ -488,9 +571,14 @@ public abstract class AppDataStore {
      */
     private void afterOwnWrite(String directory, String name, String shard, Optional<ObjectRef> written) {
         Listing cached = listings.get(directory);
-        Optional<PointerUpdate> now = cached == null ? Optional.empty() : writerVersion(directory);
-        if (now.isEmpty() || ! now.get().original.equals(writerVersions.get(directory))) {
-            forget(directory);
+        Optional<PointerUpdate> now = cached == null && collections == null ? Optional.empty()
+                : writerVersion(collectionPath(directory));
+        // A write of one object never changes which collections there are.
+        if (now.isPresent() && collections != null && now.get().original.equals(collectionsVersion))
+            collectionsVersion = now.get().updated;
+        if (cached == null || now.isEmpty() || ! now.get().original.equals(writerVersions.get(directory))) {
+            listings.remove(directory);
+            writerVersions.remove(directory);
             return;
         }
         List<ObjectRef> objects = new ArrayList<>(cached.objects);
@@ -551,21 +639,21 @@ public abstract class AppDataStore {
     }
 
     /** The writer's latest commit: the root it is at now, and the one it replaced. */
-    private Optional<PointerUpdate> writerVersion(String directory) {
-        Optional<FileWrapper> collection = getByPath(collectionPath(directory));
-        if (collection.isEmpty())
+    private Optional<PointerUpdate> writerVersion(Path path) {
+        Optional<FileWrapper> dir = getByPath(path);
+        if (dir.isEmpty())
             return Optional.empty();
-        PointerUpdate current = context.network.mutable.getPointerTarget(collection.get().owner(),
-                collection.get().writer(), context.network.dhtClient).join();
+        PointerUpdate current = context.network.mutable.getPointerTarget(dir.get().owner(),
+                dir.get().writer(), context.network.dhtClient).join();
         return current.updated.isPresent() ? Optional.of(current) : Optional.empty();
     }
 
-    /** Adds every object file directly inside a directory to the listing. */
-    protected void collect(FileWrapper directory, String shard, List<ObjectRef> into) {
-        for (FileWrapper file : children(directory)) {
-            if (! file.isDirectory() && file.getName().endsWith(suffix))
-                into.add(new ObjectRef(file.getName(), shard, file));
-        }
+    /** Every object file directly inside a directory. */
+    protected CompletableFuture<List<ObjectRef>> collect(FileWrapper directory, String shard) {
+        return childrenAsync(directory).thenApply(files -> files.stream()
+                .filter(file -> ! file.isDirectory() && file.getName().endsWith(suffix))
+                .map(file -> new ObjectRef(file.getName(), shard, file))
+                .collect(Collectors.toList()));
     }
 
     @SuppressWarnings("unchecked")
@@ -619,7 +707,11 @@ public abstract class AppDataStore {
     }
 
     protected List<FileWrapper> children(FileWrapper directory) {
-        return new ArrayList<>(directory.getChildren(context.crypto.hasher, context.network).join());
+        return childrenAsync(directory).join();
+    }
+
+    protected CompletableFuture<List<FileWrapper>> childrenAsync(FileWrapper directory) {
+        return directory.getChildren(context.crypto.hasher, context.network).thenApply(ArrayList::new);
     }
 
     private Optional<FileWrapper> getByPath(Path path) {

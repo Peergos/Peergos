@@ -26,6 +26,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -378,12 +379,12 @@ public class DavServlet extends HttpServlet {
                 .orElse(Optional.empty());
         int depth = depth(req);
 
+        List<Resource> children = depth > 0 ? children(resource) : List.of();
+        prefetch(children.stream().filter(r -> r.kind == Kind.OBJECT).collect(Collectors.toList()), requested);
         XMLWriter out = beginMultistatus(resp);
         writeResponse(out, req, resource, requested);
-        if (depth > 0) {
-            for (Resource child : children(resource))
-                writeResponse(out, req, child, requested);
-        }
+        for (Resource child : children)
+            writeResponse(out, req, child, requested);
         endMultistatus(out);
     }
 
@@ -581,15 +582,31 @@ public class DavServlet extends HttpServlet {
 
     private void multiget(HttpServletRequest req, HttpServletResponse resp, Element root) throws IOException {
         Optional<List<String>> requested = requestedProperties(root);
+        Map<String, Optional<Resource>> targets = new LinkedHashMap<>();
+        for (String href : hrefs(root))
+            targets.put(href, resolveHref(req, href).filter(r -> r.kind == Kind.OBJECT));
+        prefetch(targets.values().stream().flatMap(Optional::stream).collect(Collectors.toList()), requested);
         XMLWriter out = beginMultistatus(resp);
-        for (String href : hrefs(root)) {
-            Optional<Resource> target = resolveHref(req, href);
-            if (target.isPresent() && target.get().kind == Kind.OBJECT)
-                writeResponse(out, req, target.get(), requested);
+        for (Map.Entry<String, Optional<Resource>> target : targets.entrySet()) {
+            if (target.getValue().isPresent())
+                writeResponse(out, req, target.getValue().get(), requested);
             else
-                writeNotFound(out, href);
+                writeNotFound(out, target.getKey());
         }
         endMultistatus(out);
+    }
+
+    /** Fetches, several at a time, the content these responses will include. */
+    private static void prefetch(List<Resource> objects, Optional<List<String>> requested) {
+        if (objects.isEmpty())
+            return;
+        Type type = objects.get(0).type;
+        List<String> properties = requested.orElseGet(() -> allprop(Kind.OBJECT, type));
+        if (! properties.contains(caldav("calendar-data")) && ! properties.contains(carddav("address-data")))
+            return;
+        objects.stream().collect(Collectors.groupingBy(r -> r.store, LinkedHashMap::new,
+                        Collectors.mapping(r -> r.object, Collectors.toList())))
+                .forEach(AppDataStore::readAll);
     }
 
     private void query(HttpServletRequest req,
@@ -606,12 +623,23 @@ public class DavServlet extends HttpServlet {
         Node filterNode = XMLHelper.findSubElement(root, "filter");
         Filter events = expected == Type.CALENDAR ? Filter.parse(filterNode) : null;
         VCardFilter cards = expected == Type.ADDRESSBOOK ? VCardFilter.parse(filterNode) : null;
-        XMLWriter out = beginMultistatus(resp);
-        for (ObjectRef object : resource.store.listObjects(resource.collection.directory)) {
+        List<ObjectRef> objects = resource.store.listObjects(resource.collection.directory);
+        Map<ObjectRef, Optional<Boolean>> byShard = new HashMap<>();
+        for (ObjectRef object : objects)
+            byShard.put(object, events == null ? Optional.empty() : CalendarStore.matchesByShard(object, events));
+        boolean needsContent = events != null ? ! events.isEverything() : ! cards.isEverything();
+        if (needsContent)
+            resource.store.readAll(objects.stream().filter(o -> byShard.get(o).isEmpty()).collect(Collectors.toList()));
+        List<Resource> matched = new ArrayList<>();
+        for (ObjectRef object : objects) {
             Supplier<String> content = () -> new String(resource.store.read(object), StandardCharsets.UTF_8);
-            if (events != null ? events.matches(content) : cards.matches(content))
-                writeResponse(out, req, resource.child(object), requested);
+            if (byShard.get(object).orElseGet(() -> events != null ? events.matches(content) : cards.matches(content)))
+                matched.add(resource.child(object));
         }
+        prefetch(matched, requested);
+        XMLWriter out = beginMultistatus(resp);
+        for (Resource object : matched)
+            writeResponse(out, req, object, requested);
         endMultistatus(out);
     }
 
@@ -633,6 +661,7 @@ public class DavServlet extends HttpServlet {
             return;
         }
         List<String> objects = new ArrayList<>();
+        resource.store.readAll(resource.store.listObjects(resource.collection.directory));
         for (ObjectRef object : resource.store.listObjects(resource.collection.directory)) {
             String content = new String(resource.store.read(object), StandardCharsets.UTF_8);
             if (ICal.summarise(content).overlaps(start, end))
@@ -673,6 +702,7 @@ public class DavServlet extends HttpServlet {
 
         if (supplied.isEmpty()) {
             AppDataStore.Listing listing = resource.store.listing(directory);
+            prefetch(listing.objects.stream().map(resource::child).collect(Collectors.toList()), requested);
             XMLWriter out = beginMultistatus(resp);
             for (ObjectRef object : listing.objects)
                 writeResponse(out, req, resource.child(object), requested);
@@ -687,6 +717,7 @@ public class DavServlet extends HttpServlet {
             sendPrecondition(resp, HttpServletResponse.SC_FORBIDDEN, dav("valid-sync-token"));
             return;
         }
+        prefetch(changes.get().changed.stream().map(resource::child).collect(Collectors.toList()), requested);
         XMLWriter out = beginMultistatus(resp);
         for (ObjectRef object : changes.get().changed)
             writeResponse(out, req, resource.child(object), requested);
