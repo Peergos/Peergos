@@ -438,6 +438,429 @@ public abstract class UserTests {
         DirectorySync.init(context, username + "/sync");
     }
 
+    /** Deleting several items at once deletes their links, and the links to anything inside them, as deleting one does.
+     *  A link that also holds an item that stays is made to hold only that, and goes when that item does. */
+    @Test
+    public void deleteChildrenDeletesTheirSecretLinks() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+        Path home = PathUtil.get(username);
+        byte[] data = randomData(1024);
+        FileWrapper root = context.getUserRoot().join();
+        for (String name : Arrays.asList("linked.bin", "plain.bin", "kept.bin"))
+            root = root.uploadOrReplaceFile(name, new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        root.mkdir("folder", network, false, context.mirrorBatId(), crypto).join();
+        context.getByPath(home.resolve("folder")).join().get()
+                .uploadOrReplaceFile("inner.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+
+        Map<String, SecretLink> deleted = new LinkedHashMap<>();
+        for (String path : Arrays.asList("linked.bin", "folder", "folder/inner.bin"))
+            deleted.put(path, context.createSecretLink(username + "/" + path, false, Optional.empty(), Optional.empty(), "", false).join()
+                    .toLink(context.signer.publicKeyHash));
+        SecretLink kept = context.createSecretLink(username + "/kept.bin", false, Optional.empty(), Optional.empty(), "", false).join()
+                .toLink(context.signer.publicKeyHash);
+        SecretLink partlyKept = context.createSecretLink(Arrays.asList(username + "/plain.bin", username + "/kept.bin"),
+                Collections.emptyList(), Optional.empty(), Optional.empty(), "", false).join()
+                .toLink(context.signer.publicKeyHash);
+        deleted.put("linked.bin and folder/inner.bin", context.createSecretLink(Arrays.asList(username + "/linked.bin", username + "/folder/inner.bin"),
+                Collections.emptyList(), Optional.empty(), Optional.empty(), "", false).join()
+                .toLink(context.signer.publicKeyHash));
+        SecretLink innerAndKept = context.createSecretLink(Arrays.asList(username + "/folder/inner.bin", username + "/kept.bin"),
+                Collections.emptyList(), Optional.empty(), Optional.empty(), "", false).join()
+                .toLink(context.signer.publicKeyHash);
+
+        root = context.getUserRoot().join();
+        List<FileWrapper> toDelete = new ArrayList<>();
+        for (String name : Arrays.asList("linked.bin", "plain.bin", "folder"))
+            toDelete.add(root.getChild(name, crypto.hasher, network).join().get());
+        FileWrapper.deleteChildren(root, toDelete, home, context).join();
+
+        NetworkAccess http = Builder.buildJavaNetworkAccess(new URI("http://localhost:" + getArgs().getArg("port")).toURL(),
+                false, Optional.empty(), Optional.empty()).join();
+        List<String> stillThere = new ArrayList<>();
+        for (Map.Entry<String, SecretLink> e : deleted.entrySet()) {
+            try {
+                refusedQuickly(http, e.getValue(), SecretLink.MISSING);
+            } catch (AssertionError a) {
+                stillThere.add(e.getKey());
+            }
+        }
+        Assert.assertTrue("The links to these are still there: " + stillThere, stillThere.isEmpty());
+        // the links that also hold kept.bin are left, holding only it, and their owner still sees them
+        Map<Long, LinkProperties> listed = context.getAllSecretLinks().join().stream()
+                .collect(Collectors.toMap(l -> l.props.label, l -> l.props, (a, b) -> a));
+        Snapshot now = context.getUserRoot().join().version;
+        for (SecretLink link : Arrays.asList(kept, partlyKept, innerAndKept)) {
+            Assert.assertTrue("Its owner no longer sees a link that was left", listed.containsKey(link.label));
+            Assert.assertEquals(Collections.singletonList(username + "/kept.bin"), context.linkMembers(listed.get(link.label), now).join()
+                    .stream().map(m -> m.path.replaceAll("^/", "")).collect(Collectors.toList()));
+            UserContext visitor = UserContext.fromSecretLinkV2(link.toLink(), () -> Futures.of(""), network.clear(), crypto).join();
+            Assert.assertTrue(visitor.getByPath(username + "/kept.bin").join().isPresent());
+        }
+
+        // kept.bin goes too, so the links that held it do
+        root = context.getUserRoot().join();
+        FileWrapper.deleteChildren(root, Arrays.asList(root.getChild("kept.bin", crypto.hasher, network).join().get()), home, context).join();
+        for (SecretLink link : Arrays.asList(kept, partlyKept, innerAndKept))
+            refusedQuickly(http, link, SecretLink.MISSING);
+    }
+
+    /** Whether a link of several items holds only what is being deleted goes by what it holds now, not the paths
+     *  recorded with it, which a rename leaves behind */
+    @Test
+    public void deleteChildrenKeepsALinkWhoseItemWasRenamed() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+        Path home = PathUtil.get(username);
+        byte[] data = randomData(1024);
+        FileWrapper root = context.getUserRoot().join();
+        root = root.uploadOrReplaceFile("b.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        root.mkdir("docs", network, false, context.mirrorBatId(), crypto).join();
+        context.getByPath(home.resolve("docs")).join().get()
+                .uploadOrReplaceFile("a.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        SecretLink link = context.createSecretLink(Arrays.asList(username + "/docs/a.bin", username + "/b.bin"),
+                Collections.emptyList(), Optional.empty(), Optional.empty(), "", false).join()
+                .toLink(context.signer.publicKeyHash);
+        SecretLink toA = context.createSecretLink(username + "/docs/a.bin", false, Optional.empty(), Optional.empty(), "", false).join()
+                .toLink(context.signer.publicKeyHash);
+
+        // b.bin becomes c.bin, which the link now holds, and a new b.bin takes its old name
+        root = context.getUserRoot().join();
+        root.getChild("b.bin", crypto.hasher, network).join().get().rename("c.bin", root, home.resolve("b.bin"), context).join();
+        context.getUserRoot().join()
+                .uploadOrReplaceFile("b.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+
+        root = context.getUserRoot().join();
+        List<FileWrapper> toDelete = new ArrayList<>();
+        for (String name : Arrays.asList("docs", "b.bin"))
+            toDelete.add(root.getChild(name, crypto.hasher, network).join().get());
+        FileWrapper.deleteChildren(root, toDelete, home, context).join();
+
+        NetworkAccess http = Builder.buildJavaNetworkAccess(new URI("http://localhost:" + getArgs().getArg("port")).toURL(),
+                false, Optional.empty(), Optional.empty()).join();
+        refusedQuickly(http, toA, SecretLink.MISSING);
+        LinkProperties left = context.getAllSecretLinks().join().stream()
+                .filter(l -> l.props.label == link.label).findFirst().get().props;
+        Assert.assertEquals(Collections.singletonList(username + "/c.bin"), context.linkMembers(left, context.getUserRoot().join().version).join()
+                .stream().map(m -> m.path.replaceAll("^/", "")).collect(Collectors.toList()));
+        UserContext visitor = UserContext.fromSecretLinkV2(link.toLink(), () -> Futures.of(""), network.clear(), crypto).join();
+        Assert.assertTrue(visitor.getByPath(username + "/c.bin").join().isPresent());
+    }
+
+    /** A link of several items, some of them deleted at once, goes on working for what stays: it opens,
+     *  and the keys of what stays can still be rotated, which sends it again without taking in a new file
+     *  put where a deleted item was */
+    @Test
+    public void deleteChildrenLeavesAWorkingLinkToWhatStays() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+        Path home = PathUtil.get(username);
+        byte[] data = randomData(1024);
+        FileWrapper root = context.getUserRoot().join();
+        for (String name : Arrays.asList("x.bin", "y.bin", "kept.bin"))
+            root = root.uploadOrReplaceFile(name, new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        PublicKeyHash owner = context.signer.publicKeyHash;
+        LinkProperties kept = context.createSecretLink(username + "/kept.bin", false, Optional.empty(), Optional.empty(), "", false).join();
+        List<String> left = new ArrayList<>();
+        for (String other : Arrays.asList("x.bin", "y.bin"))
+            left.add(context.createSecretLink(Arrays.asList(username + "/" + other, username + "/kept.bin"),
+                    Collections.emptyList(), Optional.empty(), Optional.empty(), "", false).join().toLinkString(owner));
+
+        root = context.getUserRoot().join();
+        List<FileWrapper> toDelete = new ArrayList<>();
+        for (String name : Arrays.asList("x.bin", "y.bin"))
+            toDelete.add(root.getChild(name, crypto.hasher, network).join().get());
+        FileWrapper.deleteChildren(root, toDelete, home, context).join();
+        for (String link : left)
+            Assert.assertTrue(UserContext.fromSecretLinkV2(link, () -> Futures.of(""), network.clear(), crypto).join()
+                    .getByPath(username + "/kept.bin").join().isPresent());
+
+        // a new x.bin, never linked, then the link to kept.bin deleted, which rotates its keys and sends the others again
+        byte[] unlinked = randomData(512);
+        context.getUserRoot().join()
+                .uploadOrReplaceFile("x.bin", new AsyncReader.ArrayBacked(unlinked), unlinked.length, network, crypto, () -> false, x -> {}).join();
+        context.deleteSecretLinkFrom(kept.label, Collections.singletonList(username + "/kept.bin")).join();
+        for (String link : left) {
+            UserContext visitor = UserContext.fromSecretLinkV2(link, () -> Futures.of(""), network.clear(), crypto).join();
+            Assert.assertTrue(visitor.getByPath(username + "/kept.bin").join().isPresent());
+            Assert.assertTrue("A link gives a file that was never linked", visitor.getByPath(username + "/x.bin").join().isEmpty());
+        }
+    }
+
+    /** A link rewritten when some of its items are deleted holds the very items it held. An item's own name can
+     *  differ from its folder's listing, as anyone who can write to it could make it, so its path is only used
+     *  once it leads back to that item */
+    @Test
+    public void deleteChildrenRewritesALinkWithTheItemsItHeld() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+        Path home = PathUtil.get(username);
+        byte[] data = randomData(1024);
+        FileWrapper root = context.getUserRoot().join();
+        root = root.uploadOrReplaceFile("slides.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        root.mkdir("project", network, false, context.mirrorBatId(), crypto).join();
+        context.getUserRoot().join().mkdir("documents", network, false, context.mirrorBatId(), crypto).join();
+        context.getByPath(home.resolve("project")).join().get()
+                .uploadOrReplaceFile("plan.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        context.getByPath(home.resolve("documents")).join().get()
+                .uploadOrReplaceFile("private.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        String link = context.createSecretLink(Arrays.asList(username + "/project", username + "/slides.bin"),
+                Collections.emptyList(), Optional.empty(), Optional.empty(), "", false).join()
+                .toLinkString(context.signer.publicKeyHash);
+
+        // project's own name now says documents, while the listing of its folder still says project
+        FileWrapper project = context.getByPath(home.resolve("project")).join().get();
+        FileProperties was = project.getFileProperties();
+        FileProperties renamed = new FileProperties("documents", was.isDirectory, was.isLink, was.mimeType, was.size,
+                was.modified, was.created, was.isHidden, was.thumbnail, was.streamSecret, was.treeHash, was.chunkSize);
+        network.synchronizer.applyComplexUpdate(project.owner(), project.signingPair(),
+                (s, c) -> s.withWriter(project.owner(), project.writer(), network)
+                        .thenCompose(v -> project.getPointer().fileAccess.updateProperties(v, c, project.writableFilePointer(),
+                                Optional.of(project.signingPair()), renamed, network))).join();
+        Assert.assertEquals("documents", context.getByPath(home.resolve("project")).join().get().getName());
+
+        root = context.getUserRoot().join();
+        FileWrapper.deleteChildren(root, Arrays.asList(root.getChild("slides.bin", crypto.hasher, network).join().get()), home, context).join();
+        UserContext visitor = UserContext.fromSecretLinkV2(link, () -> Futures.of(""), network.clear(), crypto).join();
+        Set<String> given = visitor.getByPath(username).join().get().getChildren(crypto.hasher, network).join().stream()
+                .flatMap(dir -> dir.getChildren(crypto.hasher, network).join().stream())
+                .map(f -> f.getName())
+                .collect(Collectors.toSet());
+        Assert.assertEquals("The link gives what was in project, and nothing else", Collections.singleton("plan.bin"), given);
+    }
+
+    /** A link to an item in a renamed folder stays when a new folder of the old name is deleted. The share records
+     *  of what a folder holds stay under its old name when it is renamed, so what the link holds decides */
+    @Test
+    public void deleteChildrenKeepsALinkInARenamedFolder() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+        Path home = PathUtil.get(username);
+        byte[] data = randomData(1024);
+        context.getUserRoot().join().mkdir("x", network, false, context.mirrorBatId(), crypto).join();
+        context.getByPath(home.resolve("x")).join().get()
+                .uploadOrReplaceFile("f.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        SecretLink link = context.createSecretLink(username + "/x/f.bin", false, Optional.empty(), Optional.empty(), "", false).join()
+                .toLink(context.signer.publicKeyHash);
+
+        FileWrapper root = context.getUserRoot().join();
+        root.getChild("x", crypto.hasher, network).join().get().rename("y", root, home.resolve("x"), context).join();
+        context.getUserRoot().join().mkdir("x", network, false, context.mirrorBatId(), crypto).join();
+        root = context.getUserRoot().join();
+        FileWrapper.deleteChildren(root, Arrays.asList(root.getChild("x", crypto.hasher, network).join().get()), home, context).join();
+
+        UserContext visitor = UserContext.fromSecretLinkV2(link.toLink(), () -> Futures.of(""), network.clear(), crypto).join();
+        Assert.assertTrue(visitor.getByPath(username + "/y/f.bin").join().isPresent());
+    }
+
+    /** What is being deleted goes by where it is, not by its name, which anyone who can write to an item can
+     *  change. A file's own name is made the same as the folder beside it, and deleting the file leaves the
+     *  folder's links, and a link that held both holds the folder's file alone */
+    @Test
+    public void deleteChildrenGoesByWhatItemsAreNotTheirNames() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+        Path home = PathUtil.get(username);
+        byte[] data = randomData(1024);
+        FileWrapper root = context.getUserRoot().join();
+        root = root.uploadOrReplaceFile("b.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        root.mkdir("a", network, false, context.mirrorBatId(), crypto).join();
+        context.getByPath(home.resolve("a")).join().get()
+                .uploadOrReplaceFile("x.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        PublicKeyHash owner = context.signer.publicKeyHash;
+        LinkProperties toX = context.createSecretLink(username + "/a/x.bin", false, Optional.empty(), Optional.empty(), "", false).join();
+        LinkProperties toA = context.createSecretLink(username + "/a", false, Optional.empty(), Optional.empty(), "", false).join();
+        LinkProperties toXAndB = context.createSecretLink(Arrays.asList(username + "/a/x.bin", username + "/b.bin"),
+                Collections.emptyList(), Optional.empty(), Optional.empty(), "", false).join();
+
+        // b.bin's own name now says a, while the listing of its folder still says b.bin
+        FileWrapper b = context.getByPath(home.resolve("b.bin")).join().get();
+        FileProperties was = b.getFileProperties();
+        FileProperties renamed = new FileProperties("a", was.isDirectory, was.isLink, was.mimeType, was.size,
+                was.modified, was.created, was.isHidden, was.thumbnail, was.streamSecret, was.treeHash, was.chunkSize);
+        network.synchronizer.applyComplexUpdate(b.owner(), b.signingPair(),
+                (s, c) -> s.withWriter(b.owner(), b.writer(), network)
+                        .thenCompose(v -> b.getPointer().fileAccess.updateProperties(v, c, b.writableFilePointer(),
+                                Optional.of(b.signingPair()), renamed, network))).join();
+        root = context.getUserRoot().join();
+        FileWrapper spoofed = root.getChild("b.bin", crypto.hasher, network).join().get();
+        Assert.assertEquals("a", spoofed.getName());
+        FileWrapper.deleteChildren(root, Arrays.asList(spoofed), home, context).join();
+
+        for (LinkProperties link : Arrays.asList(toX, toA, toXAndB)) {
+            UserContext visitor = UserContext.fromSecretLinkV2(link.toLinkString(owner), () -> Futures.of(""), network.clear(), crypto).join();
+            Assert.assertTrue(visitor.getByPath(username + "/a/x.bin").join().isPresent());
+        }
+        Assert.assertEquals(Collections.singletonList(username + "/a/x.bin"), context.linkMembers(toXAndB, context.getUserRoot().join().version).join()
+                .stream().map(m -> m.path.replaceAll("^/", "")).collect(Collectors.toList()));
+    }
+
+    /** A link that also holds something that can't be retrieved is left as it was when the rest of it is deleted:
+     *  that might be gone, or just unreachable for now, and the two look the same */
+    @Test
+    public void deleteChildrenLeavesALinkHoldingWhatCantBeRetrieved() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+        Path home = PathUtil.get(username);
+        byte[] data = randomData(1024);
+        FileWrapper root = context.getUserRoot().join();
+        for (String name : Arrays.asList("a.bin", "z.bin"))
+            root = root.uploadOrReplaceFile(name, new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        SecretLink link = context.createSecretLink(Arrays.asList(username + "/a.bin", username + "/z.bin"),
+                Collections.emptyList(), Optional.empty(), Optional.empty(), "", false).join()
+                .toLink(context.signer.publicKeyHash);
+
+        // z.bin can no longer be retrieved, though its folder still lists it
+        FileWrapper z = context.getByPath(home.resolve("z.bin")).join().get();
+        network.synchronizer.applyComplexUpdate(z.owner(), z.signingPair(),
+                (s, c) -> s.withWriter(z.owner(), z.writer(), network)
+                        .thenCompose(v -> IpfsTransaction.call(z.owner(), tid -> FileWrapper.deleteAllChunks(z.writableFilePointer(),
+                                z.signingPair(), tid, crypto.hasher, network, v, c), network.dhtClient))).join();
+
+        root = context.getUserRoot().join();
+        FileWrapper.deleteChildren(root, Arrays.asList(root.getChild("a.bin", crypto.hasher, network).join().get()), home, context).join();
+        NetworkAccess http = Builder.buildJavaNetworkAccess(new URI("http://localhost:" + getArgs().getArg("port")).toURL(),
+                false, Optional.empty(), Optional.empty()).join();
+        http.dhtClient.getSecretLink(link).join();
+    }
+
+    /** A multi-delete reads every writer but its folder's afresh. A single delete of a linked item leaves the
+     *  identity and the share cache's writer in its folder writer's state as it wrote them, and a link made
+     *  elsewhere then changes both without touching that writer */
+    @Test
+    public void deleteChildrenReadsOtherWritersAfresh() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+        Path home = PathUtil.get(username);
+        Path dirPath = home.resolve("own");
+        byte[] data = randomData(1024);
+        PublicKeyHash owner = context.signer.publicKeyHash;
+        context.getUserRoot().join().mkdir("own", network, false, context.mirrorBatId(), crypto).join();
+        context.shareWriteAccessWith(dirPath, Collections.emptySet()).join();
+        FileWrapper dir = context.getByPath(dirPath).join().get();
+        for (String name : Arrays.asList("p.bin", "q.bin"))
+            dir = dir.uploadOrReplaceFile(name, new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        context.getUserRoot().join()
+                .uploadOrReplaceFile("other.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        context.createSecretLink(username + "/own/p.bin", false, Optional.empty(), Optional.empty(), "", false).join();
+        SecretLink toQ = context.createSecretLink(username + "/own/q.bin", false, Optional.empty(), Optional.empty(), "", false).join()
+                .toLink(owner);
+
+        dir = context.getByPath(dirPath).join().get();
+        FileWrapper afterRemove = dir.getChild("p.bin", crypto.hasher, network).join().get()
+                .remove(dir, dirPath.resolve("p.bin"), context).join();
+        context.createSecretLink(username + "/other.bin", false, Optional.empty(), Optional.empty(), "", false).join();
+        FileWrapper.deleteChildren(afterRemove, Arrays.asList(afterRemove.getChild("q.bin", crypto.hasher, network).join().get()),
+                dirPath, context).join();
+
+        NetworkAccess http = Builder.buildJavaNetworkAccess(new URI("http://localhost:" + getArgs().getArg("port")).toURL(),
+                false, Optional.empty(), Optional.empty()).join();
+        refusedQuickly(http, toQ, SecretLink.MISSING);
+    }
+
+    /** A link rewritten when some of its items are deleted still allows what it did: its password, its retrieval
+     *  limit and its expiry stay, its owner's records show them, and an item in its own writing space that it
+     *  gave writable stays writable */
+    @Test
+    public void deleteChildrenKeepsWhatARewrittenLinkAllows() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+        Path home = PathUtil.get(username);
+        byte[] data = randomData(1024);
+        FileWrapper root = context.getUserRoot().join();
+        for (String name : Arrays.asList("w.bin", "x.bin", "y.bin"))
+            root = root.uploadOrReplaceFile(name, new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        PublicKeyHash owner = context.signer.publicKeyHash;
+        LinkProperties limited = context.createSecretLink(Arrays.asList(username + "/w.bin", username + "/x.bin"),
+                Arrays.asList(username + "/w.bin"), Optional.empty(), Optional.of(4), "secret", false).join();
+        LocalDateTime past = LocalDateTime.now(ZoneOffset.UTC).minusDays(1).withNano(0);
+        LinkProperties expired = context.createSecretLink(Arrays.asList(username + "/y.bin", username + "/x.bin"),
+                Collections.emptyList(), Optional.of(past), Optional.empty(), "", false).join();
+
+        root = context.getUserRoot().join();
+        FileWrapper.deleteChildren(root, Arrays.asList(root.getChild("x.bin", crypto.hasher, network).join().get()), home, context).join();
+
+        Map<Long, LinkProperties> listed = context.getAllSecretLinks().join().stream()
+                .collect(Collectors.toMap(l -> l.props.label, l -> l.props, (a, b) -> a));
+        Assert.assertEquals(Optional.of(4), listed.get(limited.label).maxRetrievals);
+        Assert.assertEquals(Optional.of(past), listed.get(expired.label).expiry);
+        Assert.assertEquals(Collections.singletonList(username + "/w.bin"), context.linkMembers(listed.get(limited.label),
+                context.getUserRoot().join().version).join().stream().map(m -> m.path.replaceAll("^/", "")).collect(Collectors.toList()));
+
+        NetworkAccess http = Builder.buildJavaNetworkAccess(new URI("http://localhost:" + getArgs().getArg("port")).toURL(),
+                false, Optional.empty(), Optional.empty()).join();
+        refusedQuickly(http, expired.toLink(owner), SecretLink.EXPIRED);
+        UserContext visitor = UserContext.fromSecretLinkV2(limited.toLinkString(owner), () -> Futures.of("secret"), network.clear(), crypto).join();
+        Assert.assertTrue("The item the link gave writable is no longer writable",
+                visitor.getByPath(username + "/w.bin").join().get().isWritable());
+        // no more than 4 retrievals in all, the visitor's included
+        int more = 0;
+        while (more < 10) {
+            try {
+                http.dhtClient.getSecretLink(limited.toLink(owner)).join();
+                more++;
+            } catch (Exception e) {
+                break;
+            }
+        }
+        Assert.assertTrue("The link answered " + more + " more times", more < 4);
+        refusedQuickly(http, limited.toLink(owner), SecretLink.USED_UP);
+    }
+
+    /** A multi-delete that deletes a link, then a link made elsewhere, then another multi-delete in the same
+     *  folder that deletes a link */
+    @Test
+    public void deleteChildrenDeletesLinksAfterALinkIsMade() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+        Path home = PathUtil.get(username);
+        byte[] data = randomData(1024);
+        FileWrapper root = context.getUserRoot().join();
+        for (String name : Arrays.asList("a.bin", "b.bin", "c.bin"))
+            root = root.uploadOrReplaceFile(name, new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        List<SecretLink> links = new ArrayList<>();
+        for (String name : Arrays.asList("a.bin", "b.bin"))
+            links.add(context.createSecretLink(username + "/" + name, false, Optional.empty(), Optional.empty(), "", false).join()
+                    .toLink(context.signer.publicKeyHash));
+
+        root = context.getUserRoot().join();
+        FileWrapper.deleteChildren(root, Arrays.asList(root.getChild("a.bin", crypto.hasher, network).join().get()), home, context).join();
+        context.createSecretLink(username + "/c.bin", false, Optional.empty(), Optional.empty(), "", false).join();
+        root = context.getUserRoot().join();
+        FileWrapper.deleteChildren(root, Arrays.asList(root.getChild("b.bin", crypto.hasher, network).join().get()), home, context).join();
+
+        NetworkAccess http = Builder.buildJavaNetworkAccess(new URI("http://localhost:" + getArgs().getArg("port")).toURL(),
+                false, Optional.empty(), Optional.empty()).join();
+        for (SecretLink link : links)
+            refusedQuickly(http, link, SecretLink.MISSING);
+    }
+
+    /** A sync deleting several files deletes their links, naming their folder by its path in Peergos */
+    @Test
+    public void syncBulkDeleteDeletesTheirSecretLinks() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+        Path sync = PathUtil.get(username).resolve("sync");
+        byte[] data = randomData(1024);
+        context.getUserRoot().join().mkdir("sync", network, false, context.mirrorBatId(), crypto).join();
+        context.getByPath(sync).join().get().mkdir("sub", network, false, context.mirrorBatId(), crypto).join();
+        context.getByPath(sync.resolve("sub")).join().get()
+                .uploadOrReplaceFile("a.bin", new AsyncReader.ArrayBacked(data), data.length, network, crypto, () -> false, x -> {}).join();
+        SecretLink link = context.createSecretLink(username + "/sync/sub/a.bin", false, Optional.empty(), Optional.empty(), "", false).join()
+                .toLink(context.signer.publicKeyHash);
+
+        FileWrapper a = context.getByPath(sync.resolve("sub").resolve("a.bin")).join().get();
+        peergos.server.sync.FileState scanned = new peergos.server.sync.FileState("sub/a.bin", 0, a.getSize(),
+                HashTree.fromBranches(Collections.singletonList(a.getFileProperties().treeHash.get())));
+        Set<String> gone = new peergos.server.sync.PeergosSyncFS(context, sync)
+                .bulkDeleteFiles(PathUtil.get("sub"), Collections.singletonMap("a.bin", scanned));
+        Assert.assertEquals(Collections.singleton("a.bin"), gone);
+
+        NetworkAccess http = Builder.buildJavaNetworkAccess(new URI("http://localhost:" + getArgs().getArg("port")).toURL(),
+                false, Optional.empty(), Optional.empty()).join();
+        refusedQuickly(http, link, SecretLink.MISSING);
+    }
+
     @Test
     public void webdavHashesSet() {
         String username = generateUsername();

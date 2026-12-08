@@ -2631,31 +2631,37 @@ public class UserContext {
                                                                                LinkProperties props,
                                                                                Snapshot v1,
                                                                                Committer c) {
-        // put encrypted secret link in champ on identity, champ root must have mirror bat to make it private
-        PublicKeyHash id = signer.publicKeyHash;
         return Futures.combineAllInOrder(paths.stream()
                         .map(path -> capabilityForLink(path, writablePaths.contains(path), v1))
                         .collect(Collectors.toList()))
-                .thenCompose(members -> {
-                    List<AbsoluteCapability> caps = members.stream().map(m -> m.left).collect(Collectors.toList());
-                    SecretLink res = new SecretLink(id, props.label, props.linkPassword);
-                    String fullPassword = props.linkPassword + props.userPassword;
-                    LinkProperties withMembers = props.withMembers(members.stream().map(m -> m.right).collect(Collectors.toList()));
-                    return EncryptedCapability.createFromPassword(caps, res.labelString(), fullPassword, !props.userPassword.isEmpty(), crypto)
-                            .thenApply(payload -> new SecretLinkTarget(payload, props.expiry, props.maxRetrievals))
-                            .thenApply(UserContext::checkLinkFitsInABlock)
-                            .thenCompose(value -> IpfsTransaction.call(id,
-                                    tid -> v1.withWriter(id, id, network).thenCompose(v2 -> v2.get(id).props.get().addLink(signer, props.label, value,
-                                                    props.existing.map(CborObject.CborMerkleLink::new), mirrorBat, tid, network.dhtClient, network.hasher)
-                                            .thenCompose(p -> c.commit(id, signer, p.left, v2.get(id), tid)
-                                                    // the champ is what resolves the link and the cache is owner side display,
-                                                    // so commit the champ first: a crash between them under-reports membership
-                                                    // rather than losing the link
-                                                    .thenCompose(v3 -> recordLinkForEveryMember(withMembers.withExisting(Optional.of(p.right)),
-                                                                    v2.mergeAndOverwriteWith(v3), c)
-                                                            .thenApply(v4 -> new Pair<>(v4,
-                                                                    withMembers.withExisting(Optional.of(p.right))))))), network.dhtClient));
-                });
+                .thenCompose(members -> writeSecretLink(members, props, v1, c));
+    }
+
+    /** Write a link holding these capabilities, and record it on each of its members */
+    private CompletableFuture<Pair<Snapshot, LinkProperties>> writeSecretLink(List<Pair<AbsoluteCapability, LinkMember>> members,
+                                                                              LinkProperties props,
+                                                                              Snapshot v1,
+                                                                              Committer c) {
+        // put encrypted secret link in champ on identity, champ root must have mirror bat to make it private
+        PublicKeyHash id = signer.publicKeyHash;
+        List<AbsoluteCapability> caps = members.stream().map(m -> m.left).collect(Collectors.toList());
+        SecretLink res = new SecretLink(id, props.label, props.linkPassword);
+        String fullPassword = props.linkPassword + props.userPassword;
+        LinkProperties withMembers = props.withMembers(members.stream().map(m -> m.right).collect(Collectors.toList()));
+        return EncryptedCapability.createFromPassword(caps, res.labelString(), fullPassword, !props.userPassword.isEmpty(), crypto)
+                .thenApply(payload -> new SecretLinkTarget(payload, props.expiry, props.maxRetrievals))
+                .thenApply(UserContext::checkLinkFitsInABlock)
+                .thenCompose(value -> IpfsTransaction.call(id,
+                        tid -> v1.withWriter(id, id, network).thenCompose(v2 -> v2.get(id).props.get().addLink(signer, props.label, value,
+                                        props.existing.map(CborObject.CborMerkleLink::new), mirrorBat, tid, network.dhtClient, network.hasher)
+                                .thenCompose(p -> c.commit(id, signer, p.left, v2.get(id), tid)
+                                        // the champ is what resolves the link and the cache is owner side display,
+                                        // so commit the champ first: a crash between them under-reports membership
+                                        // rather than losing the link
+                                        .thenCompose(v3 -> recordLinkForEveryMember(withMembers.withExisting(Optional.of(p.right)),
+                                                        v2.mergeAndOverwriteWith(v3), c)
+                                                .thenApply(v4 -> new Pair<>(v4,
+                                                        withMembers.withExisting(Optional.of(p.right))))))), network.dhtClient));
     }
 
     /** Re-sign one link of one file, keeping whatever membership it already has. */
@@ -2667,6 +2673,63 @@ public class UserContext {
                 (props.isLinkWritable ? new HashSet<>(paths) : Collections.emptySet()) :
                 props.members.stream().filter(m -> m.writable).map(m -> m.path).collect(Collectors.toSet());
         return updateSecretLink(paths, writable, props, v, c).thenApply(x -> x.left);
+    }
+
+    /**
+     * Make a link hold only these of the capabilities it holds, within an update that already has their writers.
+     * Nothing is rotated, so this is for when the rest is being deleted. Each is recorded under a path that leads
+     * back to that very capability: where it is now, or where the link's record has it. The name of an item can be
+     * changed by anyone who can write to it, and a path can go stale, so either could lead to something else. If
+     * no path does, the link is left as it was. Its expiry and retrieval limit are kept as the link has them, as a
+     * record can be older.
+     */
+    public CompletableFuture<Snapshot> keepSecretLinkMembers(LinkProperties props,
+                                                             List<Pair<AbsoluteCapability, LinkMember>> staying,
+                                                             Snapshot in,
+                                                             Committer c) {
+        return Futures.combineAllInOrder(staying.stream()
+                        .map(held -> pathTo(held.left, held.right.writable, Stream.concat(Stream.of(held.right.path),
+                                props.members.stream().map(m -> m.path)).distinct().collect(Collectors.toList()), in))
+                        .collect(Collectors.toList()))
+                .thenCompose(found -> found.stream().anyMatch(Optional::isEmpty) ?
+                        Futures.of(in) :
+                        linkInChamp(props.label, in)
+                                .thenCompose(current -> current.isEmpty() ?
+                                        Futures.of(in) :
+                                        writeSecretLink(found.stream().map(Optional::get).collect(Collectors.toList()),
+                                                props.with(props.userPassword,
+                                                                current.get().right.maxRetrievals.map(String::valueOf).orElse(""),
+                                                                current.get().right.expiry, props.open)
+                                                        .withExisting(Optional.of(current.get().left)), in, c)
+                                                .thenApply(x -> x.left)));
+    }
+
+    /** A link as the champ has it, with its hash, or none if it is no longer there */
+    private CompletableFuture<Optional<Pair<Multihash, SecretLinkTarget>>> linkInChamp(long label, Snapshot in) {
+        PublicKeyHash id = signer.publicKeyHash;
+        return in.withWriter(id, id, network)
+                .thenCompose(v -> v.get(id).props.get().secretLinks.isEmpty() ?
+                        Futures.of(Optional.<Pair<Multihash, SecretLinkTarget>>empty()) :
+                        v.get(id).props.get().getSecretLinkChamp(id, mirrorBat, network.dhtClient, crypto.hasher)
+                                .thenCompose(champ -> champ.getValueHash(label)
+                                        .thenCompose(hash -> hash.isEmpty() ?
+                                                Futures.of(Optional.<Pair<Multihash, SecretLinkTarget>>empty()) :
+                                                champ.get(id, label).thenApply(target -> target.map(t -> new Pair<>(hash.get(), t))))));
+    }
+
+    /** The first of these paths that gives this capability, as a link would hold it, with what is recorded for it */
+    private CompletableFuture<Optional<Pair<AbsoluteCapability, LinkMember>>> pathTo(AbsoluteCapability cap,
+                                                                                     boolean writable,
+                                                                                     List<String> paths,
+                                                                                     Snapshot in) {
+        if (paths.isEmpty())
+            return Futures.of(Optional.empty());
+        return capabilityForLink(paths.get(0), writable, in)
+                .thenApply(found -> found.left.equals(cap) ? Optional.of(found) : Optional.<Pair<AbsoluteCapability, LinkMember>>empty())
+                .exceptionally(t -> Optional.empty())
+                .thenCompose(found -> found.isPresent() ?
+                        Futures.of(found) :
+                        pathTo(cap, writable, paths.subList(1, paths.size()), in));
     }
 
     /** The capability a member contributes to a link, and what the owner records about it. */
@@ -2783,7 +2846,19 @@ public class UserContext {
     }
 
     /** What a link holds now, read from the champ rather than the server so an expired link can still be read */
-    private CompletableFuture<List<LinkMember>> linkMembers(LinkProperties props, Snapshot in) {
+    public CompletableFuture<List<LinkMember>> linkMembers(LinkProperties props, Snapshot in) {
+        // a member that has since been deleted has no keys left to rotate
+        return linkContents(props, in)
+                .thenApply(held -> held.stream()
+                        .flatMap(p -> p.right.map(r -> new LinkMember(r.getPath(), p.left.isWritable())).stream())
+                        .collect(Collectors.toList()));
+    }
+
+    /**
+     * Each capability a link holds, with what it gives now, or nothing for one that can't be retrieved, as a
+     * deleted item can't. None for a link that is no longer in the champ.
+     */
+    public CompletableFuture<List<Pair<AbsoluteCapability, Optional<RetrievedEntryPoint>>>> linkContents(LinkProperties props, Snapshot in) {
         PublicKeyHash id = signer.publicKeyHash;
         SecretLink link = props.toLink(id);
         return in.withWriter(id, id, network)
@@ -2796,11 +2871,9 @@ public class UserContext {
                         target.get().decrypt(link.labelString(), props.linkPassword + props.userPassword, crypto))
                 .thenCompose(caps -> Futures.combineAllInOrder(caps.stream()
                         .map(cap -> NetworkAccess.retrieveEntryPoint(new EntryPoint(cap, username), network)
-                                .thenApply(r -> Optional.of(new LinkMember(r.getPath(), cap.isWritable())))
-                                // a member that has since been deleted has no keys left to rotate
-                                .exceptionally(t -> Optional.empty()))
-                        .collect(Collectors.toList())))
-                .thenApply(members -> members.stream().flatMap(Optional::stream).collect(Collectors.toList()));
+                                .thenApply(r -> new Pair<>(cap, Optional.of(r)))
+                                .exceptionally(t -> new Pair<>(cap, Optional.<RetrievedEntryPoint>empty())))
+                        .collect(Collectors.toList())));
     }
 
     /**

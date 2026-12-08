@@ -277,6 +277,32 @@ public class SharedWithCache {
                 });
     }
 
+    /** The shares of these children of a folder and of everything inside them, reading the folder's cache once */
+    public CompletableFuture<Map<Path, SharedWithState>> getAllDescendantShares(Path dir, Set<String> children, Snapshot in) {
+        if (base == null) // in a secret link
+            return Futures.of(Collections.emptyMap());
+        return in.withWriter(base.owner(), base.writer(), network)
+                .thenCompose(s -> base.getUpdated(base.version.mergeAndOverwriteWith(s), network))
+                .thenCompose(freshBase -> freshBase.getDescendentByPath(toRelative(dir).toString(), crypto.hasher, network))
+                .thenCompose(opt -> opt.isEmpty() ?
+                        Futures.of(Collections.<Map<Path, SharedWithState>>emptyList()) :
+                        opt.get().getChildren(crypto.hasher, network)
+                                .thenCompose(kids -> Futures.combineAllInOrder(kids.stream()
+                                        .filter(k -> k.isDirectory() ? children.contains(k.getName()) : k.getName().equals(DIR_CACHE_FILENAME))
+                                        .map(k -> k.isDirectory() ?
+                                                getAllDescendantSharesRecurse(k, dir.resolve(k.getName())) :
+                                                parseCacheFile(k, network, crypto)
+                                                        .thenApply(c -> Collections.singletonMap(dir, children.stream()
+                                                                .map(c::filter)
+                                                                .filter(Optional::isPresent)
+                                                                .map(Optional::get)
+                                                                .reduce(SharedWithState.empty(), SharedWithState::addAll))))
+                                        .collect(Collectors.toList()))))
+                .thenApply(maps -> maps.stream()
+                        .flatMap(m -> m.entrySet().stream())
+                        .collect(Collectors.toMap(e -> e.getKey(), e -> e.getValue())));
+    }
+
     private <K, V> Map<K, V> merge(Map<K, V> a, Map<K, V> b) {
         HashMap<K, V> res = new HashMap<>(a);
         res.putAll(b); // no key conflicts
