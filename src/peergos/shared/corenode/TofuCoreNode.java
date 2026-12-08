@@ -72,19 +72,31 @@ public class TofuCoreNode implements CoreNode {
                         }));
     }
 
+    private static final int COMMIT_ATTEMPTS = 3;
+
     private CompletableFuture<Boolean> commit() {
+        return commit(COMMIT_ATTEMPTS);
+    }
+
+    private CompletableFuture<Boolean> commit(int attempts) {
         FileWrapper file = backingFile;
-        // a commit queued behind another runs before backingFile is updated, so refresh the file from the snapshot
-        return network.synchronizer.applyComplexUpdate(file.owner(), file.signingPair(),
-                        (s, committer) -> file.getUpdated(s, network).thenCompose(current -> {
-                            byte[] data = tofu.serialize();
-                            return current.overwriteFile(new AsyncReader.ArrayBacked(data), data.length, network, crypto, x -> {}, s, committer);
-                        }))
-                .thenCompose(v -> file.getUpdated(v, network))
-                .thenApply(f -> {
-                    this.backingFile = f;
-                    return true;
-                });
+        // a commit queued behind another runs before backingFile is updated, so refresh the file from the snapshot,
+        // and another session of ours may have written it since, so keep what it added
+        return Futures.asyncExceptionally(() -> network.synchronizer.applyComplexUpdate(file.owner(), file.signingPair(),
+                        (s, committer) -> file.getUpdated(s, network)
+                                .thenCompose(current -> Serialize.readFully(current, crypto, network)
+                                        .thenCompose(raw -> tofu.mergeFrom(TofuKeyStore.fromCbor(CborObject.fromByteArray(raw)), network.dhtClient))
+                                        .thenCompose(x -> {
+                                            byte[] data = tofu.serialize();
+                                            return current.overwriteFile(new AsyncReader.ArrayBacked(data), data.length, network, crypto, x2 -> {}, s, committer);
+                                        })))
+                        .thenCompose(v -> file.getUpdated(v, network))
+                        .thenApply(f -> {
+                            this.backingFile = f;
+                            return true;
+                        }),
+                // a failed commit reloads the synchronizer's state, so the next attempt sees the other session's write
+                t -> attempts > 1 ? commit(attempts - 1) : Futures.errored(t));
     }
 
     @Override

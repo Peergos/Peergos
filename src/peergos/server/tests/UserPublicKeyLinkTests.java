@@ -14,6 +14,7 @@ import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.Multihash;
 import peergos.shared.storage.*;
+import peergos.shared.user.TofuKeyStore;
 import peergos.shared.util.*;
 
 import java.time.LocalDate;
@@ -103,6 +104,49 @@ public class UserPublicKeyLinkTests {
 
         List<UserPublicKeyLink> links = UserPublicKeyLink.createChain(oldSigner, newSigner, "someuser", LocalDate.now().plusYears(2), id).join();
         links.forEach(link -> testSerialization(link));
+    }
+
+    @Test
+    public void keystoresMergeAKeyChange() throws Exception {
+        SigningKeyPair oldUser = SigningKeyPair.random(new SafeRandomJava(), new Ed25519Java());
+        SigningKeyPair newUser = SigningKeyPair.random(new SafeRandomJava(), new Ed25519Java());
+        SigningPrivateKeyAndPublicHash oldSigner = new SigningPrivateKeyAndPublicHash(putPublicSigningKey(oldUser), oldUser.secretSigningKey);
+        SigningPrivateKeyAndPublicHash newSigner = new SigningPrivateKeyAndPublicHash(putPublicSigningKey(newUser), newUser.secretSigningKey);
+        String username = "someuser";
+        LocalDate expiry = LocalDate.now().plusYears(2);
+        List<UserPublicKeyLink> initial = UserPublicKeyLink.createInitial(oldSigner, username, expiry, id).join();
+        List<UserPublicKeyLink> changed = UserPublicKeyLink.createChain(oldSigner, newSigner, username, expiry, id).join();
+
+        TofuKeyStore stale = new TofuKeyStore();
+        stale.updateChain(username, initial, ipfs).join();
+        TofuKeyStore rotated = new TofuKeyStore();
+        rotated.updateChain(username, initial, ipfs).join();
+        rotated.updateChain(username, changed, ipfs).join();
+
+        stale.mergeFrom(rotated, ipfs).join();
+        Assert.assertEquals("an extended chain is taken", Optional.of(newSigner.publicKeyHash), stale.getPublicKey(username));
+        Assert.assertEquals(Optional.of(username), stale.getUsername(newSigner.publicKeyHash));
+
+        TofuKeyStore older = new TofuKeyStore();
+        older.updateChain(username, initial, ipfs).join();
+        rotated.mergeFrom(older, ipfs).join();
+        Assert.assertEquals("an older chain is not", Optional.of(newSigner.publicKeyHash), rotated.getPublicKey(username));
+    }
+
+    @Test
+    public void aRenewedExpiredChainIsKeptAndTheRenewalWins() throws Exception {
+        SigningKeyPair user = SigningKeyPair.random(new SafeRandomJava(), new Ed25519Java());
+        SigningPrivateKeyAndPublicHash signer = new SigningPrivateKeyAndPublicHash(putPublicSigningKey(user), user.secretSigningKey);
+        String username = "someuser";
+        List<UserPublicKeyLink> lapsed = UserPublicKeyLink.createInitial(signer, username, LocalDate.now().minusDays(1), id).join();
+        List<UserPublicKeyLink> renewed = UserPublicKeyLink.createInitial(signer, username, LocalDate.now().plusYears(1), id).join();
+
+        TofuKeyStore store = new TofuKeyStore(new HashMap<>(), new HashMap<>(Map.of(username, lapsed)));
+        Assert.assertTrue(store.updateChain(username, renewed, ipfs).join());
+        Assert.assertEquals(renewed, store.getChain(username));
+        Assert.assertEquals(Optional.of(username), store.getUsername(signer.publicKeyHash));
+        TofuKeyStore reloaded = TofuKeyStore.fromCbor(CborObject.fromByteArray(store.serialize()));
+        Assert.assertEquals(renewed, reloaded.getChain(username));
     }
 
     @Test

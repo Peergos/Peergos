@@ -77,9 +77,6 @@ public class TofuKeyStore implements Cborable {
                             throw new IllegalStateException("Trying to update a username claim with a different key! "
                                     + ArrayOps.bytesToHex(existing.get(0).owner.toCbor().toByteArray()) + " != "
                                     + ArrayOps.bytesToHex(tail.get(0).owner.toCbor().toByteArray()));
-                        synchronized (this) {
-                            expired.remove(username);
-                        }
                     }
                     mergedFuture = UserPublicKeyLink.merge(username, existing, tail, ipfs);
 
@@ -94,13 +91,42 @@ public class TofuKeyStore implements Cborable {
                 });
     }
 
+    /** Take what another session of ours stored: the users we don't have, and any chain of theirs that extends or
+     *  renews ours. Where theirs is older or doesn't merge, ours stands.
+     */
+    public CompletableFuture<Boolean> mergeFrom(TofuKeyStore other, ContentAddressedStorage ipfs) {
+        Map<String, List<UserPublicKeyLink>> theirs = new HashMap<>();
+        synchronized (other) {
+            theirs.putAll(other.expired);
+            theirs.putAll(other.chains);
+        }
+        List<Map.Entry<String, List<UserPublicKeyLink>>> differing = new ArrayList<>();
+        synchronized (this) {
+            theirs.forEach((name, chain) -> {
+                List<UserPublicKeyLink> ours = getChain(name);
+                if (ours.isEmpty()) {
+                    if (UserPublicKeyLink.isExpiredClaim(chain.get(chain.size() - 1)))
+                        expired.put(name, chain);
+                    else
+                        chains.put(name, chain);
+                } else if (! ours.get(ours.size() - 1).equals(chain.get(chain.size() - 1)))
+                    differing.add(Map.entry(name, chain));
+            });
+            updateReverseLookup();
+        }
+        return Futures.reduceAll(differing, true,
+                (b, e) -> Futures.asyncExceptionally(() -> updateChain(e.getKey(), e.getValue(), ipfs), t -> Futures.of(false)),
+                (a, b) -> a);
+    }
+
     private void updateReverseLookup() {
         reverseLookup.clear();
         reverseLookup.putAll(
                 Stream.concat(chains.entrySet().stream(), expired.entrySet().stream())
                         .collect(Collectors.toMap(
                                 e -> e.getValue().get(e.getValue().size() - 1).owner,
-                                e -> e.getKey())));
+                                e -> e.getKey(),
+                                (live, old) -> live)));
     }
 
     @Override
@@ -110,8 +136,9 @@ public class TofuKeyStore implements Cborable {
                 new CborObject.CborList(chain.stream()
                         .map(link -> link.toCbor())
                         .collect(Collectors.toList()))));
-        serialise.accept(chains);
+        // the pki is append only, so a renewed chain stays in expired too, and the live one wins
         serialise.accept(expired);
+        serialise.accept(chains);
         return CborObject.CborMap.build(state);
     }
 
