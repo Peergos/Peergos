@@ -376,8 +376,14 @@ public abstract class UserTests {
         http.dhtClient.getSecretLink(once.toLink(context.signer.publicKeyHash)).join();
         refusedQuickly(http, once.toLink(context.signer.publicKeyHash), SecretLink.USED_UP);
 
-        LinkProperties expired = context.createSecretLink(path, false, Optional.of(LocalDateTime.now().minusMinutes(1)), Optional.empty(), "", false).join();
-        refusedQuickly(http, expired.toLink(context.signer.publicKeyHash), SecretLink.EXPIRED);
+        LinkProperties expired = context.createSecretLink(path, false, Optional.of(LocalDateTime.now(ZoneOffset.UTC).minusMinutes(1)), Optional.empty(), "", false).join();
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("GMT-05:00"));
+            refusedQuickly(http, expired.toLink(context.signer.publicKeyHash), SecretLink.EXPIRED);
+        } finally {
+            TimeZone.setDefault(original);
+        }
 
         LinkProperties deleted = context.createSecretLink(path, false, Optional.empty(), Optional.empty(), "", false).join();
         context.deleteSecretLink(deleted.label, PathUtil.get(path), false).join();
