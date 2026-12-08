@@ -484,9 +484,18 @@ public class IpfsCoreNode implements CoreNode {
             return Futures.errored(new IllegalStateException("Username different from that in claim!"));
         if (! reservedUsernames.get(username).equals(chain.owner))
             return Futures.errored(new IllegalStateException("Username is reserved by a different key pair!"));
+        // the user's home server applies the setup operations; claiming the name here would leave it with nothing
+        Multihash host = chain.claim.storageProviders.get(0).bareMultihash();
+        boolean hostedHere = ipfs.ids().join().stream().anyMatch(id -> id.bareMultihash().equals(host));
+        if (! hostedHere && ! isEmpty(setupOperations))
+            return Futures.errored(new IllegalStateException("Setup operations must go to the user's home server " + host));
 
         updateChain(username, List.of(chain), proof, "", false).join();
         return Futures.of(new PaymentProperties(0));
+    }
+
+    private static boolean isEmpty(OpLog ops) {
+        return ops.operations.isEmpty() && ops.loginData == null && ops.mirrorBat.isEmpty();
     }
 
     @Override

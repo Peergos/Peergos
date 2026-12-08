@@ -495,16 +495,15 @@ public class Builder {
         if (isPkiNode)
             return buildPkiCorenode(localPointers, account, bats, localStorage, crypto, a);
         HTTPCoreNode toPki = new HTTPCoreNode(buildP2pHttpProxy(a), pkiServerId);
-        if (! a.getBoolean("mirror-pki", true)) {
+        boolean mirrorPki = a.getBoolean("mirror-pki", true);
+        if (! mirrorPki)
             LOG.info("Not mirroring PKI");
-            return toPki;
-        }
         return new MirrorCoreNode(toPki, rawAccount, bats, account, proxingMutable,
                         localStorage, rawPointers, localPointers, transactions, localSocial, usageStore, quotas, linkCounts, pkiServerId, peergosId,
                         a.fromPeergosDir("pki-mirror-state-path","pki-state.cbor"), instanceBat,
                 a.getOptionalArg("unlisted-usernames")
                         .map(arg -> Arrays.asList(arg.split(",")))
-                        .orElse(Collections.emptyList()), crypto);
+                        .orElse(Collections.emptyList()), mirrorPki, crypto);
     }
 
     public static JdbcIpnsAndSocial buildRawPointers(Args a, Supplier<Connection> dbConnectionPool) {

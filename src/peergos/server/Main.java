@@ -190,6 +190,7 @@ public class Main extends Builder {
                     new Command.Arg("mirror.node.id", "Mirror a server's data locally", false),
                     new Command.Arg("mirror.username", "Mirror a user's data locally", false),
                     new Command.Arg("mirror.bat", "BatWithId to enable mirroring a user's private data", false),
+                    new Command.Arg("mirror-pki", "Keep a local copy of the whole PKI, otherwise look users up on the PKI node", true, "true"),
                     new Command.Arg("login-keypair", "The keypair used to mirror the login data for a user (use with 'mirror.username' arg)", false),
                     new Command.Arg("public-server", "Are we a public server? (allow http GETs to API)", false, "false"),
                     new Command.Arg("run-gateway", "Run a local Peergos gateway", false),
