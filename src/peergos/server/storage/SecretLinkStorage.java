@@ -70,7 +70,7 @@ public class SecretLinkStorage extends DelegatingDeletableStorage {
             throw new IllegalStateException(SecretLink.MISSING + " present!");
         SecretLinkTarget target = res.get();
         if (target.expiry.isPresent()) {
-            LocalDateTime now = LocalDateTime.now();
+            LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
             if (target.expiry.get().isBefore(now)) {
                 LOG.info("Expired secret link: " + owner + "-" + link.label + " " + target.expiry.get() + " < " + now);
                 throw new IllegalStateException(SecretLink.EXPIRED + "!");
