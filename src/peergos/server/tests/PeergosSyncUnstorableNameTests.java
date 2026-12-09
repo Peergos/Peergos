@@ -70,6 +70,9 @@ public class PeergosSyncUnstorableNameTests {
 
     @Test
     public void aFolderSaysWhichFilesItCantStore() throws Exception {
+        // the stand-in for a phone's storage is a local folder, and Windows itself refuses a '?' in a name, before
+        // the stand-in can, with an error a pass doesn't take for an unstorable name
+        Assume.assumeFalse("not on Windows", System.getProperty("os.name", "").toLowerCase().startsWith("windows"));
         UserContext context = PeergosNetworkUtils.ensureSignedUp("un" + Math.abs(random.nextInt() % 1_000_000), "password", network(), crypto);
         context.getUserRoot().join().mkdir("music", context.network, false, context.mirrorBatId(), crypto).join();
         Path remoteRoot = PathUtil.get(context.username, "music");
