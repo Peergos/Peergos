@@ -98,7 +98,7 @@ public class PeergosSyncRaceTests {
         @Override
         public AsyncReader getBytes(Path p, long fileOffset) throws IOException {
             AsyncReader in = super.getBytes(p, fileOffset);
-            return p.toString().equals(bad) ? new FailsFrom(in, fileOffset, size(p) / 2, bad) : in;
+            return slashes(p.toString()).equals(bad) ? new FailsFrom(in, fileOffset, size(p) / 2, bad) : in;
         }
     }
 
@@ -188,7 +188,7 @@ public class PeergosSyncRaceTests {
             Consumer<String> log = m -> {
                 DirectorySync.log(m);
                 lastLog.add(m);
-                if (trigger != null && m.startsWith(trigger) && fired.compareAndSet(false, true))
+                if (trigger != null && slashes(m).startsWith(trigger) && fired.compareAndSet(false, true))
                     otherDeviceWrites.run();
             };
             NetworkAccess network = network();
@@ -221,7 +221,7 @@ public class PeergosSyncRaceTests {
         AtomicBoolean fired = new AtomicBoolean(false);
         Consumer<String> log = m -> {
             DirectorySync.log(m);
-            if (trigger != null && m.startsWith(trigger) && fired.compareAndSet(false, true))
+            if (trigger != null && slashes(m).startsWith(trigger) && fired.compareAndSet(false, true))
                 otherDeviceWrites.run();
         };
         boolean clean = DirectorySync.syncDirs(List.of(f.link), List.of(f.base.toString()), List.of(true), List.of(true), 32, 5,
@@ -229,6 +229,12 @@ public class PeergosSyncRaceTests {
                 e -> {}, network(), crypto);
         Assert.assertEquals(trigger != null, fired.get());
         return clean;
+    }
+
+    /** A log line or message with / between the parts of its paths: a local path is written with the
+     *  platform's separator, which on Windows is \ */
+    private static String slashes(String s) {
+        return s.replace('\\', '/');
     }
 
     private static void write(Path base, String path, int size, Random random) throws IOException {
@@ -344,7 +350,7 @@ public class PeergosSyncRaceTests {
             DirectorySync.syncDir(f.local, DirectorySync.buildRemote(f.link, network, crypto), true, true, f.owner, network, f.state,
                     32, 5, Files.createTempDirectory(tmp, "peergos-sync"), crypto, stop::get, m -> {
                         DirectorySync.log(m);
-                        if (m.startsWith("Skipping identical remote file in initial sync: a/D.mp3"))
+                        if (slashes(m).startsWith("Skipping identical remote file in initial sync: a/D.mp3"))
                             stop.set(true);
                     });
             Assert.fail("a stopped pass returned");
@@ -407,7 +413,7 @@ public class PeergosSyncRaceTests {
         Assert.assertFalse(f.pass("Uploaded 29 / 30 MiB of album/big.mp3", () -> f.otherDevicePuts("album", "other.mp3", new byte[1000])));
         Assert.assertEquals(1, f.state.getInProgressCopies().size());
         Assert.assertTrue(f.pass());
-        String resumedAt = f.lastLog.stream().filter(m -> m.startsWith("Uploaded ") && m.contains("album/big.mp3")).findFirst().get();
+        String resumedAt = f.lastLog.stream().filter(m -> m.startsWith("Uploaded ") && slashes(m).contains("album/big.mp3")).findFirst().get();
         Assert.assertFalse(resumedAt, resumedAt.startsWith("Uploaded 1 / 30 MiB"));
         Assert.assertArrayEquals(big, f.remoteBytes("album/big.mp3"));
         f.assertHolds("album/other.mp3");
@@ -492,7 +498,7 @@ public class PeergosSyncRaceTests {
         Assert.assertFalse(clean);
         PairStatus status = new PairStatus(peergosDir, DirectorySync.pairHash(other.getEntryPath().join(), f.base.toString()));
         Assert.assertEquals(SyncStatus.ERROR, status.getStatus());
-        Assert.assertTrue(status.getError().orElse(""), status.getError().orElse("").contains("album/x.mp3 changed while it was being copied"));
+        Assert.assertTrue(status.getError().orElse(""), slashes(status.getError().orElse("")).contains("album/x.mp3 changed while it was being copied"));
     }
 
     /** Only a write that loses a race is left for the next pass: a small file's batch, a new file's upload and a write
