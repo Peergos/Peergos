@@ -454,6 +454,50 @@ public class DirectorySync {
         return Futures.of(new MultiFactorAuthResponse(totp.credentialId, Either.a(code)));
     }
 
+    /** A name in Drive this device can't hold a file of, which the walk of Drive left out, is said as one it can't
+     *  store is */
+    private static void noteUnnameable(SyncFilesystem remoteFS, Set<String> unstorable, Consumer<String> LOG) {
+        for (String name : remoteFS.unnameable()) {
+            // a name can hold a line break or a control code for a terminal, which Windows can't store
+            String relPath = printable(name);
+            LOG.accept("Sync Local: skipped " + relPath + ": this device can't store a file of that name");
+            unstorable.add(relPath);
+        }
+    }
+
+    /** The name with each control character, and each that turns text around, written as its code */
+    public static String printable(String name) {
+        StringBuilder res = new StringBuilder(name.length());
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            boolean bidi = c == '\u061c' || c == '\u200e' || c == '\u200f' || (c >= '\u202a' && c <= '\u202e') ||
+                    (c >= '\u2066' && c <= '\u2069');
+            if (Character.isISOControl(c) || bidi)
+                res.append(String.format("\\u%04x", (int) c));
+            else
+                res.append(c);
+        }
+        return res.toString();
+    }
+
+    /** Whether a synced file gone from Drive is still there under a name the walk of Drive left out, as this device
+     *  can't store a file of it. Drive holds the same contents under such a name, at least as many times as synced
+     *  files of those contents are gone from it, so none of them can be one deleted. An empty file's contents are
+     *  any empty file's, so that is never taken for a rename. */
+    private static boolean renamedToAnUnnameable(FileState local, SyncFilesystem remoteFs, SyncState localTree,
+                                                 SyncState remoteTree, Set<String> syncedBefore) {
+        if (local.size == 0)
+            return false;
+        int leftOut = remoteFs.unnameableHashes().getOrDefault(local.hashTree.rootHash, 0);
+        if (leftOut == 0)
+            return false;
+        // counted from what this pass began with, so the answer doesn't hang on which of them goes first
+        long goneFromDrive = localTree.byHash(local.hashTree.rootHash).stream()
+                .filter(f -> syncedBefore.contains(f.relPath) && remoteTree.byPath(f.relPath) == null)
+                .count();
+        return goneFromDrive <= leftOut;
+    }
+
     /** What a folder says about the files it skipped because this device can't store their names */
     static String unstorableNames(Set<String> relPaths) {
         String example = relPaths.stream().sorted().findFirst().get();
@@ -551,6 +595,7 @@ public class DirectorySync {
                 long r0 = System.currentTimeMillis();
                 LOG.accept("Checking files in Drive");
                 buildDirState(remoteFS, initialRemote, syncedVersions, isCancelled);
+                noteUnnameable(remoteFS, unstorable, LOG);
                 LOG.accept("Found " + initialRemote.filesCount() + " remote files in " + (System.currentTimeMillis() - r0)/1_000 + "s");
 
                 // every local file is visited, so count each one, including those skipped
@@ -672,6 +717,7 @@ public class DirectorySync {
                 // several GiB is minutes with nothing else to report
                 LOG.accept("Checking files in Drive");
                 remoteVersion = buildDirState(remoteFS, remoteState, syncedVersions, isCancelled);
+                noteUnnameable(remoteFS, unstorable, LOG);
             }
             long t4 = System.currentTimeMillis();
             LOG.accept("Found " + remoteState.filesCount() + " remote files in " + (t4-t3)/1_000 + "s");
@@ -1305,6 +1351,10 @@ public class DirectorySync {
                         if (syncRemoteDeletes && ! localFs.exists(localFs.resolve(local.relPath))) {
                             // deleted here too since
                             syncedVersions.remove(local.relPath);
+                        } else if (syncRemoteDeletes && renamedToAnUnnameable(local, remoteFs, localTree, remoteTree, syncedBefore)) {
+                            // renamed in Drive to a name this device can't store a file of: kept here under its old
+                            // one, as a file renamed to a name it can't store is, while the new one is said
+                            LOG.accept("Sync Local: keeping " + local.relPath + ", as Drive has it under a name this device can't store " + progress);
                         } else if (syncRemoteDeletes && ! SyncFilesystem.asScanned(localFs, localFs.resolve(local.relPath), local, syncedVersions)) {
                             // an edit since the scan is a change against a delete, which the next sync copies over as new
                             LOG.accept("Sync Local: not deleting " + local.relPath + ", as it has changed since " + progress);

@@ -18,6 +18,7 @@ import peergos.shared.util.PathUtil;
 import peergos.shared.util.Triple;
 
 import java.io.IOException;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -27,6 +28,7 @@ import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -35,6 +37,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -48,6 +51,9 @@ public class PeergosSyncFS implements SyncFilesystem {
     private final UserContext context;
     private final Path root;
     private final Semaphore fetchSemaphore = new Semaphore(MAX_CONCURRENT_BATCH_FETCHES);
+    // what the last walk left out because this device can't hold a file of its name
+    private final Set<String> unnameable = ConcurrentHashMap.newKeySet();
+    private final Map<RootHash, Integer> unnameableHashes = new ConcurrentHashMap<>();
 
     public PeergosSyncFS(UserContext context, Path root) {
         this.context = context;
@@ -680,7 +686,67 @@ public class PeergosSyncFS implements SyncFilesystem {
 
     @Override
     public Optional<PublicKeyHash> applyToSubtree(Consumer<FileProps> onFile, Consumer<FileProps> onDir, boolean parallel) {
+        unnameable.clear();
+        unnameableHashes.clear();
         return applyToSubtree(root, onFile, onDir);
+    }
+
+    @Override
+    public Set<String> unnameable() {
+        return Set.copyOf(unnameable);
+    }
+
+    @Override
+    public Map<RootHash, Integer> unnameableHashes() {
+        return Collections.unmodifiableMap(unnameableHashes);
+    }
+
+    private static final Pattern WINDOWS_DEVICE_NAME =
+            Pattern.compile("(?i)(CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3]|CONIN\\$|CONOUT\\$)");
+
+    /** Whether Windows can't hold a file of this name: one with a character it reserves, or one it would store under
+     *  another name, as it drops a trailing . or space, or one that is a device's, as CON or nul.txt is */
+    public static boolean windowsCantHold(String name) {
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c < 0x20 || "<>:\"|?*".indexOf(c) >= 0)
+                return true;
+        }
+        if (name.endsWith(".") || name.endsWith(" "))
+            return true;
+        int dot = name.indexOf('.');
+        String base = (dot < 0 ? name : name.substring(0, dot)).replaceAll(" +$", "");
+        return WINDOWS_DEVICE_NAME.matcher(base).matches();
+    }
+
+    /** The path of name within dir, or none where this device can't hold a file of that name, as Windows can't of
+     *  one with ? or : in it. Such a file can't be synced here, so a walk leaves it out, and the sync says so. */
+    public static Optional<Path> pathWithin(Path dir, String name) {
+        // Java on Windows makes a path of some names Windows can't hold, such as Song. or CON
+        if (dir.getFileSystem().getSeparator().equals("\\") && windowsCantHold(name))
+            return Optional.empty();
+        try {
+            Path p = dir.resolve(name);
+            // on Windows a name such as C:x is a path of its own, not one within dir
+            return dir.equals(p.getParent()) && p.getFileName().toString().equals(name) ? Optional.of(p) : Optional.empty();
+        } catch (InvalidPathException e) {
+            return Optional.empty();
+        }
+    }
+
+    protected Optional<Path> childPath(Path dir, String name) {
+        return pathWithin(dir, name);
+    }
+
+    /** Counts the contents hash of a file left out for its name, or of each file within a folder left out. A child
+     *  that can't be retrieved fails the walk, as one missing would read as a file gone from Drive. */
+    private void noteUnnameableHashes(FileWrapper f) {
+        if (! f.isDirectory()) {
+            f.getFileProperties().treeHash.ifPresent(h -> unnameableHashes.merge(h.rootHash, 1, Integer::sum));
+            return;
+        }
+        for (FileWrapper child : f.getChildren(f.version, context.crypto.hasher, context.network, false).join())
+            noteUnnameableHashes(child);
     }
 
     private Optional<PublicKeyHash> applyToSubtree(Path start, Consumer<FileProps> onFile, Consumer<FileProps> onDir) {
@@ -695,6 +761,7 @@ public class PeergosSyncFS implements SyncFilesystem {
         Set<NamedAbsoluteCapability> childCaps = base.getChildrenCapabilities(context.crypto.hasher, context.network).join();
         AtomicLong directChildCount = new AtomicLong(0);
         List<Pair<Path, FileWrapper>> subdirs = Collections.synchronizedList(new ArrayList<>());
+        List<FileWrapper> leftOut = Collections.synchronizedList(new ArrayList<>());
         Consumer<Set<FileWrapper>> collector = children -> {
             directChildCount.addAndGet(children.size());
             for (FileWrapper child : children) {
@@ -703,7 +770,14 @@ public class PeergosSyncFS implements SyncFilesystem {
                     LOG.warning("Sync: skipped a file whose name can't be a local file name: " + name);
                     continue;
                 }
-                Path childPath = basePath.resolve(name);
+                Optional<Path> pathHere = childPath(basePath, name);
+                if (pathHere.isEmpty()) {
+                    String dir = root.relativize(basePath).normalize().toString().replaceAll("\\\\", "/");
+                    unnameable.add(dir.isEmpty() ? name : dir + "/" + name);
+                    leftOut.add(child);
+                    continue;
+                }
+                Path childPath = pathHere.get();
                 FileProps childProps = new FileProps(root.relativize(childPath).normalize().toString().replaceAll("\\\\", "/"),
                         child.getFileProperties().modified.toInstant(ZoneOffset.UTC).toEpochMilli(),
                         child.getSize(), Optional.of(child));
@@ -733,6 +807,9 @@ public class PeergosSyncFS implements SyncFilesystem {
         Futures.combineAllInOrder(futures).join();
         if (directChildCount.get() != childCaps.size())
             throw new IllegalStateException("Couldn't retrieve all " + childCaps.size() + " children for " + basePath);
+        // their contents, which a file renamed to such a name keeps, so the sync keeps it here under its old one
+        for (FileWrapper f : leftOut)
+            noteUnnameableHashes(f);
         List<CompletableFuture<Void>> subdirFutures = new ArrayList<>();
         for (Pair<Path, FileWrapper> subdir : subdirs)
             subdirFutures.add(CompletableFuture.runAsync(
