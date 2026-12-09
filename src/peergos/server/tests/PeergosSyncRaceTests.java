@@ -232,9 +232,10 @@ public class PeergosSyncRaceTests {
     }
 
     /** A log line or message with / between the parts of its paths: a local path is written with the
-     *  platform's separator, which on Windows is \ */
+     *  platform's separator, which on Windows is \. A message read back from a folder's status file has each \
+     *  doubled, as JSONParser escapes it when writing but doesn't unescape it when reading. */
     private static String slashes(String s) {
-        return s.replace('\\', '/');
+        return s.replaceAll("\\\\+", "/");
     }
 
     private static void write(Path base, String path, int size, Random random) throws IOException {
