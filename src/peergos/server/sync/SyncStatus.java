@@ -11,6 +11,10 @@ public enum SyncStatus {
     NONE,
     SYNCED,
     SYNCING,
+    /** The last pass left some files for the next one, due shortly, because they or their folder changed elsewhere
+     *  after the scan. Only ever a folder's state: aggregate() counts it as SYNCED, as nothing is running, and
+     *  clients of the overall state, like the tray, may not know this one. */
+    PENDING,
     /** The user has paused syncing, so no pass will run until they resume. Only ever the
      *  global aggregate: a pause stops the whole sync, not an individual pair. */
     PAUSED,
