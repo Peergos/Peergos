@@ -123,7 +123,7 @@ public class PeergosSyncFS implements SyncFilesystem {
         Set<FileWrapper> kids = present.stream()
                 .filter(f -> asScanned(f, scanned.get(f.getName())))
                 .collect(Collectors.toSet());
-        FileWrapper.deleteChildren(parent, kids, dir, context).join();
+        FileWrapper.deleteChildren(parent, kids, root.resolve(dir), context).join();
         Set<String> gone = new HashSet<>(scanned.keySet());
         present.stream().filter(f -> ! kids.contains(f)).forEach(f -> gone.remove(f.getName()));
         return gone;

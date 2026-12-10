@@ -3764,8 +3764,30 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                         && f.writableFilePointer().writer.equals(parentSigner.publicKeyHash)));
         List<FileWrapper> batchableFiles = partitioned.get(true);
         List<FileWrapper> otherChildren = partitioned.get(false);
+        Set<String> names = childrenToDelete.stream().map(FileWrapper::getName).collect(Collectors.toSet());
+        PublicKeyHash parentWriter = parentSigner.publicKeyHash;
         return Futures.asyncExceptionally(() -> network.synchronizer.applyComplexUpdate(owner, parentSigner,
-                (version, c) -> version.withWriter(owner, parent.writer(), network)
+                // start from this writer's own state, and read any other afresh: another update under this writer, such as
+                // a single delete, can have left older versions of other writers in it, as of the identity or share cache
+                (version, c) -> (version.contains(parentWriter) ? new Snapshot(parentWriter, version.get(parentWriter)) : version)
+                        .withWriter(owner, parent.writer(), network)
+                .thenCompose(v1 -> {
+                    if (context.isSecretLink())
+                        return Futures.of(v1);
+                    // what is being deleted, by where it is: anyone who can write to an item can change its name
+                    Set<Location> deleted = new HashSet<>();
+                    for (FileWrapper child : childrenToDelete) {
+                        deleted.add(child.getLocation());
+                        child.linkPointer.ifPresent(link -> deleted.add(link.capability.getLocation()));
+                    }
+                    return context.sharedWithCache.getAllDescendantShares(parentPath, names, v1)
+                            // a share cache that can't be read leaves the links, as before, rather than the items
+                            .exceptionally(t -> {
+                                LOG.log(Level.WARNING, "Couldn't read the shares of " + names + " in " + parentPath + ", so their links stay", t);
+                                return Collections.emptyMap();
+                            })
+                            .thenCompose(shares -> deleteSecretLinks(shares, deleted, parent.getLocation(), v1, c, context));
+                })
                 .thenCompose(v2 -> {
                     // Look up committed CHAMP values for batchable files BEFORE removeChildren
                     // changes the CHAMP root.  retrieveAllMetadata uses the CryptreeCache —
@@ -3821,7 +3843,11 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                         (s, f) -> context.sharedWithCache.clearSharedWith(parentPath.resolve(f.getName()), s, c, network),
                                                         (a, b) -> a.mergeAndOverwriteWith(b)));
                             });
-                })), t -> {
+                })
+                // this becomes the state of the parent's writer, so leave no identity in it to be read there later
+                .thenApply(s -> context.isSecretLink() || context.signer.publicKeyHash.equals(parentWriter) ?
+                        s :
+                        s.remove(context.signer.publicKeyHash))), t -> {
                     network.enableCommits();
                     return Futures.errored(t);
                 })
@@ -3851,6 +3877,87 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                         child.signingPair(), tid, hasher, network, version, c), network.dhtClient)
                 .thenCompose(s -> context.isSecretLink() ? Futures.of(s) :
                         context.sharedWithCache.clearSharedWith(parentPath.resolve(child.getName()), s, c, network));
+    }
+
+    /**
+     * Delete the links to what is being deleted. Which links those are is read from each link itself: the records
+     * found go stale on a rename, as a renamed folder's records stay under its old name, and still list items
+     * deleted before. A link goes once all it holds is being deleted. One that also holds something that stays
+     * is made to hold only that, so it still opens, and its records no longer name what is gone. A link that
+     * can't be read, or that holds something that can't be retrieved just now, and so might not be gone, is left
+     * as it was.
+     */
+    private static CompletableFuture<Snapshot> deleteSecretLinks(Map<Path, SharedWithState> shares,
+                                                                 Set<Location> deleted,
+                                                                 Location deletedFrom,
+                                                                 Snapshot in,
+                                                                 Committer c,
+                                                                 UserContext context) {
+        // each item of a link has its record of it. A crash while a link is written can leave a record that
+        // misses members, so go by the one that has the most.
+        Map<Long, Pair<Path, LinkProperties>> links = new LinkedHashMap<>();
+        shares.forEach((dir, state) -> state.links().values().forEach(recorded ->
+                recorded.forEach(link -> links.merge(link.label, new Pair<>(dir, link),
+                        (a, b) -> b.right.members.size() > a.right.members.size() ? b : a))));
+        return Futures.reduceAll(links.values(), in,
+                (v, link) -> context.linkContents(link.right, v)
+                        .thenCompose(held -> whatStays(held, deleted, deletedFrom, context.network))
+                        .exceptionally(t -> {
+                            LOG.log(Level.WARNING, "Couldn't read link " + link.right.label + ", so it stays", t);
+                            return Optional.empty();
+                        })
+                        .thenCompose(read -> {
+                            if (read.isEmpty())
+                                return Futures.of(v);
+                            List<Pair<AbsoluteCapability, LinkMember>> staying = read.get().stream()
+                                    .flatMap(Optional::stream)
+                                    .collect(Collectors.toList());
+                            if (staying.isEmpty())
+                                return context.deleteSecretLink(link.right.label, link.left, v, c);
+                            if (staying.size() == read.get().size())
+                                return Futures.of(v);
+                            return context.keepSecretLinkMembers(link.right, staying, v, c);
+                        }),
+                (a, b) -> a.mergeAndOverwriteWith(b));
+    }
+
+    /**
+     * For each capability a link holds, where it is if it stays, or nothing if it is being deleted. None if any of
+     * them can't be retrieved just now: it might be gone, or just unreachable, and the two look the same.
+     */
+    private static CompletableFuture<Optional<List<Optional<Pair<AbsoluteCapability, LinkMember>>>>> whatStays(
+            List<Pair<AbsoluteCapability, Optional<RetrievedEntryPoint>>> held,
+            Set<Location> deleted,
+            Location deletedFrom,
+            NetworkAccess network) {
+        if (held.stream().anyMatch(p -> p.right.isEmpty()))
+            return Futures.of(Optional.empty());
+        return Futures.combineAllInOrder(held.stream()
+                        .map(p -> isWithin(p.right.get().file, deleted, deletedFrom, new HashSet<>(), network)
+                                .thenApply(gone -> gone ?
+                                        Optional.<Pair<AbsoluteCapability, LinkMember>>empty() :
+                                        Optional.of(new Pair<>(p.left, new LinkMember(p.right.get().path, p.left.isWritable())))))
+                        .collect(Collectors.toList()))
+                .thenApply(Optional::of);
+    }
+
+    /**
+     * Whether this item is one of these, or in a folder that is, going up through the folders that hold it rather
+     * than by the names on its path. Reaching the folder they are deleted from first means it isn't.
+     */
+    private static CompletableFuture<Boolean> isWithin(FileWrapper f,
+                                                       Set<Location> deleted,
+                                                       Location deletedFrom,
+                                                       Set<Location> seen,
+                                                       NetworkAccess network) {
+        if (deleted.contains(f.getLocation()) || f.linkPointer.map(link -> deleted.contains(link.capability.getLocation())).orElse(false))
+            return Futures.of(true);
+        if (f.getLocation().equals(deletedFrom) || ! seen.add(f.getLocation()))
+            return Futures.of(false);
+        return f.retrieveParent(network)
+                .thenCompose(parent -> parent.isEmpty() ?
+                        Futures.of(false) :
+                        isWithin(parent.get(), deleted, deletedFrom, seen, network));
     }
 
     /**
