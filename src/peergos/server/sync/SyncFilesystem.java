@@ -11,6 +11,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -199,6 +200,18 @@ public interface SyncFilesystem {
     Optional<PublicKeyHash> applyToSubtree(Consumer<FileProps> file, Consumer<FileProps> dir, boolean parallel) throws IOException;
 
     long filesCount() throws IOException;
+
+    /** What the last walk left out because this device can't hold a file of its name, as Windows can't of a name
+     *  with ? or : in it: each such file, and each such folder for all within it */
+    default Set<String> unnameable() {
+        return Set.of();
+    }
+
+    /** How many files with each contents hash the last walk left out for their names, or within a folder it left
+     *  out */
+    default Map<RootHash, Integer> unnameableHashes() {
+        return Map.of();
+    }
 
     class FileProps {
         public final String relPath;

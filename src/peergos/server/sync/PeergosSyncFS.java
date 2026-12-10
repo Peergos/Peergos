@@ -18,6 +18,7 @@ import peergos.shared.util.PathUtil;
 import peergos.shared.util.Triple;
 
 import java.io.IOException;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -27,6 +28,7 @@ import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -35,6 +37,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -48,6 +51,9 @@ public class PeergosSyncFS implements SyncFilesystem {
     private final UserContext context;
     private final Path root;
     private final Semaphore fetchSemaphore = new Semaphore(MAX_CONCURRENT_BATCH_FETCHES);
+    // what the last walk left out because this device can't hold a file of its name
+    private final Set<String> unnameable = ConcurrentHashMap.newKeySet();
+    private final Map<RootHash, Integer> unnameableHashes = new ConcurrentHashMap<>();
 
     public PeergosSyncFS(UserContext context, Path root) {
         this.context = context;
@@ -230,6 +236,8 @@ public class PeergosSyncFS implements SyncFilesystem {
         f.truncate(size, context.network, context.crypto).join();
     }
 
+    /** Only makes a new file, written from its start: a file already at p is refused with a FileExistsException, since
+     *  copy() is what writes over an existing file */
     @Override
     public Optional<LocalDateTime> setBytes(Path p,
                                             long fileOffset,
@@ -262,43 +270,29 @@ public class PeergosSyncFS implements SyncFilesystem {
         // progress names the path within the synced folder, not just the leaf: several
         // subfolders can hold the same filename, and the log has to say which one
         String relPath = p.toString();
-        if (existing.isEmpty() && fileOffset == 0) {
-            Optional<FileWrapper> parentOpt = context.getByPath(root.resolve(p).getParent()).join();
-            if (parentOpt.isEmpty()) {
-                mkdirs(p.getParent());
-                parentOpt = context.getByPath(root.resolve(p).getParent()).join();
-            }
-            FileWrapper parent = parentOpt.get();
-            if (uploadedAndMoved(parent, props))
-                throw new java.io.FileNotFoundException("An upload of " + relPath + " has completed, and the file been moved since");
-            if (readHash.isPresent() && changedChunks.isPresent() && hash.isPresent())
-                parent.uploadFileWithReadHash(filename, data, size, hash.get(), readHash.get(), changedChunks.get(), modificationTime, thumbnail,
-                        props, context.network, context.crypto, isCancelled,
-                        SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
-            else
-                parent.uploadFileWithHash(filename, data, size, hash, modificationTime, thumbnail,
-                        Optional.of(props),
-                        context.network, context.crypto, isCancelled,
-                        SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
-        } else {
-            FileWrapper f = existing.get();
-            if (f.isDirty()) {
-                FileWrapper ff = f;
-                context.network.synchronizer.applyComplexUpdate(f.owner(), f.signingPair(), (v, c) -> ff.clean(v, c, context.network, context.crypto)
-                        .thenApply(r -> r.right)).join();
-                f = context.getByPath(root.resolve(p)).join().get();
-            }
-
-            long end = fileOffset + size;
-            ProgressConsumer<Long> reporter = SyncFilesystem.perMiB("Uploaded", size, relPath, progress);
-            f.overwriteSectionJS(data, (int) (fileOffset >>> 32), (int) fileOffset, (int) (end >>> 32), (int) end, modificationTime, context.network, context.crypto, x -> {
-                // this path carries no cancel check of its own, so a resumed upload would
-                // otherwise run to the end after a pause
-                if (isCancelled.get())
-                    throw new IllegalStateException("Upload cancelled!");
-                reporter.accept(x);
-            }).join();
+        // a copy over a file is written by overwrite, so one here now was put here since the scan, by someone else, and
+        // writing over it would lose it, or leave its end after ours if it is longer
+        if (existing.isPresent())
+            throw new FileExistsException(relPath);
+        if (fileOffset != 0)
+            throw new IllegalStateException("A new file is written from its start, not from " + fileOffset + ": " + relPath);
+        Optional<FileWrapper> parentOpt = context.getByPath(root.resolve(p).getParent()).join();
+        if (parentOpt.isEmpty()) {
+            mkdirs(p.getParent());
+            parentOpt = context.getByPath(root.resolve(p).getParent()).join();
         }
+        FileWrapper parent = parentOpt.get();
+        if (uploadedAndMoved(parent, props))
+            throw new java.io.FileNotFoundException("An upload of " + relPath + " has completed, and the file been moved since");
+        if (readHash.isPresent() && changedChunks.isPresent() && hash.isPresent())
+            parent.uploadFileWithReadHash(filename, data, size, hash.get(), readHash.get(), changedChunks.get(), modificationTime, thumbnail,
+                    props, context.network, context.crypto, isCancelled,
+                    SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
+        else
+            parent.uploadFileWithHash(filename, data, size, hash, modificationTime, thumbnail,
+                    Optional.of(props),
+                    context.network, context.crypto, isCancelled,
+                    SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
         return modificationTime;
     }
 
@@ -312,13 +306,25 @@ public class PeergosSyncFS implements SyncFilesystem {
         CopyOp first = ops.get(0);
         boolean sourceUnchanged = SyncFilesystem.unchanged(srcFs, first.source, first.sourceState);
         if (first.targetState == null) {
+            // a file of its name there now, someone else's, or this one sent whole by a pass that stopped before recording
+            // it, is left to the scan that follows
+            if (resuming && srcFs.exists(first.source) && exists(first.target))
+                throw new LostWriteRaceException(first.sourceState.relPath, "a file of that name is there now");
             // a new file is only seen once its upload is complete, and an upload resumes from the props it started with,
             // writing again first those of the chunks it wrote that the file has changed in since
             if (resuming && ! (srcFs.exists(first.source) && SyncFilesystem.asScanned(this, first.target, null, synced)))
                 throw new ConcurrentChangeException(first.sourceState.relPath + " has changed since it was uploaded in part");
             if (ops.size() != 1)
                 throw new IllegalStateException("A new file is copied whole, in one range");
-            return upload(srcFs, first, resuming, isCancelled, progress);
+            try {
+                return upload(srcFs, first, resuming, isCancelled, progress);
+            } catch (RuntimeException e) {
+                if (lostWriteRace(e))
+                    throw new LostWriteRaceException(first.sourceState.relPath, nameTaken(e) ?
+                            "a file of the same name was put there meanwhile" :
+                            "its folder changed elsewhere meanwhile");
+                throw e;
+            }
         }
         // a copy over a file writes into it, in one change
         if (! resuming)
@@ -438,7 +444,7 @@ public class PeergosSyncFS implements SyncFilesystem {
             context.network.synchronizer.applyComplexUpdate(f.owner(), f.signingPair(), (current, committer) ->
                     start.getUpdated(current, context.network).thenCompose(now -> {
                         if (checkTarget && ! hasState(now, first.targetState))
-                            return Futures.errored(new ConcurrentChangeException(p + " has changed since it was scanned"));
+                            return Futures.errored(new LostWriteRaceException(source.relPath, "it changed elsewhere meanwhile"));
                         return Futures.reduceAll(ops, current, (v, op) -> op.diffStart == op.diffEnd ? Futures.of(v) :
                                         start.getUpdated(v, context.network).thenCompose(us -> {
                                             AsyncReader in;
@@ -470,13 +476,28 @@ public class PeergosSyncFS implements SyncFilesystem {
             if (cause instanceof ConcurrentChangeException)
                 throw (ConcurrentChangeException) cause;
             // a commit that changes what another has since is refused, and the file's own properties are in every one
-            if (cause instanceof PointerCasException ||
-                    (cause.getMessage() != null && cause.getMessage().toLowerCase().contains("concurrent modification")))
-                throw new ConcurrentChangeException(p + " was changed while it was being synced");
+            if (lostWriteRace(e))
+                throw new LostWriteRaceException(source.relPath, "it changed elsewhere meanwhile");
             throw e;
         }
         return new FileState(source.relPath, source.modificationTime, source.size, sentHash.get(), source.chunkSize)
                 .withModtime(Optional.of(modified));
+    }
+
+    /** Whether a write failed because someone else wrote to the same file or folder first. A new file changes its
+     *  folder, so this is also any other file put in that folder meanwhile, or one put there under its name. */
+    public static boolean lostWriteRace(Throwable t) {
+        Throwable cause = Exceptions.getRootCause(t);
+        return cause instanceof PointerCasException || nameTaken(t) ||
+                (cause.getMessage() != null && cause.getMessage().toLowerCase().contains("concurrent modification"));
+    }
+
+    /** Whether a new file's write failed because a file of its name was put in its folder meanwhile */
+    private static boolean nameTaken(Throwable t) {
+        Throwable cause = Exceptions.getRootCause(t);
+        return cause instanceof FileExistsException ||
+                // linking a new file into its folder, once a file of its name is there
+                (cause.getMessage() != null && cause.getMessage().startsWith("Name conflict in target directory"));
     }
 
     /** Whether a file is still as a scan found it, which an edit since, that drops its hash, or replaces it, isn't */
@@ -665,7 +686,67 @@ public class PeergosSyncFS implements SyncFilesystem {
 
     @Override
     public Optional<PublicKeyHash> applyToSubtree(Consumer<FileProps> onFile, Consumer<FileProps> onDir, boolean parallel) {
+        unnameable.clear();
+        unnameableHashes.clear();
         return applyToSubtree(root, onFile, onDir);
+    }
+
+    @Override
+    public Set<String> unnameable() {
+        return Set.copyOf(unnameable);
+    }
+
+    @Override
+    public Map<RootHash, Integer> unnameableHashes() {
+        return Collections.unmodifiableMap(unnameableHashes);
+    }
+
+    private static final Pattern WINDOWS_DEVICE_NAME =
+            Pattern.compile("(?i)(CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3]|CONIN\\$|CONOUT\\$)");
+
+    /** Whether Windows can't hold a file of this name: one with a character it reserves, or one it would store under
+     *  another name, as it drops a trailing . or space, or one that is a device's, as CON or nul.txt is */
+    public static boolean windowsCantHold(String name) {
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (c < 0x20 || "<>:\"|?*".indexOf(c) >= 0)
+                return true;
+        }
+        if (name.endsWith(".") || name.endsWith(" "))
+            return true;
+        int dot = name.indexOf('.');
+        String base = (dot < 0 ? name : name.substring(0, dot)).replaceAll(" +$", "");
+        return WINDOWS_DEVICE_NAME.matcher(base).matches();
+    }
+
+    /** The path of name within dir, or none where this device can't hold a file of that name, as Windows can't of
+     *  one with ? or : in it. Such a file can't be synced here, so a walk leaves it out, and the sync says so. */
+    public static Optional<Path> pathWithin(Path dir, String name) {
+        // Java on Windows makes a path of some names Windows can't hold, such as Song. or CON
+        if (dir.getFileSystem().getSeparator().equals("\\") && windowsCantHold(name))
+            return Optional.empty();
+        try {
+            Path p = dir.resolve(name);
+            // on Windows a name such as C:x is a path of its own, not one within dir
+            return dir.equals(p.getParent()) && p.getFileName().toString().equals(name) ? Optional.of(p) : Optional.empty();
+        } catch (InvalidPathException e) {
+            return Optional.empty();
+        }
+    }
+
+    protected Optional<Path> childPath(Path dir, String name) {
+        return pathWithin(dir, name);
+    }
+
+    /** Counts the contents hash of a file left out for its name, or of each file within a folder left out. A child
+     *  that can't be retrieved fails the walk, as one missing would read as a file gone from Drive. */
+    private void noteUnnameableHashes(FileWrapper f) {
+        if (! f.isDirectory()) {
+            f.getFileProperties().treeHash.ifPresent(h -> unnameableHashes.merge(h.rootHash, 1, Integer::sum));
+            return;
+        }
+        for (FileWrapper child : f.getChildren(f.version, context.crypto.hasher, context.network, false).join())
+            noteUnnameableHashes(child);
     }
 
     private Optional<PublicKeyHash> applyToSubtree(Path start, Consumer<FileProps> onFile, Consumer<FileProps> onDir) {
@@ -680,6 +761,7 @@ public class PeergosSyncFS implements SyncFilesystem {
         Set<NamedAbsoluteCapability> childCaps = base.getChildrenCapabilities(context.crypto.hasher, context.network).join();
         AtomicLong directChildCount = new AtomicLong(0);
         List<Pair<Path, FileWrapper>> subdirs = Collections.synchronizedList(new ArrayList<>());
+        List<FileWrapper> leftOut = Collections.synchronizedList(new ArrayList<>());
         Consumer<Set<FileWrapper>> collector = children -> {
             directChildCount.addAndGet(children.size());
             for (FileWrapper child : children) {
@@ -688,7 +770,14 @@ public class PeergosSyncFS implements SyncFilesystem {
                     LOG.warning("Sync: skipped a file whose name can't be a local file name: " + name);
                     continue;
                 }
-                Path childPath = basePath.resolve(name);
+                Optional<Path> pathHere = childPath(basePath, name);
+                if (pathHere.isEmpty()) {
+                    String dir = root.relativize(basePath).normalize().toString().replaceAll("\\\\", "/");
+                    unnameable.add(dir.isEmpty() ? name : dir + "/" + name);
+                    leftOut.add(child);
+                    continue;
+                }
+                Path childPath = pathHere.get();
                 FileProps childProps = new FileProps(root.relativize(childPath).normalize().toString().replaceAll("\\\\", "/"),
                         child.getFileProperties().modified.toInstant(ZoneOffset.UTC).toEpochMilli(),
                         child.getSize(), Optional.of(child));
@@ -718,6 +807,9 @@ public class PeergosSyncFS implements SyncFilesystem {
         Futures.combineAllInOrder(futures).join();
         if (directChildCount.get() != childCaps.size())
             throw new IllegalStateException("Couldn't retrieve all " + childCaps.size() + " children for " + basePath);
+        // their contents, which a file renamed to such a name keeps, so the sync keeps it here under its old one
+        for (FileWrapper f : leftOut)
+            noteUnnameableHashes(f);
         List<CompletableFuture<Void>> subdirFutures = new ArrayList<>();
         for (Pair<Path, FileWrapper> subdir : subdirs)
             subdirFutures.add(CompletableFuture.runAsync(

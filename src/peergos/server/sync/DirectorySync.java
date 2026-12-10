@@ -280,10 +280,11 @@ public class DirectorySync {
         if (links.size() != localDirs.size())
             throw new IllegalArgumentException("Mismatched number of local dirs and links");
 
-        boolean errored = false;
+        boolean errored = false, incomplete = false;
         while (true) {
             LOG.accept("Syncing " + links.size() + " pairs of directories: " + IntStream.range(0, links.size()).mapToObj(i -> Arrays.asList(localDirs.get(i), linkPaths.get(i))).collect(Collectors.toList()));
             errored = false;
+            incomplete = false;
             // a cancel that stopped the previous pass must not abort this one before it
             // syncs anything; a pause is held by its own flag, so this cannot resume one
             status.resume();
@@ -328,13 +329,21 @@ public class DirectorySync {
                         errored = true;
                     } else {
                         SyncFilesystem local = localBuilder.apply(localDirs.get(i));
-                        syncDir(local, remote, syncLocalDeletes.get(i), syncRemoteDeletes.get(i),
+                        Set<String> unstorable = ConcurrentHashMap.newKeySet();
+                        boolean complete = syncDir(local, remote, syncLocalDeletes.get(i), syncRemoteDeletes.get(i),
                                 owner, network, syncedState, maxDownloadParallelism, minFreeSpacePercent, peergosDir,
-                                crypto, status::isCancelled, perPairLog);
+                                crypto, status::isCancelled, perPairLog, unstorable);
                         long t1 = System.currentTimeMillis();
                         perPairLog.accept("Dir sync took " + (t1 - t0) / 1000 + "s");
-                        pairStatus.setError(null);
-                        pairStatus.setStatus(SyncStatus.SYNCED);
+                        // files skipped for their names aren't here, so the folder mustn't read as up to date
+                        pairStatus.setError(unstorable.isEmpty() ? null : unstorableNames(unstorable));
+                        if (complete)
+                            pairStatus.setStatus(SyncStatus.SYNCED);
+                        else {
+                            perPairLog.accept("This folder changed elsewhere meanwhile; trying again shortly");
+                            pairStatus.setStatus(SyncStatus.PENDING);
+                            incomplete = true;
+                        }
                     }
                 } catch (Exception e) {
                     if (status.isPaused() || status.isCancelled()) {
@@ -384,7 +393,7 @@ public class DirectorySync {
         }
         // the caller decides what to do about a folder that did not sync, so say whether
         // this pass left one behind
-        return ! errored && everyLinkOpened;
+        return ! errored && ! incomplete && everyLinkOpened;
     }
 
     public static boolean init(Args args) {
@@ -445,19 +454,93 @@ public class DirectorySync {
         return Futures.of(new MultiFactorAuthResponse(totp.credentialId, Either.a(code)));
     }
 
-    public static void syncDir(SyncFilesystem localFS,
-                               SyncFilesystem remoteFS,
-                               boolean syncLocalDeletes,
-                               boolean syncRemoteDeletes,
-                               PublicKeyHash owner,
-                               NetworkAccess network,
-                               SyncState syncedVersions,
-                               int maxParallelism,
-                               int minPercentFreeSpace,
-                               Path peergosDir,
-                               Crypto crypto,
-                               Supplier<Boolean> isCancelled,
-                               Consumer<String> LOG) throws IOException {
+    /** A name in Drive this device can't hold a file of, which the walk of Drive left out, is said as one it can't
+     *  store is */
+    private static void noteUnnameable(SyncFilesystem remoteFS, Set<String> unstorable, Consumer<String> LOG) {
+        for (String name : remoteFS.unnameable()) {
+            // a name can hold a line break or a control code for a terminal, which Windows can't store
+            String relPath = printable(name);
+            LOG.accept("Sync Local: skipped " + relPath + ": this device can't store a file of that name");
+            unstorable.add(relPath);
+        }
+    }
+
+    /** The name with each control character, and each that turns text around, written as its code */
+    public static String printable(String name) {
+        StringBuilder res = new StringBuilder(name.length());
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            boolean bidi = c == '\u061c' || c == '\u200e' || c == '\u200f' || (c >= '\u202a' && c <= '\u202e') ||
+                    (c >= '\u2066' && c <= '\u2069');
+            if (Character.isISOControl(c) || bidi)
+                res.append(String.format("\\u%04x", (int) c));
+            else
+                res.append(c);
+        }
+        return res.toString();
+    }
+
+    /** Whether a synced file gone from Drive is still there under a name the walk of Drive left out, as this device
+     *  can't store a file of it. Drive holds the same contents under such a name, at least as many times as synced
+     *  files of those contents are gone from it, so none of them can be one deleted. An empty file's contents are
+     *  any empty file's, so that is never taken for a rename. */
+    private static boolean renamedToAnUnnameable(FileState local, SyncFilesystem remoteFs, SyncState localTree,
+                                                 SyncState remoteTree, Set<String> syncedBefore) {
+        if (local.size == 0)
+            return false;
+        int leftOut = remoteFs.unnameableHashes().getOrDefault(local.hashTree.rootHash, 0);
+        if (leftOut == 0)
+            return false;
+        // counted from what this pass began with, so the answer doesn't hang on which of them goes first
+        long goneFromDrive = localTree.byHash(local.hashTree.rootHash).stream()
+                .filter(f -> syncedBefore.contains(f.relPath) && remoteTree.byPath(f.relPath) == null)
+                .count();
+        return goneFromDrive <= leftOut;
+    }
+
+    /** What a folder says about the files it skipped because this device can't store their names */
+    static String unstorableNames(Set<String> relPaths) {
+        String example = relPaths.stream().sorted().findFirst().get();
+        if (relPaths.size() == 1)
+            return "Not synced to this device, as it can't store the name: " + example +
+                    ". Rename it in Drive (e.g. without ? or :) to sync it.";
+        return relPaths.size() + " files not synced to this device, as it can't store their names, e.g. " + example +
+                ". Rename them in Drive (e.g. without ? or :) to sync them. The log lists them all.";
+    }
+
+    /** @return false if files that changed elsewhere meanwhile are left for the next pass. A stop throws. */
+    public static boolean syncDir(SyncFilesystem localFS,
+                                  SyncFilesystem remoteFS,
+                                  boolean syncLocalDeletes,
+                                  boolean syncRemoteDeletes,
+                                  PublicKeyHash owner,
+                                  NetworkAccess network,
+                                  SyncState syncedVersions,
+                                  int maxParallelism,
+                                  int minPercentFreeSpace,
+                                  Path peergosDir,
+                                  Crypto crypto,
+                                  Supplier<Boolean> isCancelled,
+                                  Consumer<String> LOG) throws IOException {
+        return syncDir(localFS, remoteFS, syncLocalDeletes, syncRemoteDeletes, owner, network, syncedVersions,
+                maxParallelism, minPercentFreeSpace, peergosDir, crypto, isCancelled, LOG, ConcurrentHashMap.newKeySet());
+    }
+
+    /** As above, adding to unstorable each file skipped because this device can't store its name */
+    public static boolean syncDir(SyncFilesystem localFS,
+                                  SyncFilesystem remoteFS,
+                                  boolean syncLocalDeletes,
+                                  boolean syncRemoteDeletes,
+                                  PublicKeyHash owner,
+                                  NetworkAccess network,
+                                  SyncState syncedVersions,
+                                  int maxParallelism,
+                                  int minPercentFreeSpace,
+                                  Path peergosDir,
+                                  Crypto crypto,
+                                  Supplier<Boolean> isCancelled,
+                                  Consumer<String> LOG,
+                                  Set<String> unstorable) throws IOException {
         // first complete any failed in progress copy ops
         List<CopyOp> ops = syncedVersions.getInProgressCopies();
         if (! ops.isEmpty())
@@ -471,6 +554,8 @@ public class DirectorySync {
             try {
                 // the scan that follows can't tell a copy finished here from a change made on that side
                 syncedVersions.add(copy(srcFs, targetFs, sameTarget, true, syncedVersions, isCancelled, LOG));
+            } catch (LostWriteRaceException e) {
+                LOG.accept("Sync: abandoning an interrupted upload of " + first.sourceState.relPath + ", as " + e.getMessage());
             } catch (ConcurrentChangeException e) {
                 LOG.accept("Sync: abandoning an interrupted " + (first.isLocalTarget ? "download" : "upload") + " of " +
                         first.sourceState.relPath + ", as it has changed since");
@@ -490,6 +575,9 @@ public class DirectorySync {
         // anything left was written by a copy that has been forgotten, such as when the sync state is reset
         localFS.discardCopies();
         remoteFS.discardCopies();
+        // Files skipped because someone else wrote first. The next pass syncs them, so it must scan Drive: a refused
+        // commit is counted as ours, so the version saved at the end would hide the other change.
+        Set<String> skipped = new HashSet<>();
         if (! syncedVersions.hasCompletedSync()) {
             // Do an incremental sync of only files to make progress quicker
             // We don't need to prehash entire dirs here,
@@ -507,6 +595,7 @@ public class DirectorySync {
                 long r0 = System.currentTimeMillis();
                 LOG.accept("Checking files in Drive");
                 buildDirState(remoteFS, initialRemote, syncedVersions, isCancelled);
+                noteUnnameable(remoteFS, unstorable, LOG);
                 LOG.accept("Found " + initialRemote.filesCount() + " remote files in " + (System.currentTimeMillis() - r0)/1_000 + "s");
 
                 // every local file is visited, so count each one, including those skipped
@@ -541,6 +630,10 @@ public class DirectorySync {
                                     remoteFS.resolve(file.relPath), new FileState(file.relPath, file.modifiedTime, file.size, hashTree, chunkSize), null,
                                     0, file.size, ResumeUploadProps.random(crypto));
                             syncedVersions.add(copyFileDiffAndTruncate(localFS, remoteFS, List.of(op), syncedVersions, isCancelled, m -> LOG.accept(m + " " + progress)));
+                            progress.doneFile();
+                        } catch (LostWriteRaceException e) {
+                            LOG.accept("Sync: skipped " + file.relPath + " for now: " + e.getMessage());
+                            skipped.add(file.relPath);
                             progress.doneFile();
                         } catch (IOException e) {
                             throw new RuntimeException(e);
@@ -624,6 +717,7 @@ public class DirectorySync {
                 // several GiB is minutes with nothing else to report
                 LOG.accept("Checking files in Drive");
                 remoteVersion = buildDirState(remoteFS, remoteState, syncedVersions, isCancelled);
+                noteUnnameable(remoteFS, unstorable, LOG);
             }
             long t4 = System.currentTimeMillis();
             LOG.accept("Found " + remoteState.filesCount() + " remote files in " + (t4-t3)/1_000 + "s");
@@ -665,6 +759,25 @@ public class DirectorySync {
                         syncedVersions.removeRemoteDelete(path);
                 } else if (! IGNORED_FILENAMES.contains(PathUtil.getUntrimmed(path).getFileName().toString()))
                     allChangedPaths.add(path);
+            }
+            // What the first sync skipped is still recorded as a copy, which the next pass resumes. Nor is a skipped file
+            // the local half of a move: one in Drive with its contents would be taken for it moved there. And a synced
+            // file gone from here with a skipped one's contents may have been moved to it, so its delete waits too, or
+            // Drive would be without the contents until the next pass.
+            allChangedPaths.removeAll(skipped);
+            Set<RootHash> skippedContents = new HashSet<>();
+            for (String path : skipped) {
+                FileState local = localState.byPath(path);
+                if (local != null)
+                    skippedContents.add(local.hashTree.rootHash);
+                localState.remove(path);
+            }
+            for (String path : new ArrayList<>(allChangedPaths)) {
+                FileState remote = remoteState.byPath(path);
+                if (localState.byPath(path) == null && syncedVersions.byPath(path) != null && remote != null &&
+                        skippedContents.contains(remote.hashTree.rootHash)) {
+                    allChangedPaths.remove(path);
+                }
             }
             Set<String> doneFiles = Collections.synchronizedSet(new HashSet<>());
             // what was synced before this pass changed it, as a moved file's new path can't be one of these
@@ -739,7 +852,7 @@ public class DirectorySync {
                 }
             }
             if (isCancelled.get())
-                return;
+                throw new RuntimeException("Sync cancelled");
 
             // do deletes in bulk, before uploads, which may need a deleted file's path for a folder
             if (! localDeletes.isEmpty()) {
@@ -822,13 +935,20 @@ public class DirectorySync {
                                     }
                                 }));
                     }
-                    remoteFS.uploadSubtree(folders.values().stream());
-                    for (String relPath : smallFiles) {
-                        syncedVersions.add(localState.byPath(relPath));
+                    try {
+                        remoteFS.uploadSubtree(folders.values().stream());
+                        for (String relPath : smallFiles) {
+                            syncedVersions.add(localState.byPath(relPath));
+                        }
+                    } catch (RuntimeException e) {
+                        if (! PeergosSyncFS.lostWriteRace(e))
+                            throw e;
+                        LOG.accept("Sync: skipped uploading " + smallFiles.size() + " small files for now, as their folders changed elsewhere meanwhile");
+                        skipped.addAll(smallFiles);
                     }
                 }
                 if (isCancelled.get())
-                    return;
+                    throw new RuntimeException("Sync cancelled");
             }
 
             List<ForkJoinTask<?>> downloads = new ArrayList<>();
@@ -872,6 +992,7 @@ public class DirectorySync {
                             } catch (UnrepresentableNameException e) {
                                 // this file alone is left; it is reported every pass until it is renamed
                                 LOG.accept("Sync Local: skipped " + relativePath + ": " + e.getMessage());
+                                unstorable.add(relativePath);
                             } catch (IOException e) {
                                 failed.set(true);
                                 throw new RuntimeException(e);
@@ -889,6 +1010,11 @@ public class DirectorySync {
                         } catch (UnrepresentableNameException e) {
                             // this file alone is left; it is reported every pass until it is renamed
                             LOG.accept("Sync Local: skipped " + relativePath + ": " + e.getMessage());
+                            unstorable.add(relativePath);
+                        } catch (LostWriteRaceException e) {
+                            LOG.accept("Sync: skipped " + e.relPath + " for now: " + e.getMessage());
+                            skipped.add(e.relPath);
+                            progress.doneFile();
                         }
                     }
                     if (failed.get())
@@ -913,7 +1039,7 @@ public class DirectorySync {
             if (failure instanceof Error)
                 throw (Error) failure;
             if (isCancelled.get())
-                return;
+                throw new RuntimeException("Sync cancelled");
             // every copy is complete, and none is under way to need the folder they were written in
             localFS.discardCopies();
             remoteFS.discardCopies();
@@ -929,7 +1055,13 @@ public class DirectorySync {
             Set<String> kept = new HashSet<>();
             for (String file : syncedVersions.allFilePaths())
                 kept.addAll(ancestors(file));
+            // neither side's scan says what a folder holding a skipped file should be, so leave it to the next pass
+            Set<String> holdingSkipped = new HashSet<>();
+            for (String file : skipped)
+                holdingSkipped.addAll(ancestors(file));
             for (String dirPath : allDirs) {
+                if (holdingSkipped.contains(dirPath))
+                    continue;
                 boolean hasLocal = localState.hasDir(dirPath);
                 boolean hasRemote = remoteState.hasDir(dirPath);
                 boolean hasSynced = syncedVersions.hasDir(dirPath);
@@ -967,9 +1099,12 @@ public class DirectorySync {
                 }
             }
 
-            syncedVersions.setSnapshot(remoteFS.getRoot(),
-                    versionToSave(owner, network, initialVersion, remoteVersion, ourCommits));
+            // a file skipped for its name is only found again, and reported, by a scan of Drive
+            if (skipped.isEmpty() && unstorable.isEmpty())
+                syncedVersions.setSnapshot(remoteFS.getRoot(),
+                        versionToSave(owner, network, initialVersion, remoteVersion, ourCommits));
             syncedVersions.setCompletedSync(true);
+            return skipped.isEmpty();
         } finally {
             if (network != null)
                 network.synchronizer.setCommitObserver((w, s) -> {});
@@ -1092,7 +1227,14 @@ public class DirectorySync {
                         ! isFile(remoteFs, remoteFs.resolve(extraLocal.get(index).relPath))) {// rename
                     FileState toMove = extraLocal.get(index);
                     LOG.accept("Sync Local: Moving " + toMove.relPath + " ==> " + remote.relPath + " " + progress);
-                    move(localFs, localFs.resolve(toMove.relPath), localFs.resolve(remote.relPath));
+                    try {
+                        move(localFs, localFs.resolve(toMove.relPath), localFs.resolve(remote.relPath));
+                    } catch (UncheckedIOException e) {
+                        // a name the storage can't hold is skipped as it is for a copy, the file left where it is
+                        if (e.getCause() instanceof UnrepresentableNameException)
+                            throw (UnrepresentableNameException) e.getCause();
+                        throw e;
+                    }
                     syncedVersions.remove(toMove.relPath);
                     doneFiles.add(toMove.relPath);
                     syncedVersions.add(remote);
@@ -1209,6 +1351,10 @@ public class DirectorySync {
                         if (syncRemoteDeletes && ! localFs.exists(localFs.resolve(local.relPath))) {
                             // deleted here too since
                             syncedVersions.remove(local.relPath);
+                        } else if (syncRemoteDeletes && renamedToAnUnnameable(local, remoteFs, localTree, remoteTree, syncedBefore)) {
+                            // renamed in Drive to a name this device can't store a file of: kept here under its old
+                            // one, as a file renamed to a name it can't store is, while the new one is said
+                            LOG.accept("Sync Local: keeping " + local.relPath + ", as Drive has it under a name this device can't store " + progress);
                         } else if (syncRemoteDeletes && ! SyncFilesystem.asScanned(localFs, localFs.resolve(local.relPath), local, syncedVersions)) {
                             // an edit since the scan is a change against a delete, which the next sync copies over as new
                             LOG.accept("Sync Local: not deleting " + local.relPath + ", as it has changed since " + progress);
@@ -1548,7 +1694,9 @@ public class DirectorySync {
 
     /** Runs copies, which are already recorded as started, and records them as done, or as given up on once someone
      *  else has changed their source or target, which the next sync sees as a change, or once the target can't hold
-     *  the name, which the pass skips: left recorded, the copy would be resumed, and fail, at the start of every pass
+     *  the name, which the pass skips: left recorded, the copy would be resumed, and fail, at the start of every pass.
+     *  A new file that lost a race stays recorded, sent in part or not at all: the next pass resumes it, or gives it up
+     *  if a file has its name by then.
      */
     private static FileState copy(SyncFilesystem srcFs,
                                   SyncFilesystem targetFs,
@@ -1562,6 +1710,8 @@ public class DirectorySync {
             syncDb.finishCopies(ops);
             return res;
         } catch (ConcurrentChangeException | UnrepresentableNameException e) {
+            if (e instanceof LostWriteRaceException && ! resuming && ops.get(0).targetState == null)
+                throw e;
             for (CopyOp op : ops)
                 targetFs.discardCopy(op);
             syncDb.finishCopies(ops);
