@@ -230,6 +230,8 @@ public class PeergosSyncFS implements SyncFilesystem {
         f.truncate(size, context.network, context.crypto).join();
     }
 
+    /** Only makes a new file, written from its start: a file already at p is refused with a FileExistsException, since
+     *  copy() is what writes over an existing file */
     @Override
     public Optional<LocalDateTime> setBytes(Path p,
                                             long fileOffset,
@@ -262,43 +264,29 @@ public class PeergosSyncFS implements SyncFilesystem {
         // progress names the path within the synced folder, not just the leaf: several
         // subfolders can hold the same filename, and the log has to say which one
         String relPath = p.toString();
-        if (existing.isEmpty() && fileOffset == 0) {
-            Optional<FileWrapper> parentOpt = context.getByPath(root.resolve(p).getParent()).join();
-            if (parentOpt.isEmpty()) {
-                mkdirs(p.getParent());
-                parentOpt = context.getByPath(root.resolve(p).getParent()).join();
-            }
-            FileWrapper parent = parentOpt.get();
-            if (uploadedAndMoved(parent, props))
-                throw new java.io.FileNotFoundException("An upload of " + relPath + " has completed, and the file been moved since");
-            if (readHash.isPresent() && changedChunks.isPresent() && hash.isPresent())
-                parent.uploadFileWithReadHash(filename, data, size, hash.get(), readHash.get(), changedChunks.get(), modificationTime, thumbnail,
-                        props, context.network, context.crypto, isCancelled,
-                        SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
-            else
-                parent.uploadFileWithHash(filename, data, size, hash, modificationTime, thumbnail,
-                        Optional.of(props),
-                        context.network, context.crypto, isCancelled,
-                        SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
-        } else {
-            FileWrapper f = existing.get();
-            if (f.isDirty()) {
-                FileWrapper ff = f;
-                context.network.synchronizer.applyComplexUpdate(f.owner(), f.signingPair(), (v, c) -> ff.clean(v, c, context.network, context.crypto)
-                        .thenApply(r -> r.right)).join();
-                f = context.getByPath(root.resolve(p)).join().get();
-            }
-
-            long end = fileOffset + size;
-            ProgressConsumer<Long> reporter = SyncFilesystem.perMiB("Uploaded", size, relPath, progress);
-            f.overwriteSectionJS(data, (int) (fileOffset >>> 32), (int) fileOffset, (int) (end >>> 32), (int) end, modificationTime, context.network, context.crypto, x -> {
-                // this path carries no cancel check of its own, so a resumed upload would
-                // otherwise run to the end after a pause
-                if (isCancelled.get())
-                    throw new IllegalStateException("Upload cancelled!");
-                reporter.accept(x);
-            }).join();
+        // a copy over a file is written by overwrite, so one here now was put here since the scan, by someone else, and
+        // writing over it would lose it, or leave its end after ours if it is longer
+        if (existing.isPresent())
+            throw new FileExistsException(relPath);
+        if (fileOffset != 0)
+            throw new IllegalStateException("A new file is written from its start, not from " + fileOffset + ": " + relPath);
+        Optional<FileWrapper> parentOpt = context.getByPath(root.resolve(p).getParent()).join();
+        if (parentOpt.isEmpty()) {
+            mkdirs(p.getParent());
+            parentOpt = context.getByPath(root.resolve(p).getParent()).join();
         }
+        FileWrapper parent = parentOpt.get();
+        if (uploadedAndMoved(parent, props))
+            throw new java.io.FileNotFoundException("An upload of " + relPath + " has completed, and the file been moved since");
+        if (readHash.isPresent() && changedChunks.isPresent() && hash.isPresent())
+            parent.uploadFileWithReadHash(filename, data, size, hash.get(), readHash.get(), changedChunks.get(), modificationTime, thumbnail,
+                    props, context.network, context.crypto, isCancelled,
+                    SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
+        else
+            parent.uploadFileWithHash(filename, data, size, hash, modificationTime, thumbnail,
+                    Optional.of(props),
+                    context.network, context.crypto, isCancelled,
+                    SyncFilesystem.perMiB("Uploaded", size, relPath, progress)).join();
         return modificationTime;
     }
 
@@ -312,13 +300,25 @@ public class PeergosSyncFS implements SyncFilesystem {
         CopyOp first = ops.get(0);
         boolean sourceUnchanged = SyncFilesystem.unchanged(srcFs, first.source, first.sourceState);
         if (first.targetState == null) {
+            // a file of its name there now, someone else's, or this one sent whole by a pass that stopped before recording
+            // it, is left to the scan that follows
+            if (resuming && srcFs.exists(first.source) && exists(first.target))
+                throw new LostWriteRaceException(first.sourceState.relPath, "a file of that name is there now");
             // a new file is only seen once its upload is complete, and an upload resumes from the props it started with,
             // writing again first those of the chunks it wrote that the file has changed in since
             if (resuming && ! (srcFs.exists(first.source) && SyncFilesystem.asScanned(this, first.target, null, synced)))
                 throw new ConcurrentChangeException(first.sourceState.relPath + " has changed since it was uploaded in part");
             if (ops.size() != 1)
                 throw new IllegalStateException("A new file is copied whole, in one range");
-            return upload(srcFs, first, resuming, isCancelled, progress);
+            try {
+                return upload(srcFs, first, resuming, isCancelled, progress);
+            } catch (RuntimeException e) {
+                if (lostWriteRace(e))
+                    throw new LostWriteRaceException(first.sourceState.relPath, nameTaken(e) ?
+                            "a file of the same name was put there meanwhile" :
+                            "its folder changed elsewhere meanwhile");
+                throw e;
+            }
         }
         // a copy over a file writes into it, in one change
         if (! resuming)
@@ -438,7 +438,7 @@ public class PeergosSyncFS implements SyncFilesystem {
             context.network.synchronizer.applyComplexUpdate(f.owner(), f.signingPair(), (current, committer) ->
                     start.getUpdated(current, context.network).thenCompose(now -> {
                         if (checkTarget && ! hasState(now, first.targetState))
-                            return Futures.errored(new ConcurrentChangeException(p + " has changed since it was scanned"));
+                            return Futures.errored(new LostWriteRaceException(source.relPath, "it changed elsewhere meanwhile"));
                         return Futures.reduceAll(ops, current, (v, op) -> op.diffStart == op.diffEnd ? Futures.of(v) :
                                         start.getUpdated(v, context.network).thenCompose(us -> {
                                             AsyncReader in;
@@ -470,13 +470,28 @@ public class PeergosSyncFS implements SyncFilesystem {
             if (cause instanceof ConcurrentChangeException)
                 throw (ConcurrentChangeException) cause;
             // a commit that changes what another has since is refused, and the file's own properties are in every one
-            if (cause instanceof PointerCasException ||
-                    (cause.getMessage() != null && cause.getMessage().toLowerCase().contains("concurrent modification")))
-                throw new ConcurrentChangeException(p + " was changed while it was being synced");
+            if (lostWriteRace(e))
+                throw new LostWriteRaceException(source.relPath, "it changed elsewhere meanwhile");
             throw e;
         }
         return new FileState(source.relPath, source.modificationTime, source.size, sentHash.get(), source.chunkSize)
                 .withModtime(Optional.of(modified));
+    }
+
+    /** Whether a write failed because someone else wrote to the same file or folder first. A new file changes its
+     *  folder, so this is also any other file put in that folder meanwhile, or one put there under its name. */
+    public static boolean lostWriteRace(Throwable t) {
+        Throwable cause = Exceptions.getRootCause(t);
+        return cause instanceof PointerCasException || nameTaken(t) ||
+                (cause.getMessage() != null && cause.getMessage().toLowerCase().contains("concurrent modification"));
+    }
+
+    /** Whether a new file's write failed because a file of its name was put in its folder meanwhile */
+    private static boolean nameTaken(Throwable t) {
+        Throwable cause = Exceptions.getRootCause(t);
+        return cause instanceof FileExistsException ||
+                // linking a new file into its folder, once a file of its name is there
+                (cause.getMessage() != null && cause.getMessage().startsWith("Name conflict in target directory"));
     }
 
     /** Whether a file is still as a scan found it, which an edit since, that drops its hash, or replaces it, isn't */
