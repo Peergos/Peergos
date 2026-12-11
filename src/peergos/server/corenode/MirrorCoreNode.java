@@ -61,12 +61,11 @@ public class MirrorCoreNode implements CoreNode {
     // A MutablePointers that routes each read to the owner's home server (or locally), rather than
     // defaulting every read to the pki node like the raw p2pMutable proxy does.
     private final MutablePointers routingPointers;
-    // without a mirror, lookups of users not signed up or migrated through here go to the pki
     private final boolean mirrorPki;
-    private static final long PKI_LOOKUP_TTL_MILLIS = 60_000;
-    private record Fetched<T>(T value, long at) {}
-    private final LRUCache<String, Fetched<List<UserPublicKeyLink>>> fetchedChains = new LRUCache<>(10_000);
-    private final LRUCache<PublicKeyHash, Fetched<String>> fetchedUsernames = new LRUCache<>(10_000);
+    public static final long LAZY_PKI_REFRESH_MILLIS = 60_000;
+    // only without a mirror
+    private final LazyPki lazyPki;
+    private volatile PublicKeyHash lazyPkiKey;
 
     private volatile CorenodeState state;
     private final Path statePath;
@@ -116,6 +115,14 @@ public class MirrorCoreNode implements CoreNode {
         this.hasher = crypto.hasher;
         this.crypto = crypto;
         this.routingPointers = new ProxyingMutablePointers(List.of(ourNodeId), this, localPointers, p2pMutable, owner -> false);
+        ContentAddressedStorage pkiBlocks = new DelegatingDeletableStorage(ipfs) {
+            @Override
+            public CompletableFuture<Optional<CborObject>> get(PublicKeyHash owner, Cid hash, Optional<BatWithId> bat) {
+                return ipfs.get(List.of(pkiPeerId), owner, hash, Optional.empty(), ourNodeId, hasher, true);
+            }
+        };
+        this.lazyPki = mirrorPki ? null : new LazyPki(pkiOwnerIdentity, this::fetchPkiTree, pkiBlocks, ipfs, writeTarget,
+                this::localOwner, hasher, LAZY_PKI_REFRESH_MILLIS);
         CorenodeState loaded = null;
         // a state file left by an earlier mirroring run would never be updated
         if (mirrorPki) {
@@ -133,6 +140,8 @@ public class MirrorCoreNode implements CoreNode {
     @Override
     public void initialize(boolean mirrorUsers) {
         if (! mirrorPki) {
+            usageStore.addUserIfAbsent("peergos");
+            usageStore.addWriter("peergos", pkiOwnerIdentity);
             initialized = true;
             if (mirrorUsers)
                 mirrorPool.submit(() -> mirrorExternalUsers());
@@ -369,8 +378,10 @@ public class MirrorCoreNode implements CoreNode {
     /** The peergos identity the chain we hold names after the configured one */
     private PublicKeyHash currentPeergosIdentity() {
         try {
-            return PeergosIdentity.current(pkiOwnerIdentity,
-                    state.chains.getOrDefault(PeergosIdentity.USERNAME, Collections.emptyList()), ipfs)
+            List<UserPublicKeyLink> peergosChain = mirrorPki ?
+                    state.chains.getOrDefault(PeergosIdentity.USERNAME, Collections.emptyList()) :
+                    lazyPki.getChainWithoutRefresh(PeergosIdentity.USERNAME);
+            return PeergosIdentity.current(pkiOwnerIdentity, peergosChain, ipfs)
                     .orTimeout(30, TimeUnit.SECONDS).join();
         } catch (Exception e) {
             Logging.LOG().log(Level.WARNING, "Couldn't follow the peergos chain: " + e.getMessage(), e);
@@ -397,6 +408,23 @@ public class MirrorCoreNode implements CoreNode {
         PointerUpdate pkiUpdateCas = MutablePointers.parsePointerTarget(newPointer, pkiOwnerIdentity, pkiKey, ipfs).join();
         MaybeMultihash currentPkiRoot = pkiUpdateCas.updated;
         return new Pair<>(new CorenodeRoots(pkiOwnerIdentity, pkiKey, newPeergosRoot, currentPkiRoot), newPointer);
+    }
+
+    private MaybeMultihash fetchPkiTree() {
+        CorenodeRoots roots = getPkiState().left;
+        if (! roots.pkiKey.equals(lazyPkiKey)) {
+            usageStore.addWriter("peergos", roots.pkiKey);
+            lazyPkiKey = roots.pkiKey;
+        }
+        return IpfsCoreNode.getTreeRoot(List.of(pkiPeerId), pkiOwnerIdentity, roots.pkiKeyTarget, ourNodeId, hasher, ipfs);
+    }
+
+    private Optional<String> localOwner(PublicKeyHash key) {
+        try {
+            return Optional.ofNullable(usageStore.getOwner(key));
+        } catch (Exception notLocal) {
+            return Optional.empty();
+        }
     }
 
     /** Update our mirror of the pki, unless another update is already in flight
@@ -526,6 +554,8 @@ public class MirrorCoreNode implements CoreNode {
             return Futures.of(pkiResult);
         }
 
+        if (! mirrorPki)
+            lazyPki.markStale();
         usageStore.addUserIfAbsent(username);
         usageStore.addWriter(username, chain.owner);
         state.usernames.add(username);
@@ -567,6 +597,8 @@ public class MirrorCoreNode implements CoreNode {
         }
         long t2 = System.currentTimeMillis();
         LOG.info("Complete Paid signup timing - oplog: " + (t1-t0) + "ms, pki confirmation: " + (t2-t1) + "ms");
+        if (! mirrorPki)
+            lazyPki.markStale();
         state.usernames.add(username);
         state.reverseLookup.put(chain.owner, username);
         state.chains.put(username, List.of(chain));
@@ -617,53 +649,21 @@ public class MirrorCoreNode implements CoreNode {
 
     @Override
     public CompletableFuture<List<UserPublicKeyLink>> getChain(String username) {
+        if (! mirrorPki)
+            return Futures.asyncExceptionally(() -> {
+                List<UserPublicKeyLink> chain = lazyPki.getChain(username);
+                // a signup here is in our state before the next read of the pki root
+                if (chain.isEmpty())
+                    return Futures.of(state.chains.getOrDefault(username, chain));
+                return Futures.of(chain);
+            }, Futures::errored);
         List<UserPublicKeyLink> chain = state.chains.get(username);
         if (chain != null)
             return CompletableFuture.completedFuture(chain);
-        if (! mirrorPki)
-            return fetchChain(username);
         if (! initialized)
             return writeTarget.getChain(username);
 
         return Futures.of(Collections.emptyList());
-    }
-
-    private static <K, V> Optional<V> fresh(LRUCache<K, Fetched<V>> cache, K key) {
-        synchronized (cache) {
-            Fetched<V> f = cache.get(key);
-            if (f == null || System.currentTimeMillis() - f.at() > PKI_LOOKUP_TTL_MILLIS)
-                return Optional.empty();
-            return Optional.of(f.value());
-        }
-    }
-
-    private static <K, V> V remember(LRUCache<K, Fetched<V>> cache, K key, V value) {
-        synchronized (cache) {
-            cache.put(key, new Fetched<>(value, System.currentTimeMillis()));
-        }
-        return value;
-    }
-
-    private CompletableFuture<List<UserPublicKeyLink>> fetchChain(String username) {
-        Optional<List<UserPublicKeyLink>> cached = fresh(fetchedChains, username);
-        if (cached.isPresent())
-            return Futures.of(cached.get());
-        return writeTarget.getChain(username)
-                .thenApply(chain -> remember(fetchedChains, username, chain));
-    }
-
-    /** Hold the pki's chain for a user whose chain changed through this server */
-    private void refreshChain(String username) {
-        synchronized (fetchedChains) {
-            fetchedChains.remove(username);
-        }
-        List<UserPublicKeyLink> chain = writeTarget.getChain(username).join();
-        if (chain.isEmpty())
-            return;
-        state.chains.put(username, chain);
-        state.reverseLookup.put(chain.get(chain.size() - 1).owner, username);
-        if (! state.usernames.contains(username))
-            state.usernames.add(username);
     }
 
     @Override
@@ -677,7 +677,7 @@ public class MirrorCoreNode implements CoreNode {
                         if (mirrorPki) // wait for an update in flight, which may have read the pki before this change
                             this.forceUpdate();
                         else
-                            refreshChain(username);
+                            lazyPki.markStale();
                     }
                     return x;
                 });
@@ -862,7 +862,7 @@ public class MirrorCoreNode implements CoreNode {
             if (mirrorPki)
                 update();
             else
-                refreshChain(username);
+                lazyPki.markStale();
 
             // commit any new diff
             commitUpdate(res, username, storageProviders, owner, mirrorBat, mirrored);
@@ -933,13 +933,8 @@ public class MirrorCoreNode implements CoreNode {
         String username = state.reverseLookup.get(key);
         if (username != null)
             return CompletableFuture.completedFuture(username);
-        if (! mirrorPki) {
-            Optional<String> cached = fresh(fetchedUsernames, key);
-            if (cached.isPresent())
-                return Futures.of(cached.get());
-            return writeTarget.getUsername(key)
-                    .thenApply(name -> remember(fetchedUsernames, key, name));
-        }
+        if (! mirrorPki)
+            return Futures.asyncExceptionally(() -> Futures.of(lazyPki.getUsername(key)), Futures::errored);
         if (! initialized)
             return writeTarget.getUsername(key);
         return lookupMissingOwner(key);
@@ -982,7 +977,13 @@ public class MirrorCoreNode implements CoreNode {
     @Override
     public CompletableFuture<List<String>> getUsernames(String prefix) {
         if (! mirrorPki)
-            return writeTarget.getUsernames(prefix);
+            return Futures.of(Stream.of(usageStore.getAllOwners().stream().map(p -> p.left),
+                            lazyPki.getCachedUsernames().stream(),
+                            state.usernames.stream())
+                    .flatMap(x -> x)
+                    .distinct()
+                    .sorted()
+                    .toList());
         if (! state.usernames.isEmpty())
             return CompletableFuture.completedFuture(state.usernames);
         if (! initialized)

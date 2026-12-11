@@ -2,12 +2,14 @@ package peergos.server.tests;
 
 import org.junit.*;
 import peergos.server.*;
+import peergos.server.corenode.*;
 import peergos.server.crypto.asymmetric.curve25519.*;
 import peergos.server.crypto.random.*;
 import peergos.server.storage.*;
 import peergos.server.tests.util.*;
 import peergos.server.util.*;
 import peergos.shared.*;
+import peergos.shared.cbor.*;
 import peergos.shared.corenode.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.hash.*;
@@ -22,6 +24,7 @@ import java.nio.file.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 
 import static peergos.server.tests.PeergosNetworkUtils.*;
 
@@ -134,11 +137,33 @@ public class NonMirroringPkiTests {
     }
 
     @Test
-    public void findsUsersOfOtherServers() {
+    public void findsUsersOfOtherServers() throws Exception {
         String username = generateUsername(random);
         UserContext user = UserContext.signUp(username, generatePassword(), "", pkiNetwork, crypto).join();
-        Assert.assertEquals(Optional.of(user.signer.publicKeyHash), free.coreNode.getPublicKeyHash(username).join());
+        // a key is asked about, so is found before the next read of the pki root
         Assert.assertEquals(username, free.coreNode.getUsername(user.signer.publicKeyHash).join());
+
+        // as that read, a refresh period later
+        find(free.coreNode, LazyPki.class, Collections.newSetFromMap(new IdentityHashMap<>())).markStale();
+        Assert.assertEquals(Optional.of(user.signer.publicKeyHash), free.coreNode.getPublicKeyHash(username).join());
+    }
+
+    /** Down the chain of core nodes a server wraps its pki lookups in */
+    private static <T> T find(Object from, Class<T> type, Set<Object> seen) throws Exception {
+        if (type.isInstance(from))
+            return type.cast(from);
+        if (from == null || ! seen.add(from))
+            return null;
+        for (Class<?> c = from.getClass(); c != null; c = c.getSuperclass())
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (! CoreNode.class.isAssignableFrom(f.getType()) && ! type.isAssignableFrom(f.getType()))
+                    continue;
+                f.setAccessible(true);
+                T found = find(f.get(from), type, seen);
+                if (found != null)
+                    return found;
+            }
+        return null;
     }
 
     private static SigningPrivateKeyAndPublicHash newIdentity() {
@@ -169,5 +194,139 @@ public class NonMirroringPkiTests {
         // what a home server sends once it has applied the operations itself
         pki.coreNode.completePaidSignup(username, chain, OpLog.empty(), new byte[0], ProofOfWork.empty()).join();
         Assert.assertEquals(List.of(chain), pki.coreNode.getChain(username).join());
+    }
+
+    @Test
+    public void getUsernamesHasOnlyLocalOrLookedUpUsers() {
+        String local = generateUsername(random), remote = generateUsername(random);
+        UserContext.signUp(local, generatePassword(), "", freeNetwork, crypto).join();
+        UserContext.signUp(remote, generatePassword(), "", pkiNetwork, crypto).join();
+        List<String> names = free.coreNode.getUsernames("").join();
+        Assert.assertTrue(names.contains(local));
+        Assert.assertFalse(names.contains(remote));
+    }
+
+    /** What a LazyPki asks of the pki, as the pki node would see it */
+    private static class CountingPki {
+        final AtomicInteger rootReads = new AtomicInteger(), lookups = new AtomicInteger();
+        final RequestCountingStorage blocks = new RequestCountingStorage(pki.storage);
+        final LazyPki lazy;
+
+        CountingPki() throws Exception {
+            PublicKeyHash peergosId = pki.coreNode.getPublicKeyHash("peergos").join().get();
+            PublicKeyHash pkiKey = findPki(pki.coreNode, Collections.newSetFromMap(new IdentityHashMap<>())).signer();
+            Map<Cid, CborObject> stored = new ConcurrentHashMap<>();
+            // as a server's own blockstore, in front of the pki
+            ContentAddressedStorage localFirst = new DelegatingStorage(blocks) {
+                @Override
+                public ContentAddressedStorage directToOrigin() {
+                    return this;
+                }
+
+                @Override
+                public CompletableFuture<Optional<CborObject>> get(PublicKeyHash owner, Cid hash, Optional<BatWithId> bat) {
+                    CborObject local = stored.get(hash);
+                    if (local != null)
+                        return Futures.of(Optional.of(local));
+                    return blocks.get(owner, hash, bat).thenApply(res -> {
+                        res.ifPresent(b -> stored.put(hash, b));
+                        return res;
+                    });
+                }
+            };
+            CoreNode counted = (CoreNode) java.lang.reflect.Proxy.newProxyInstance(CoreNode.class.getClassLoader(),
+                    new Class[]{CoreNode.class}, (proxy, method, args) -> {
+                        lookups.incrementAndGet();
+                        try {
+                            return method.invoke(pki.coreNode, args);
+                        } catch (java.lang.reflect.InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
+            lazy = new LazyPki(peergosId, () -> {
+                rootReads.incrementAndGet();
+                CommittedWriterData wd = WriterData.getWriterData(peergosId, pkiKey, pki.mutable, localFirst).join();
+                return wd.props.get().tree.map(MaybeMultihash::of).orElseGet(MaybeMultihash::empty);
+            }, localFirst, pki.storage, counted, key -> Optional.empty(), crypto.hasher, 3_600_000);
+        }
+
+        int total() {
+            return rootReads.get() + lookups.get() + blocks.get.get();
+        }
+    }
+
+    @Test
+    public void repeatedLookupsDontReachThePki() throws Exception {
+        UserContext user = UserContext.signUp(generateUsername(random), generatePassword(), "", pkiNetwork, crypto).join();
+        CountingPki counting = new CountingPki();
+        LazyPki lazy = counting.lazy;
+
+        Assert.assertEquals(user.signer.publicKeyHash, last(lazy.getChain(user.username)).owner);
+        Assert.assertEquals(user.username, lazy.getUsername(user.signer.publicKeyHash));
+        Assert.assertEquals(1, counting.rootReads.get());
+        Assert.assertEquals(1, counting.lookups.get());
+
+        int before = counting.total();
+        for (int i = 0; i < 100; i++) {
+            lazy.getChain(user.username);
+            lazy.getUsername(user.signer.publicKeyHash);
+        }
+        Assert.assertEquals(before, counting.total());
+
+        PublicKeyHash unknown = newIdentity().publicKeyHash;
+        for (int i = 0; i < 10; i++) {
+            try {
+                lazy.getUsername(unknown);
+                Assert.fail("Unknown key resolved");
+            } catch (IllegalStateException expected) {}
+        }
+        Assert.assertEquals("an unknown key is asked about once", 2, counting.lookups.get());
+    }
+
+    @Test
+    public void changesThroughOtherServersAreSeen() throws Exception {
+        UserContext user = UserContext.signUp(generateUsername(random), generatePassword(), "", pkiNetwork, crypto).join();
+        CountingPki counting = new CountingPki();
+        LazyPki lazy = counting.lazy;
+        List<UserPublicKeyLink> before = lazy.getChain(user.username);
+        String later = generateUsername(random);
+        Assert.assertTrue(lazy.getChain(later).isEmpty());
+
+        // a claim renewed, and a user signed up, through another server
+        UserPublicKeyLink tail = last(before);
+        List<UserPublicKeyLink> renewed = UserPublicKeyLink.createInitial(user.signer, user.username,
+                tail.claim.expiry.plusMonths(6), tail.claim.storageProviders).join();
+        Assert.assertTrue(pki.coreNode.updateChain(user.username, renewed, ProofOfWork.empty(), "").join().isEmpty());
+        UserContext.signUp(later, generatePassword(), "", pkiNetwork, crypto).join();
+
+        // as the next read of the root, a refresh period later
+        lazy.markStale();
+        int blocksBefore = counting.blocks.get.get();
+        Assert.assertEquals(tail.claim.expiry.plusMonths(6), last(lazy.getChain(user.username)).claim.expiry);
+        Assert.assertFalse(lazy.getChain(later).isEmpty());
+        Assert.assertEquals(2, counting.rootReads.get());
+        int fetched = counting.blocks.get.get() - blocksBefore;
+        Assert.assertTrue("fetched " + fetched + " blocks, rather than only the changed paths", fetched < 20);
+    }
+
+    private static IpfsCoreNode findPki(Object node, Set<Object> seen) throws IllegalAccessException {
+        if (node instanceof IpfsCoreNode)
+            return (IpfsCoreNode) node;
+        if (node == null || ! seen.add(node))
+            return null;
+        for (Class<?> c = node.getClass(); c != null; c = c.getSuperclass())
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (! CoreNode.class.isAssignableFrom(f.getType()))
+                    continue;
+                f.setAccessible(true);
+                IpfsCoreNode found = findPki(f.get(node), seen);
+                if (found != null)
+                    return found;
+            }
+        return null;
+    }
+
+    private static UserPublicKeyLink last(List<UserPublicKeyLink> chain) {
+        return chain.get(chain.size() - 1);
     }
 }
