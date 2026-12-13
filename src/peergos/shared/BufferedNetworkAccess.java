@@ -37,6 +37,10 @@ public class BufferedNetworkAccess extends NetworkAccess {
     private final BufferedPointers pointerBuffer;
     private final BulkCommitter bulkCommitter;
     private final int bufferSize;
+    /** Commits run one at a time, in order. A full buffer commits in the background while the next one fills, and
+     *  if that fails, the next commit fails with its error, as the writes after it built on it. */
+    private CompletableFuture<Boolean> lastCommit = Futures.of(true);
+    private Throwable backgroundFailure = null;
     private boolean safeToCommit = true;
 
     public BufferedNetworkAccess(BufferedStorage blockBuffer,
@@ -185,9 +189,45 @@ public class BufferedNetworkAccess extends NetworkAccess {
     }
 
     private CompletableFuture<Boolean> maybeCommit(PublicKeyHash owner, Supplier<Boolean> commitWatcher, Set<PublicKeyHash> writers) {
-        if (safeToCommit && (isFull() || createsWriterAndNearsOneCall(writers)))
+        if (! safeToCommit)
+            return Futures.of(true);
+        if (createsWriterAndNearsOneCall(writers))
             return commit(owner, commitWatcher, writers);
+        if (isFull())
+            return commitInBackground(owner, commitWatcher, writers);
         return Futures.of(true);
+    }
+
+    /** Completes once this commit has started, after any earlier ones have finished */
+    private synchronized CompletableFuture<Boolean> commitInBackground(PublicKeyHash owner,
+                                                                       Supplier<Boolean> commitWatcher,
+                                                                       Set<PublicKeyHash> writers) {
+        CompletableFuture<Boolean> started = new CompletableFuture<>();
+        lastCommit = lastCommit.thenCompose(x -> {
+            Throwable earlier = takeBackgroundFailure();
+            if (earlier != null) {
+                started.completeExceptionally(earlier);
+                return Futures.of(true);
+            }
+            // the watcher hears from the commit that ends the operation, which links what this one wrote
+            CompletableFuture<Boolean> commit = commitNow(owner, () -> true, writers, true);
+            started.complete(true);
+            return commit.exceptionally(t -> {
+                recordBackgroundFailure(t);
+                return true;
+            });
+        });
+        return started;
+    }
+
+    private synchronized Throwable takeBackgroundFailure() {
+        Throwable res = backgroundFailure;
+        backgroundFailure = null;
+        return res;
+    }
+
+    private synchronized void recordBackgroundFailure(Throwable t) {
+        backgroundFailure = t;
     }
 
     /** A commit too big for one call is split, and the server only takes a new writer's blocks in the same call as
@@ -260,6 +300,22 @@ public class BufferedNetworkAccess extends NetworkAccess {
      */
     @Override
     public synchronized CompletableFuture<Boolean> commit(PublicKeyHash owner, Supplier<Boolean> commitWatcher, Set<PublicKeyHash> toCommit) {
+        CompletableFuture<Boolean> res = lastCommit.thenCompose(x -> {
+            Throwable earlier = takeBackgroundFailure();
+            return earlier != null ?
+                    Futures.errored(earlier) :
+                    commitNow(owner, commitWatcher, toCommit, false);
+        });
+        lastCommit = res.exceptionally(t -> true);
+        return res;
+    }
+
+    /** @param inBackground whether writes carry on while this is in flight, so blocks they've buffered and not yet
+     *                     linked must survive it finishing */
+    private synchronized CompletableFuture<Boolean> commitNow(PublicKeyHash owner,
+                                                              Supplier<Boolean> commitWatcher,
+                                                              Set<PublicKeyHash> toCommit,
+                                                              boolean inBackground) {
         List<BufferedPointers.WriterUpdate> writerUpdates = pointerBuffer.getUpdates(toCommit);
         if (writerUpdates.isEmpty())
             return Futures.of(true);
@@ -272,6 +328,7 @@ public class BufferedNetworkAccess extends NetworkAccess {
             return Futures.of(true);
         blockBuffer.gc(pointerBuffer.getRoots(), toCommit);
         Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> writers = pointerBuffer.getSigners();
+        List<BufferedPointers.WriterUpdate> sealed = pointerBuffer.seal(toCommit);
         List<Pair<BufferedPointers.WriterUpdate, Optional<CommittedWriterData>>> writes = blockBuffer.getAllWriterData(writerUpdates);
 
         // One operation can write to more than one owner's space, e.g. uploading a large file to a directory shared
@@ -287,21 +344,26 @@ public class BufferedNetworkAccess extends NetworkAccess {
                         (done, e) -> commitOwner(e.getKey(), e.getValue(), writers).thenApply(b -> done && b),
                         (x, y) -> x && y)
                 .thenApply(x -> {
-                    finishCommit(toCommit, x);
+                    finishCommit(sealed, toCommit, x, inBackground);
                     return commitWatcher.get();
                 }).thenApply(res::complete)
                 .exceptionally(t -> {
-                    finishCommit(toCommit, false);
+                    finishCommit(sealed, toCommit, false, inBackground);
                     res.completeExceptionally(t);
                     return true;
                 });
         return res;
     }
 
-    private synchronized void finishCommit(Set<PublicKeyHash> committed, boolean landed) {
-        pointerBuffer.remove(committed);
+    private synchronized void finishCommit(List<BufferedPointers.WriterUpdate> sealed,
+                                           Set<PublicKeyHash> committed,
+                                           boolean landed,
+                                           boolean inBackground) {
+        pointerBuffer.removeCommitted(sealed);
         blockBuffer.commitFinished(committed, landed);
-        blockBuffer.gc(pointerBuffer.getRoots(), committed);
+        // the next commit collects what this leaves, once nothing unlinked is in the buffer
+        if (! inBackground)
+            blockBuffer.gc(pointerBuffer.getRoots(), committed);
     }
 
     private CompletableFuture<Boolean> commitOwner(PublicKeyHash owner,
