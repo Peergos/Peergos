@@ -595,14 +595,18 @@ public class BufferedStorage extends DelegatingStorage {
         for (Pair<Cid, OpLog.BlockWrite> p : large) {
             WriteAhead w = aheadOf.get(p.left);
             // only under the transaction this commit closes: anything else could be gone by the time it lands
+            // A write ahead that failed fails the commit, as writing it again would get past a quota: a refusal
+            // gives the next write some slack. Only one that never had a transaction is written again.
             if (w != null && tid.isPresent() && w.tid.isDone())
-                ahead.add(Futures.asyncExceptionally(() -> w.tid.thenCompose(t -> ! t.equals(tid.get()) ?
+                ahead.add(Futures.asyncExceptionally(() -> w.tid.thenApply(t -> true), t -> Futures.of(false))
+                        .thenCompose(hadTransaction -> ! hadTransaction ?
                                 preWrite(owner, writer, signer, List.of(p), tid) :
-                                w.written.thenApply(c -> {
-                                    p.right.progressMonitor.ifPresent(m -> m.accept((long) p.right.block.length));
-                                    return List.of(c);
-                                })),
-                        t -> preWrite(owner, writer, signer, List.of(p), tid)));
+                                w.tid.thenCompose(t -> ! t.equals(tid.get()) ?
+                                        preWrite(owner, writer, signer, List.of(p), tid) :
+                                        w.written.thenApply(c -> {
+                                            p.right.progressMonitor.ifPresent(m -> m.accept((long) p.right.block.length));
+                                            return List.of(c);
+                                        }))));
             else
                 toWrite.add(p);
         }
