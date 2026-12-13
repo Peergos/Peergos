@@ -292,6 +292,24 @@ public class PaidSignupTests {
         paidSignup(false, PublicSigningKey.Type.Ed25519);
     }
 
+    /** The app carries on when its window gets focus back, which can be before the card is saved */
+    @Test
+    public void aCardAddedAfterTheServerStopsWaitingStillSignsUp() {
+        SigningKeyPair.SLHDSA_IDENTITIES = true;
+        String username = generateUsername(random);
+        ScheduledExecutorService later = Executors.newSingleThreadScheduledExecutor();
+        try {
+            UserContext user = UserContext.signUp(username, generatePassword(), "", Optional.empty(), id -> {},
+                    Optional.of(props -> {
+                        later.schedule(() -> payments.cards.add(username), 12, TimeUnit.SECONDS);
+                        return Futures.of(new Plan(PLAN, false));
+                    }), paid.clear(), crypto, x -> {}).join();
+            Assert.assertEquals(PLAN, (long) user.getQuota().join());
+        } finally {
+            later.shutdownNow();
+        }
+    }
+
     @Test
     public void noCardNoAccount() {
         SigningKeyPair.SLHDSA_IDENTITIES = true;
