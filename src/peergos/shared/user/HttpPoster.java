@@ -21,6 +21,9 @@ public interface HttpPoster {
 
     CompletableFuture<byte[]> put(String url, byte[] payload, Map<String, String> headers);
 
+    /** Send puts to the origin of this page through it, where that saves a CORS preflight each */
+    default void useS3Uploader(String pageUrl) {}
+
     default CompletableFuture<byte[]> put(String url, byte[] payload, Map<String, String> headers, int timeoutMillis) {
         return put(url, payload, headers);
     }

@@ -31,6 +31,7 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
     private final boolean directWrites, publicReads, authedReads;
     private final Optional<String> basePublicReadUrl;
     private final Optional<String> baseAuthedUrl;
+    private final Optional<String> s3Uploader;
     private final HttpPoster direct;
     private final ContentAddressedStorage fallback;
     private final List<Cid> nodeIds;
@@ -49,7 +50,10 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
         this.authedReads = blockStoreProperties.authedReads;
         this.basePublicReadUrl = blockStoreProperties.basePublicReadUrl;
         this.baseAuthedUrl = blockStoreProperties.baseAuthedUrl;
+        this.s3Uploader = blockStoreProperties.s3Uploader;
         this.direct = direct;
+        if (directWrites)
+            s3Uploader.ifPresent(direct::useS3Uploader);
         this.fallback = fallback;
         this.nodeIds = nodeIds;
         this.core = core;
@@ -58,7 +62,7 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
 
     @Override
     public CompletableFuture<BlockStoreProperties> blockStoreProperties() {
-        return Futures.of(new BlockStoreProperties(directWrites, publicReads, authedReads, basePublicReadUrl, baseAuthedUrl));
+        return Futures.of(new BlockStoreProperties(directWrites, publicReads, authedReads, basePublicReadUrl, baseAuthedUrl, s3Uploader));
     }
 
     @Override
