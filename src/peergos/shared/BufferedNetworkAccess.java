@@ -312,9 +312,13 @@ public class BufferedNetworkAccess extends NetworkAccess {
         // inside the call, so the only thing we have to open one for here is the blocks we write ahead
         // of the call: the large raw ones going to S3. The commit closes it for us once its pointer
         // updates land, which is one round trip we don't have to spend.
-        return (blockBuffer.needsTransaction() ?
+        Optional<CompletableFuture<TransactionId>> writtenAheadUnder = blockBuffer.takeWriteAheadTransaction(owner);
+        Supplier<CompletableFuture<Optional<TransactionId>>> fresh = () -> blockBuffer.needsTransaction() ?
                 blockBuffer.target().startTransaction(owner).thenApply(Optional::of) :
-                Futures.of(Optional.<TransactionId>empty()))
+                Futures.of(Optional.<TransactionId>empty());
+        return (writtenAheadUnder.isPresent() ?
+                Futures.asyncExceptionally(() -> writtenAheadUnder.get().thenApply(Optional::of), t -> fresh.get()) :
+                fresh.get())
                 .thenCompose(tid -> commitWrites(owner, writes, writers, tid, true)
                         .thenCompose(ok -> Futures.reduceAll(writes.stream(), true,
                                 (a, u) -> u.right
