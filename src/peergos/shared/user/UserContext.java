@@ -1979,7 +1979,7 @@ public class UserContext {
                                                 .thenCompose(signedSpaceReq -> initialNetwork.coreNode.completePaidSignup(username, chain.get(0), opLog, signedSpaceReq, proof)
                                                         .thenCompose(paid -> paid.error.isPresent() ?
                                                                 Futures.<Optional<RequiredDifficulty>>errored(new RuntimeException(paid.error.get())) :
-                                                                retryUntilPositiveQuota(initialNetwork, identity,
+                                                                retryUntilSignedUp(initialNetwork, username,
                                                                         () -> initialNetwork.coreNode.completePaidSignup(username, chain.get(0), opLog, signedSpaceReq, proof), 1_000, 5).thenApply(z -> Optional.<RequiredDifficulty>empty())))) :
                         proof -> initialNetwork.coreNode.signup(username, chain.get(0), opLog, proof, token),
                 crypto.hasher, progressCallback);
@@ -2093,6 +2093,29 @@ public class UserContext {
                             return Migrate.buildMigrationChain(existing, newStorageNodeId, signer.secret)
                                     .thenCompose(newChain -> network.coreNode.migrateUser(username, newChain, originalNodeId, mirrorBat, LocalDateTime.now(ZoneOffset.UTC), usage, true));
                         })));
+    }
+
+    /** Quota can't be asked for until the pki has the user, which a paid signup only gets once the card is charged */
+    private static CompletableFuture<Boolean> retryUntilSignedUp(NetworkAccess network,
+                                                                 String username,
+                                                                 Supplier<CompletableFuture<PaymentProperties>> retry,
+                                                                 long sleepMillis,
+                                                                 int attemptsLeft) {
+        return network.coreNode.getChain(username)
+                .thenCompose(chain -> {
+                    if (! chain.isEmpty())
+                        return Futures.of(true);
+                    if (attemptsLeft <= 0)
+                        return Futures.errored(new IllegalStateException("Unable to complete paid signup. Did you add your payment card?"));
+                    try {Thread.sleep(sleepMillis);} catch (InterruptedException e) {}
+                    // a completion that lands between our check and the retry is refused as an existing user
+                    return Futures.asyncExceptionally(retry::get,
+                                    t -> network.coreNode.getChain(username)
+                                            .thenCompose(c -> c.isEmpty() ? Futures.errored(t) : Futures.of(new PaymentProperties(0))))
+                            .thenCompose(paid -> paid.error.isPresent() ?
+                                    Futures.<Boolean>errored(new RuntimeException(paid.error.get())) :
+                                    retryUntilSignedUp(network, username, retry, sleepMillis * 2, attemptsLeft - 1));
+                });
     }
 
     private static CompletableFuture<Boolean> retryUntilPositiveQuota(NetworkAccess network,
