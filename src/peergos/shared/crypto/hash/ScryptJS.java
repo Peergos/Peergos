@@ -86,7 +86,7 @@ public class ScryptJS implements Hasher {
     @Override
     @SuppressWarnings("unusable-by-js")
     public CompletableFuture<Multihash> hashFromStream(AsyncReader stream, long length) {
-        return scriptJS.streamSha256(stream, (int) length)
+        return scriptJS.streamSha256(stream, (double) length)
                 .thenApply(h -> new Multihash(Multihash.Type.sha2_256, h));
     }
 }
