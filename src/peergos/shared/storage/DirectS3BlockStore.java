@@ -132,8 +132,8 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
         return fallback.putBatch(owner, signer, blocks, tid, hasher);
     }
 
-    /** The batch's one signature covers exactly these blocks, so it cannot be split up to go
-     *  direct to S3 a block at a time: forward it whole.
+    /** The batch's one signature covers exactly these blocks, so a raw batch goes direct to S3 under a
+     *  single auth call for all of them. A local proxy receives its client's uploads this way.
      */
     @Override
     public CompletableFuture<List<Cid>> putBatch(PublicKeyHash owner,
@@ -141,7 +141,26 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
                                                  BlockWriteBatch batch,
                                                  boolean isRaw,
                                                  TransactionId tid) {
-        return fallback.putBatch(owner, writer, batch, isRaw, tid);
+        if (! isRaw || ! batchAuthSupported || batch.blocks.stream().allMatch(b -> b.length < MAX_SMALL_BLOCK_SIZE))
+            return fallback.putBatch(owner, writer, batch, isRaw, tid);
+        return onOwnersNode(owner).thenCompose(ownersNode -> {
+            if (! ownersNode || ! directWrites)
+                return fallback.putBatch(owner, writer, batch, isRaw, tid);
+            List<Long> sizes = batch.blocks.stream().map(b -> (long) b.length).collect(Collectors.toList());
+            List<List<BatId>> batIds = batch.blocks.stream().map(Bat::getRawBlockBats).collect(Collectors.toList());
+            return Futures.combineAllInOrder(batch.blocks.stream()
+                            .map(b -> hasher.hash(b, true))
+                            .collect(Collectors.toList()))
+                    .thenCompose(hashes -> Futures.asyncExceptionally(
+                            () -> fallback.authWrites(owner, writer, new BlockWriteAuth(hashes, sizes, batIds, batch.signature), true, tid)
+                                    .thenCompose(preAuthed -> uploadToUrls(preAuthed, batch.blocks, x -> {})),
+                            t -> {
+                                if (! isUnsupported(t))
+                                    return Futures.errored(t);
+                                batchAuthSupported = false;
+                                return fallback.putBatch(owner, writer, batch, isRaw, tid);
+                            }));
+        });
     }
 
     private CompletableFuture<Boolean> onOwnersNode(PublicKeyHash owner) {
