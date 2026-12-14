@@ -1399,18 +1399,28 @@ public class RamUserTests extends UserTests {
                 () -> Futures.of(AsyncReader.build(data)));
     }
 
-    private static List<String> listWithSystemUnzip(Path zip) throws Exception {
-        Process process = new ProcessBuilder("unzip", "-Z1", zip.toString()).redirectErrorStream(true).start();
-        String out = new String(process.getInputStream().readAllBytes());
-        process.waitFor();
-        return Stream.of(out.split("\n")).map(String::trim).filter(l -> ! l.isEmpty()).collect(Collectors.toList());
+    private static List<String> listZip(Path zip) throws Exception {
+        try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(zip.toFile())) {
+            return z.stream().map(java.util.zip.ZipEntry::getName).collect(Collectors.toList());
+        }
     }
 
-    private static String testWithSystemUnzip(Path zip) throws Exception {
-        Process process = new ProcessBuilder("unzip", "-t", zip.toString()).redirectErrorStream(true).start();
-        String out = new String(process.getInputStream().readAllBytes());
-        process.waitFor();
-        return out;
+    private static String testZip(Path zip) {
+        try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(zip.toFile())) {
+            for (java.util.zip.ZipEntry e : Collections.list(z.entries())) {
+                java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+                byte[] data;
+                try (InputStream in = z.getInputStream(e)) {
+                    data = in.readAllBytes();
+                }
+                crc.update(data);
+                if (data.length != e.getSize() || crc.getValue() != e.getCrc())
+                    return "Bad entry " + e.getName();
+            }
+            return "No errors detected";
+        } catch (Exception e) {
+            return e.toString();
+        }
     }
 
     @Test
@@ -1440,9 +1450,9 @@ public class RamUserTests extends UserTests {
 
         Path onDisk = dir.resolve("after-append.zip");
         Files.write(onDisk, readAll(afterAppend, network));
-        Assert.assertTrue(testWithSystemUnzip(onDisk), testWithSystemUnzip(onDisk).contains("No errors detected"));
+        Assert.assertTrue(testZip(onDisk), testZip(onDisk).contains("No errors detected"));
         Assert.assertEquals(Arrays.asList("readme.txt", "logs/first.log", "notes/added.txt", "big.bin"),
-                listWithSystemUnzip(onDisk));
+                listZip(onDisk));
 
         ZipReader zip = ZipReader.open(archive.get(), network, crypto).join();
         Assert.assertArrayEquals(added, readEntry(zip, "notes/added.txt"));
@@ -1454,7 +1464,7 @@ public class RamUserTests extends UserTests {
         ZipWriter.append(archive.get(), Arrays.asList(newEntry("readme.txt", replacement)), network, crypto, x -> {}).join();
         ZipReader replaced = ZipReader.open(archive.get(), network, crypto).join();
         Assert.assertArrayEquals(replacement, readEntry(replaced, "readme.txt"));
-        Assert.assertEquals(4, listWithSystemUnzip(write(dir.resolve("replaced.zip"), archive.get())).size());
+        Assert.assertEquals(4, listZip(write(dir.resolve("replaced.zip"), archive.get())).size());
 
         // removing an entry erases the bytes it left behind
         byte[] marker = "SECRET-MARKER-42".getBytes(StandardCharsets.UTF_8);
@@ -1474,8 +1484,8 @@ public class RamUserTests extends UserTests {
                 indexOf(afterDelete, "secret.bin".getBytes(StandardCharsets.UTF_8)) < 0);
         Path deleted = dir.resolve("deleted.zip");
         Files.write(deleted, afterDelete);
-        Assert.assertTrue(testWithSystemUnzip(deleted), testWithSystemUnzip(deleted).contains("No errors detected"));
-        Assert.assertFalse(listWithSystemUnzip(deleted).contains("secret.bin"));
+        Assert.assertTrue(testZip(deleted), testZip(deleted).contains("No errors detected"));
+        Assert.assertFalse(listZip(deleted).contains("secret.bin"));
 
         // and the same delete without erasing keeps the data, which is the cheaper option
         ZipWriter.append(archive.get(), Arrays.asList(newEntry("keep-the-bytes.bin", secretData)), network, crypto, x -> {}).join();
@@ -1484,24 +1494,24 @@ public class RamUserTests extends UserTests {
         Assert.assertTrue("a tombstone leaves the bytes where they were", indexOf(afterTombstone, marker) >= 0);
         Path tombstoned = dir.resolve("tombstoned.zip");
         Files.write(tombstoned, afterTombstone);
-        Assert.assertTrue(testWithSystemUnzip(tombstoned), testWithSystemUnzip(tombstoned).contains("No errors detected"));
-        Assert.assertFalse(listWithSystemUnzip(tombstoned).contains("keep-the-bytes.bin"));
+        Assert.assertTrue(testZip(tombstoned), testZip(tombstoned).contains("No errors detected"));
+        Assert.assertFalse(listZip(tombstoned).contains("keep-the-bytes.bin"));
 
         // a rename of the same length is patched where it stands
         ZipWriter.rename(archive.get(), "readme.txt", "README.txt", network, crypto, x -> {}).join();
         Path renamed = dir.resolve("renamed.zip");
         Files.write(renamed, readAll(archive.get(), network));
-        Assert.assertTrue(testWithSystemUnzip(renamed), testWithSystemUnzip(renamed).contains("No errors detected"));
-        Assert.assertTrue(listWithSystemUnzip(renamed).contains("README.txt"));
+        Assert.assertTrue(testZip(renamed), testZip(renamed).contains("No errors detected"));
+        Assert.assertTrue(listZip(renamed).contains("README.txt"));
         Assert.assertArrayEquals(replacement, readEntry(ZipReader.open(archive.get(), network, crypto).join(), "README.txt"));
 
         // a rename of a different length writes the entry again under the new name
         ZipWriter.rename(archive.get(), "notes/added.txt", "a-much-longer-name.txt", network, crypto, x -> {}).join();
         Path longer = dir.resolve("longer.zip");
         Files.write(longer, readAll(archive.get(), network));
-        Assert.assertTrue(testWithSystemUnzip(longer), testWithSystemUnzip(longer).contains("No errors detected"));
-        Assert.assertTrue(listWithSystemUnzip(longer).contains("notes/a-much-longer-name.txt"));
-        Assert.assertFalse(listWithSystemUnzip(longer).contains("notes/added.txt"));
+        Assert.assertTrue(testZip(longer), testZip(longer).contains("No errors detected"));
+        Assert.assertTrue(listZip(longer).contains("notes/a-much-longer-name.txt"));
+        Assert.assertFalse(listZip(longer).contains("notes/added.txt"));
         ZipReader finalZip = ZipReader.open(archive.get(), network, crypto).join();
         Assert.assertArrayEquals(added, readEntry(finalZip, "notes/a-much-longer-name.txt"));
         Assert.assertArrayEquals(noisy, readEntry(finalZip, "big.bin"));
@@ -1514,8 +1524,8 @@ public class RamUserTests extends UserTests {
                 network, crypto, x -> {}).join();
         Path tree = dir.resolve("tree.zip");
         Files.write(tree, readAll(archive.get(), network));
-        Assert.assertTrue(testWithSystemUnzip(tree), testWithSystemUnzip(tree).contains("No errors detected"));
-        List<String> withTree = listWithSystemUnzip(tree);
+        Assert.assertTrue(testZip(tree), testZip(tree).contains("No errors detected"));
+        List<String> withTree = listZip(tree);
         Assert.assertTrue(withTree.contains("tree/docs/notes.txt"));
         Assert.assertTrue(withTree.contains("tree/top.txt"));
         // nothing implies an empty directory, so it needs a record of its own, named with a slash
@@ -1536,7 +1546,7 @@ public class RamUserTests extends UserTests {
                 network, crypto, x -> {}).join();
         Path pasted = dir.resolve("pasted.zip");
         Files.write(pasted, readAll(archive.get(), network));
-        Assert.assertTrue(testWithSystemUnzip(pasted), testWithSystemUnzip(pasted).contains("No errors detected"));
+        Assert.assertTrue(testZip(pasted), testZip(pasted).contains("No errors detected"));
         Assert.assertArrayEquals(fromDrive,
                 readEntry(ZipReader.open(archive.get(), network, crypto).join(), "pasted/copied.txt"));
 
@@ -1548,7 +1558,7 @@ public class RamUserTests extends UserTests {
                 network, crypto, x -> {}).join();
         Path copied = dir.resolve("copied.zip");
         Files.write(copied, readAll(archive.get(), network));
-        Assert.assertTrue(testWithSystemUnzip(copied), testWithSystemUnzip(copied).contains("No errors detected"));
+        Assert.assertTrue(testZip(copied), testZip(copied).contains("No errors detected"));
         ZipReader withCopy = ZipReader.open(archive.get(), network, crypto).join();
         Assert.assertArrayEquals(noisy, readEntry(withCopy, "copy/big.bin"));
         Assert.assertArrayEquals(noisy, readEntry(withCopy, "big.bin"));
