@@ -1695,4 +1695,67 @@ public class MultiUserTests {
         Optional<FileWrapper> u1Tou2 = u2.getByPath("/" + u1.username).join();
         assertTrue("u2 can no longer see u1's root", u1Tou2.isEmpty());
     }
+
+    @Test
+    public void removeFollowerWithWriteAccess() {
+        String ownerPassword = random();
+        UserContext owner = PeergosNetworkUtils.ensureSignedUp(random(), ownerPassword, network, crypto);
+        UserContext removed = PeergosNetworkUtils.ensureSignedUp(random(), random(), network, crypto);
+        String keptPassword = random();
+        UserContext kept = PeergosNetworkUtils.ensureSignedUp(random(), keptPassword, network, crypto);
+        PeergosNetworkUtils.friendBetweenGroups(Arrays.asList(owner), Arrays.asList(removed, kept));
+
+        Path dir = PathUtil.get(owner.username, "shared-folder");
+        Path file = dir.resolve("a.txt");
+        owner.getUserRoot().join().mkdir(dir.getFileName().toString(), owner.network, false, owner.mirrorBatId(), crypto).join();
+        owner.getByPath(dir).join().get().uploadOrReplaceFile("a.txt", AsyncReader.build(new byte[10]), 10,
+                owner.network, crypto, () -> false, x -> {}).join();
+        owner.shareReadAccessWith(dir, Set.of(removed.username, kept.username)).join();
+        owner.shareWriteAccessWith(file, Set.of(removed.username, kept.username)).join();
+
+        owner.removeFollower(removed.username).join();
+
+        UserContext ownerAgain = PeergosNetworkUtils.ensureSignedUp(owner.username, ownerPassword, network.clear(), crypto);
+        SocialState social = ownerAgain.getSocialState().join();
+        Assert.assertFalse(social.followerRoots.containsKey(removed.username));
+        Set<String> sharingDirs = ownerAgain.getByPath(PathUtil.get(owner.username, UserContext.SHARED_DIR_NAME)).join().get()
+                .getChildren(crypto.hasher, ownerAgain.network).join().stream()
+                .map(FileWrapper::getName)
+                .collect(Collectors.toSet());
+        Assert.assertFalse("removal completed", sharingDirs.stream().anyMatch(n -> n.contains(removed.username)));
+
+        Assert.assertTrue(removed.getByPath(dir).join().isEmpty());
+        UserContext keptAgain = PeergosNetworkUtils.ensureSignedUp(kept.username, keptPassword, network.clear(), crypto);
+        Assert.assertTrue(keptAgain.getByPath(dir).join().isPresent());
+        Assert.assertTrue(keptAgain.getByPath(file).join().get().isWritable());
+    }
+
+    @Test
+    public void interruptedRemovalOfFollowerWithWriteAccessCompletes() {
+        UserContext owner = PeergosNetworkUtils.ensureSignedUp(random(), random(), network, crypto);
+        UserContext removed = PeergosNetworkUtils.ensureSignedUp(random(), random(), network, crypto);
+        PeergosNetworkUtils.friendBetweenGroups(Arrays.asList(owner), Arrays.asList(removed));
+
+        Path dir = PathUtil.get(owner.username, "shared-folder");
+        Path file = dir.resolve("a.txt");
+        owner.getUserRoot().join().mkdir(dir.getFileName().toString(), owner.network, false, owner.mirrorBatId(), crypto).join();
+        owner.getByPath(dir).join().get().uploadOrReplaceFile("a.txt", AsyncReader.build(new byte[10]), 10,
+                owner.network, crypto, () -> false, x -> {}).join();
+        owner.shareReadAccessWith(dir, Set.of(removed.username)).join();
+        owner.shareWriteAccessWith(file, Set.of(removed.username)).join();
+
+        // as left by an older client, whose removal failed after hiding their sharing dir
+        Path sharingPath = PathUtil.get(owner.username, UserContext.SHARED_DIR_NAME);
+        FileWrapper sharing = owner.getByPath(sharingPath).join().get();
+        sharing.getChild(removed.username, crypto.hasher, owner.network).join().get()
+                .rename(".removing-" + removed.username, sharing, sharingPath.resolve(removed.username), owner).join();
+
+        owner.getSocialState().join();
+        Set<String> sharingDirs = owner.getByPath(sharingPath).join().get()
+                .getChildren(crypto.hasher, owner.network).join().stream()
+                .map(FileWrapper::getName)
+                .collect(Collectors.toSet());
+        Assert.assertFalse("removal completed", sharingDirs.stream().anyMatch(n -> n.contains(removed.username)));
+        Assert.assertTrue(removed.getByPath(dir).join().isEmpty());
+    }
 }

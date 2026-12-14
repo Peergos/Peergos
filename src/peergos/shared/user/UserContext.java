@@ -4845,22 +4845,43 @@ public class UserContext {
 
     public CompletableFuture<Snapshot> reSendAllSharesAndLinksRecursive(Path start, Snapshot in, Committer c) {
         return sharedWithCache.getAllDescendantShares(start, in)
-                .thenCompose(toReshare -> Futures.reduceAll(toReshare.entrySet(),
+                .thenCompose(toReshare -> (toReshare.isEmpty() ?
+                        Futures.of(Collections.<String>emptySet()) :
+                        sharingDirNames(in))
+                        .thenCompose(recipients -> Futures.reduceAll(toReshare.entrySet(),
                         in,
-                        (s, e) -> reshare(e.getKey(), e.getValue(), s, c),
-                        (a, b) -> b)
+                        (s, e) -> reshare(e.getKey(), e.getValue(), recipients, s, c),
+                        (a, b) -> b))
                         .thenCompose(s2 -> Futures.reduceAll(linksByLabel(toReshare).values(), s2,
                                 (s, link) -> updateSecretLinkAgain(link.left, link.right, s, c),
                                 (a, b) -> b)));
     }
 
-    private CompletableFuture<Snapshot> reshare(Path start, SharedWithState file, Snapshot in, Committer c) {
+    private CompletableFuture<Set<String>> sharingDirNames(Snapshot s) {
+        return getByPath(PathUtil.get(username, SHARED_DIR_NAME).toString(), s)
+                .thenCompose(sharing -> sharing.get().getChildren(s, crypto.hasher, network, true))
+                .thenApply(children -> children.stream()
+                        .map(FileWrapper::getName)
+                        .collect(Collectors.toSet()));
+    }
+
+    /** A follower part way through removal has no sharing dir left, but can still be recorded on items shared
+     *  with them until their caps are revoked, so they are skipped rather than failing the removal.
+     */
+    private CompletableFuture<Snapshot> reshare(Path start,
+                                                SharedWithState file,
+                                                Set<String> recipients,
+                                                Snapshot in,
+                                                Committer c) {
+        Function<Set<String>, Set<String>> reachable = users -> users.stream()
+                .filter(recipients::contains)
+                .collect(Collectors.toSet());
         return Futures.reduceAll(file.readShares().entrySet(), in,
-                        (s, e) -> shareReadAccessWith(start.resolve(e.getKey()), e.getValue(), s, c),
+                        (s, e) -> shareReadAccessWith(start.resolve(e.getKey()), reachable.apply(e.getValue()), s, c),
                         (a, b) -> b)
                 .thenCompose(s2 -> Futures.reduceAll(file.writeShares().entrySet(),
                         s2,
-                        (s, e) -> sendWriteCapToAll(start.resolve(e.getKey()), e.getValue(), s, c),
+                        (s, e) -> sendWriteCapToAll(start.resolve(e.getKey()), reachable.apply(e.getValue()), s, c),
                         (a, b) -> b));
     }
 
