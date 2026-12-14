@@ -81,4 +81,6 @@ public class NativeJSHttp {
     public native CompletableFuture<byte[]> getWithHeaders(String url, String[] headers);
 
     public native CompletableFuture<byte[]> put(String url, byte[] payload, String[] headers);
+
+    public native void useS3Uploader(String pageUrl);
 }

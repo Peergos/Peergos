@@ -1284,7 +1284,9 @@ public class Main extends Builder {
             List<String> blockstoreDomains = S3Config.getBlockstoreDomains(a);
             Optional<String> paymentDomain = a.getOptionalArg("payment-domain");
             List<String> appSubdomains = Arrays.asList(a.getArg("apps", "markup-viewer,email,calendar,address-book,code-editor,pdf").split(","));
-            List<String> frameDomains = paymentDomain.map(Arrays::asList).orElse(Collections.emptyList());
+            List<String> frameDomains = new ArrayList<>(paymentDomain.map(Arrays::asList).orElse(Collections.emptyList()));
+            // only this page, not the bucket's host, as users can write to the rest of it
+            S3Config.getS3UploaderUrl(a).ifPresent(frameDomains::add);
 
             localAPI.initAndStart(localAPIAddress, nodeIds, tlsProps, publicHostname, blockstoreDomains, frameDomains, appSubdomains,
                     a.getBoolean("include-csp", true), basicAuth, webroot, appDevTarget, useWebAssetCache, isPublicServer, maxConnectionQueue, handlerThreads);

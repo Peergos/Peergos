@@ -231,8 +231,8 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
         this.region = config.region;
         this.bucket = config.bucket;
         this.host = config.getHost();
-        this.useHttps = ! host.endsWith("localhost") && ! host.contains("localhost:");
-        this.folder = (useHttps ? "" : bucket + "/") + (config.path.isEmpty() || config.path.endsWith("/") ? config.path : config.path + "/");
+        this.useHttps = config.useHttps();
+        this.folder = config.folder();
         this.storageClass = config.storageClass;
         this.noReads = storageClass.isPresent() && storageClass.get().equals("GLACIER");
         this.accessKeyId = config.accessKey;
@@ -276,6 +276,44 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
         }
         startFlusherThread();
         new Thread(() -> blockBuffer.applyToAll((o, c) -> blocksToFlush.add(new Pair<>(o, c)))).start();
+        if (props.directWrites) {
+            Thread uploader = new Thread(this::writeS3UploaderPage, "S3-uploader-page");
+            uploader.setDaemon(true);
+            uploader.start();
+        }
+    }
+
+    private volatile boolean s3UploaderWritten = false;
+
+    /** Put the page browsers write blocks through in the bucket, replacing an older one */
+    private void writeS3UploaderPage() {
+        for (int attempt = 0; attempt < 5; attempt++) {
+            try {
+                byte[] existing = null;
+                try {
+                    existing = getObject(S3Uploader.KEY);
+                } catch (Exception missing) {}
+                if (! Arrays.equals(existing, S3Uploader.PAGE)) {
+                    Map<String, String> extraHeaders = new LinkedHashMap<>();
+                    extraHeaders.put("Content-Type", "text/html; charset=utf-8");
+                    String sha256 = ArrayOps.bytesToHex(java.security.MessageDigest.getInstance("SHA-256").digest(S3Uploader.PAGE));
+                    PresignedUrl put = S3Request.preSignPut(folder + S3Uploader.KEY, S3Uploader.PAGE.length, sha256,
+                            Optional.empty(), false, S3AdminRequests.asAwsDate(ZonedDateTime.now()), host, extraHeaders,
+                            region, accessKeyId, secretKey, useHttps, hasher).join();
+                    HttpUtil.putWithVersion(put, S3Uploader.PAGE);
+                    LOG.info("Wrote the S3 uploader page");
+                }
+                s3UploaderWritten = true;
+                return;
+            } catch (Exception e) {
+                LOG.log(Level.WARNING, "Couldn't write the S3 uploader page, so every browser write to S3 needs a CORS preflight: " + e.getMessage(), e);
+                try {
+                    Thread.sleep(10_000L << attempt);
+                } catch (InterruptedException i) {
+                    return;
+                }
+            }
+        }
     }
 
     private boolean userPartitioningComplete() {
@@ -615,7 +653,13 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
 
     @Override
     public CompletableFuture<BlockStoreProperties> blockStoreProperties() {
-        return Futures.of(props);
+        if (! s3UploaderWritten)
+            return Futures.of(props);
+        // the page outlives its url once it's loaded, so a week, the longest s3 allows, covers any session
+        return S3Request.preSignGet(folder + S3Uploader.KEY, Optional.of(7 * 24 * 3600), Optional.empty(),
+                        S3AdminRequests.asAwsDate(ZonedDateTime.now()), host, region, Optional.empty(), accessKeyId,
+                        secretKey, useHttps, hasher)
+                .thenApply(url -> props.withS3Uploader(url.base));
     }
 
     @Override

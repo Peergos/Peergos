@@ -53,6 +53,11 @@ public class JavaScriptPoster implements HttpPoster {
     }
 
     @Override
+    public void useS3Uploader(String pageUrl) {
+        http.useS3Uploader(pageUrl);
+    }
+
+    @Override
     public CompletableFuture<byte[]> get(String url) {
         return get(url, Collections.emptyMap());
     }

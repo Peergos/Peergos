@@ -24,6 +24,9 @@ class LocalS3Handler implements HttpHandler {
     /** Suffix of the scratch files PUT writes before atomically publishing them.
      *  Excluded from listings so an in-flight write is never reported as a key. */
     private static final String TMP_SUFFIX = ".s3-inflight";
+    /** Beside an object stored with a Content-Type other than the default, which it is served with, as s3 does */
+    private static final String CONTENT_TYPE_SUFFIX = ".s3-content-type";
+    private static final String DEFAULT_CONTENT_TYPE = "application/octet-stream";
 
     private final Path storageRoot;
     private final String bucket;
@@ -148,7 +151,7 @@ class LocalS3Handler implements HttpHandler {
         } catch (NoSuchFileException e) { // may have been deleted since we checked
             throw new FileNotFoundException(rawPath);
         }
-        exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
+        exchange.getResponseHeaders().set("Content-Type", contentType(file));
         exchange.getResponseHeaders().set("ETag", "\"" + etag(data) + "\"");
         exchange.sendResponseHeaders(200, data.length);
         try (OutputStream os = exchange.getResponseBody()) { os.write(data); }
@@ -193,9 +196,29 @@ class LocalS3Handler implements HttpHandler {
         } finally {
             Files.deleteIfExists(tmp);
         }
+        setContentType(file, firstHeader(exchange, "content-type"));
         exchange.getResponseHeaders().set("ETag", "\"" + etag(body) + "\"");
         exchange.sendResponseHeaders(200, -1);
         exchange.getResponseBody().close();
+    }
+
+    private static Path contentTypeFile(Path object) {
+        return object.resolveSibling(object.getFileName() + CONTENT_TYPE_SUFFIX);
+    }
+
+    private static String contentType(Path object) throws IOException {
+        try {
+            return Files.readString(contentTypeFile(object));
+        } catch (NoSuchFileException e) {
+            return DEFAULT_CONTENT_TYPE;
+        }
+    }
+
+    private static void setContentType(Path object, String type) throws IOException {
+        if (type == null || type.equals(DEFAULT_CONTENT_TYPE))
+            Files.deleteIfExists(contentTypeFile(object));
+        else
+            Files.writeString(contentTypeFile(object), type);
     }
 
     private void handleCopy(HttpExchange exchange, String rawPath, String copySource) throws IOException {
@@ -206,6 +229,7 @@ class LocalS3Handler implements HttpHandler {
         Path dst = keyToPath(rawPath);
         Files.createDirectories(dst.getParent());
         Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
+        setContentType(dst, contentType(src));
         String modified = Instant.now().truncatedTo(ChronoUnit.SECONDS)
                 .atOffset(ZoneOffset.UTC).format(S3_DATE);
         sendXml(exchange, 200,
@@ -215,6 +239,7 @@ class LocalS3Handler implements HttpHandler {
     private void handleDelete(HttpExchange exchange, String rawPath) throws IOException {
         Path file = keyToPath(rawPath);
         Files.deleteIfExists(file);
+        Files.deleteIfExists(contentTypeFile(file));
         exchange.sendResponseHeaders(204, -1);
     }
 
@@ -224,6 +249,7 @@ class LocalS3Handler implements HttpHandler {
         StringBuilder sb = new StringBuilder("<DeleteResult>");
         for (String key : keys) {
             Files.deleteIfExists(keyToPath("/" + key));
+            Files.deleteIfExists(contentTypeFile(keyToPath("/" + key)));
             sb.append("<Deleted><Key>").append(escapeXml(key)).append("</Key></Deleted>");
         }
         sb.append("</DeleteResult>");
@@ -322,7 +348,7 @@ class LocalS3Handler implements HttpHandler {
             return stream
                     .filter(Files::isRegularFile)
                     .map(p -> storageRoot.relativize(p).toString().replace(File.separatorChar, '/'))
-                    .filter(k -> ! k.endsWith(TMP_SUFFIX))
+                    .filter(k -> ! k.endsWith(TMP_SUFFIX) && ! k.endsWith(CONTENT_TYPE_SUFFIX))
                     .filter(k -> k.startsWith(prefix))
                     .sorted()
                     .collect(Collectors.toList());

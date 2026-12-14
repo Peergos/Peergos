@@ -133,6 +133,50 @@ public class LocalS3ServerTest {
         Assert.assertTrue(reply.versions.stream().anyMatch(v -> v.key.equals(key2)));
     }
 
+    /** The page browsers frame to write blocks is only rendered if it comes back as html */
+    @Test
+    public void objectsAreServedWithTheContentTypeTheyWereStoredWith() throws Exception {
+        String prefix = BUCKET + "/typed/";
+        byte[] page = "<!DOCTYPE html><p>hi</p>".getBytes();
+        Map<String, String> html = new HashMap<>();
+        html.put("Content-Type", "text/html; charset=utf-8");
+        PresignedUrl put = S3Request.preSignPut(prefix + "page.html", page.length, ArrayOps.bytesToHex(Hash.sha256(page)),
+                Optional.empty(), false, S3AdminRequests.asAwsDate(ZonedDateTime.now()), host,
+                html, config.region, config.accessKey, config.secretKey, false, hasher).join();
+        HttpUtil.putWithVersion(put, page);
+        byte[] block = "block".getBytes();
+        PresignedUrl putBlock = S3Request.preSignPut(prefix + "BLOCK", block.length, ArrayOps.bytesToHex(Hash.sha256(block)),
+                Optional.empty(), false, S3AdminRequests.asAwsDate(ZonedDateTime.now()), host,
+                new HashMap<>(), config.region, config.accessKey, config.secretKey, false, hasher).join();
+        HttpUtil.putWithVersion(putBlock, block);
+
+        Assert.assertEquals("text/html; charset=utf-8", servedContentType(prefix + "page.html"));
+        Assert.assertEquals("application/octet-stream", servedContentType(prefix + "BLOCK"));
+
+        S3AdminRequests.ListObjectVersionsReply reply = S3AdminRequests.listObjectVersions(
+                prefix, 1000, Optional.empty(), Optional.empty(),
+                ZonedDateTime.now(), host, config.region, Optional.empty(),
+                config.accessKey, config.secretKey,
+                url -> { try { return HttpUtil.get(url); } catch (java.io.IOException e) { throw new RuntimeException(e); } },
+                S3AdminRequests.builder::get, false, hasher);
+        Assert.assertEquals(Set.of(prefix + "page.html", prefix + "BLOCK"),
+                reply.versions.stream().map(v -> v.key).collect(java.util.stream.Collectors.toSet()));
+    }
+
+    private String servedContentType(String key) throws Exception {
+        PresignedUrl get = S3Request.preSignGet(key, Optional.of(600), Optional.empty(),
+                S3AdminRequests.asAwsDate(ZonedDateTime.now()), host, config.region,
+                Optional.empty(), config.accessKey, config.secretKey, false, hasher).join();
+        HttpURLConnection conn = (HttpURLConnection) new URI(get.base).toURL().openConnection();
+        get.fields.forEach(conn::setRequestProperty);
+        try {
+            Assert.assertEquals(200, conn.getResponseCode());
+            return conn.getContentType();
+        } finally {
+            conn.disconnect();
+        }
+    }
+
     /** A client cancelled mid-upload closes the connection with only part of the body
      *  sent. Storing what arrived would leave a block whose content no longer matches
      *  the content-addressed key it lives under, which only shows up much later as a

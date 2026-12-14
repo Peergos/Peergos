@@ -31,6 +31,27 @@ public class S3Config {
         return bucket + "." + regionEndpoint;
     }
 
+    public boolean useHttps() {
+        String host = getHost();
+        return ! host.endsWith("localhost") && ! host.contains("localhost:");
+    }
+
+    /** Where blocks go in the bucket, with the bucket itself first where its host doesn't name it */
+    public String folder() {
+        return (useHttps() ? "" : bucket + "/") + (path.isEmpty() || path.endsWith("/") ? path : path + "/");
+    }
+
+    public String s3UploaderUrl() {
+        return (useHttps() ? "https" : "http") + "://" + getHost() + "/" + folder() + S3Uploader.KEY;
+    }
+
+    /** The page browsers can frame to write blocks without a CORS preflight each, where they write to S3 directly */
+    public static Optional<String> getS3UploaderUrl(Args a) {
+        if (! useS3(a) || ! a.getBoolean("direct-s3-writes", false))
+            return Optional.empty();
+        return Optional.of(build(a, Optional.empty()).s3UploaderUrl());
+    }
+
     public static boolean useS3(Args a) {
         return a.hasArg("s3.bucket");
     }
