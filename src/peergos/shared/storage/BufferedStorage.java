@@ -32,6 +32,10 @@ public class BufferedStorage extends DelegatingStorage {
     private static final int MAX_COMMITTED_BLOCK_SIZE = 16 * 1024;
     private static final long MAX_COMMITTED_BYTES = 32 * 1024 * 1024;
     private int bufferedBytes = 0;
+    /** The transaction each owner's large blocks are written ahead under, while they're still buffered, so an upload
+     *  keeps sending while it encrypts rather than in bursts at each commit. The next commit takes it over. */
+    private final Map<PublicKeyHash, CompletableFuture<TransactionId>> writeAheadTransactions = new HashMap<>();
+    private final Map<Cid, WriteAhead> writtenAhead = new HashMap<>();
     private final ContentAddressedStorage target;
     private final Hasher hasher;
 
@@ -286,7 +290,58 @@ public class BufferedStorage extends DelegatingStorage {
                                                List<byte[]> blocks,
                                                TransactionId tid,
                                                ProgressConsumer<Long> progressConsumer) {
-        return put(writer, blocks, signatures, true, Optional.of(progressConsumer));
+        return put(writer, blocks, signatures, true, Optional.of(progressConsumer))
+                .thenApply(cids -> {
+                    writeAhead(owner, writer, cids, signatures, blocks);
+                    return cids;
+                });
+    }
+
+    private static final class WriteAhead {
+        final CompletableFuture<TransactionId> tid;
+        final CompletableFuture<Cid> written;
+
+        WriteAhead(CompletableFuture<TransactionId> tid, CompletableFuture<Cid> written) {
+            this.tid = tid;
+            this.written = written;
+        }
+    }
+
+    /** Start writing the large blocks that are signed already, so the commit only has to wait for what is left */
+    private void writeAhead(PublicKeyHash owner, PublicKeyHash writer, List<Cid> cids, List<byte[]> signatures, List<byte[]> blocks) {
+        List<Integer> large = IntStream.range(0, blocks.size())
+                .filter(i -> blocks.get(i).length >= DirectS3BlockStore.MAX_SMALL_BLOCK_SIZE && signatures.get(i).length > 0)
+                .boxed()
+                .collect(Collectors.toList());
+        if (large.isEmpty())
+            return;
+        CompletableFuture<TransactionId> tid;
+        synchronized (storage) {
+            tid = writeAheadTransactions.computeIfAbsent(owner, target::startTransaction);
+        }
+        CompletableFuture<List<Cid>> written = tid.thenCompose(t -> target.putRaw(owner, writer,
+                large.stream().map(signatures::get).collect(Collectors.toList()),
+                large.stream().map(blocks::get).collect(Collectors.toList()), t, x -> {}));
+        synchronized (storage) {
+            for (int j = 0; j < large.size(); j++) {
+                Cid cid = cids.get(large.get(j));
+                int index = j;
+                if (storage.containsKey(cid))
+                    writtenAhead.put(cid, new WriteAhead(tid, written.thenApply(res -> {
+                        if (! res.get(index).equals(cid))
+                            throw new IllegalStateException("Block written ahead came back as " + res.get(index) + " not " + cid);
+                        return cid;
+                    })));
+            }
+        }
+    }
+
+    /** The transaction a commit for owner must write under, which is the one its blocks were written ahead under,
+     *  if any were. The commit closes it, so blocks written ahead from here on go under a new one. */
+    public Optional<CompletableFuture<TransactionId>> takeWriteAheadTransaction(PublicKeyHash owner) {
+        synchronized (storage) {
+            return Optional.ofNullable(writeAheadTransactions.remove(owner));
+        }
     }
 
     /** Held for the commit like any other write, unsigned as the single put with a signer is: the commit signs. */
@@ -432,6 +487,7 @@ public class BufferedStorage extends DelegatingStorage {
     /** Remove a buffered block. Must be called whilst holding the storage monitor.
      */
     private void remove(Cid cid) {
+        writtenAhead.remove(cid);
         OpLog.BlockWrite removed = storage.remove(cid);
         if (removed != null)
             bufferedBytes -= removed.block.length;
@@ -507,6 +563,7 @@ public class BufferedStorage extends DelegatingStorage {
         List<byte[]> rawBlocks = new ArrayList<>();
         List<OpLog.BlockWrite> inlineRaw = new ArrayList<>();
         List<Pair<Cid, OpLog.BlockWrite>> large = new ArrayList<>();
+        Map<Cid, WriteAhead> aheadOf = new HashMap<>();
         synchronized (storage) {
             List<Cid> toRemove = new ArrayList<>();
             for (Map.Entry<Cid, OpLog.BlockWrite> e : storage.entrySet()) {
@@ -522,13 +579,40 @@ public class BufferedStorage extends DelegatingStorage {
                 } else
                     large.add(new Pair<>(e.getKey(), block));
             }
+            for (Pair<Cid, OpLog.BlockWrite> p : large) {
+                WriteAhead w = writtenAhead.get(p.left);
+                if (w != null)
+                    aheadOf.put(p.left, w);
+            }
             for (Cid claimed : toRemove) {
                 OpLog.BlockWrite block = storage.get(claimed);
                 remove(claimed);
                 inFlight.put(claimed, block);
             }
         }
-        return preWrite(owner, writer, signer, large, tid)
+        List<Pair<Cid, OpLog.BlockWrite>> toWrite = new ArrayList<>();
+        List<CompletableFuture<List<Cid>>> ahead = new ArrayList<>();
+        for (Pair<Cid, OpLog.BlockWrite> p : large) {
+            WriteAhead w = aheadOf.get(p.left);
+            // only under the transaction this commit closes: anything else could be gone by the time it lands
+            // A write ahead that failed fails the commit, as writing it again would get past a quota: a refusal
+            // gives the next write some slack. Only one that never had a transaction is written again.
+            if (w != null && tid.isPresent() && w.tid.isDone())
+                ahead.add(Futures.asyncExceptionally(() -> w.tid.thenApply(t -> true), t -> Futures.of(false))
+                        .thenCompose(hadTransaction -> ! hadTransaction ?
+                                preWrite(owner, writer, signer, List.of(p), tid) :
+                                w.tid.thenCompose(t -> ! t.equals(tid.get()) ?
+                                        preWrite(owner, writer, signer, List.of(p), tid) :
+                                        w.written.thenApply(c -> {
+                                            p.right.progressMonitor.ifPresent(m -> m.accept((long) p.right.block.length));
+                                            return List.of(c);
+                                        }))));
+            else
+                toWrite.add(p);
+        }
+        ahead.add(preWrite(owner, writer, signer, toWrite, tid));
+        return Futures.combineAllInOrder(ahead)
+                .thenApply(groups -> groups.stream().flatMap(List::stream).collect(Collectors.toList()))
                 .thenApply(preWritten -> {
                     inlineRaw.forEach(b -> b.progressMonitor.ifPresent(m -> m.accept((long) b.block.length)));
                     return new WriterCommit(writer, cborBlocks, rawBlocks, preWritten, pointer, Optional.empty());

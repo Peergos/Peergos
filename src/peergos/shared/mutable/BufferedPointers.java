@@ -42,6 +42,8 @@ public class BufferedPointers implements MutablePointers {
     private final Map<PublicKeyHash, WriterUpdate> latest = new HashMap<>();
     private final Map<PublicKeyHash, WriterUpdate> lastCommits = new LRUCache<>(20);
     private final List<WriterUpdate> writerUpdates = new ArrayList<>();
+    /** Updates a commit has taken, which later writes must chain from rather than merge into */
+    private final List<WriterUpdate> sealed = new ArrayList<>();
     private final Set<MaybeMultihash> mergedTargets = new HashSet();
 
     public BufferedPointers(MutablePointers target) {
@@ -106,9 +108,41 @@ public class BufferedPointers implements MutablePointers {
         }
     }
 
+    private boolean isSealed(WriterUpdate u) {
+        return sealed.stream().anyMatch(s -> s == u);
+    }
+
+    /** Take these writers' updates for a commit, so writes made while it is in flight start new updates after them */
+    public List<WriterUpdate> seal(Set<PublicKeyHash> forWriters) {
+        synchronized (writerUpdates) {
+            List<WriterUpdate> res = writerUpdates.stream()
+                    .filter(u -> forWriters.contains(u.writer) && ! isSealed(u))
+                    .collect(Collectors.toList());
+            sealed.addAll(res);
+            return res;
+        }
+    }
+
+    /** Drop the updates a commit took, keeping any made while it was in flight */
+    public void removeCommitted(List<WriterUpdate> committed) {
+        synchronized (writerUpdates) {
+            writerUpdates.removeIf(u -> committed.stream().anyMatch(c -> c == u));
+            sealed.removeIf(u -> committed.stream().anyMatch(c -> c == u));
+            Set<PublicKeyHash> remaining = writerUpdates.stream().map(u -> u.writer).collect(Collectors.toSet());
+            for (WriterUpdate c : committed) {
+                if (remaining.contains(c.writer))
+                    continue;
+                latest.remove(c.writer);
+                writers.remove(c.writer);
+                owners.remove(c.writer);
+            }
+        }
+    }
+
     /** Drop whatever is buffered for these writers, leaving other writers' buffered updates in place. */
     public void remove(Set<PublicKeyHash> toRemove) {
         synchronized (writerUpdates) {
+            sealed.removeIf(u -> toRemove.contains(u.writer));
             writerUpdates.removeIf(u -> toRemove.contains(u.writer));
             for (PublicKeyHash writer : toRemove) {
                 latest.remove(writer);
@@ -142,14 +176,14 @@ public class BufferedPointers implements MutablePointers {
                 writerUpdates.add(new WriterUpdate(writer, prevHash, newHash, PointerUpdate.increment(prevSequence)));
             } else {
                 WriterUpdate last = writerUpdates.get(writerUpdates.size() - 1);
-                if (last.writer.equals(writer)) {
+                if (last.writer.equals(writer) && ! isSealed(last)) {
                     mergedTargets.add(last.currentHash);
                     writerUpdates.set(writerUpdates.size() - 1, new WriterUpdate(writer, last.prevHash, newHash, last.currentSequence));
                 } else {
                     // This is only valid because of atomic multi-writer commits with setPointers
                     int existingIdx = -1;
                     for (int i = writerUpdates.size() - 2; i >= 0; i--) {
-                        if (writerUpdates.get(i).writer.equals(writer)) {
+                        if (writerUpdates.get(i).writer.equals(writer) && ! isSealed(writerUpdates.get(i))) {
                             existingIdx = i;
                             break;
                         }
@@ -164,7 +198,7 @@ public class BufferedPointers implements MutablePointers {
                 }
             }
             WriterUpdate result = writerUpdates.stream()
-                    .filter(u -> u.writer.equals(writer))
+                    .filter(u -> u.writer.equals(writer) && ! isSealed(u))
                     .findFirst()
                     .get();
             latest.put(w.publicKeyHash, result);
@@ -244,6 +278,7 @@ public class BufferedPointers implements MutablePointers {
         mergedTargets.clear();
         synchronized (writerUpdates) {
             writerUpdates.clear();
+            sealed.clear();
         }
         latest.clear();
     }
