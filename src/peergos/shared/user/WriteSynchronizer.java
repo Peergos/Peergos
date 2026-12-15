@@ -27,7 +27,7 @@ public class WriteSynchronizer {
     private CommitterBuilder committerBuilder = (c, o, ws, w) -> c;
     private BufferedNetworkAccess.Flusher flusher = (o, writers, v, w) -> Futures.of(v);
     private volatile CommitObserver commitObserver = (w, s) -> {};
-    private Consumer<Set<PublicKeyHash>> discardBuffered = writers -> {};
+    private Function<Set<PublicKeyHash>, CompletableFuture<Boolean>> discardBuffered = writers -> Futures.of(true);
 
     public WriteSynchronizer(MutablePointers mutable, ContentAddressedStorage dht, Hasher hasher) {
         this.mutable = mutable;
@@ -47,7 +47,7 @@ public class WriteSynchronizer {
         this.flusher = flusher;
     }
 
-    public void setDiscardBuffered(Consumer<Set<PublicKeyHash>> discardBuffered) {
+    public void setDiscardBuffered(Function<Set<PublicKeyHash>, CompletableFuture<Boolean>> discardBuffered) {
         this.discardBuffered = discardBuffered;
     }
 
@@ -83,8 +83,7 @@ public class WriteSynchronizer {
      */
     private <T> CompletableFuture<T> discardOnFailure(Written written, Supplier<CompletableFuture<T>> update) {
         return Futures.asyncExceptionally(update, t -> {
-            discardBuffered.accept(written.get());
-            return Futures.errored(t);
+            return discardBuffered.apply(written.get()).thenCompose(x -> Futures.errored(t));
         });
     }
 
@@ -206,8 +205,7 @@ public class WriteSynchronizer {
                                                     existing.hash, existing.sequence, mutable, dht, hasher, t), owner, () -> written, () -> true))
                                                     .commit(owner, writer, wd, current.get(writer), tid)),
                                     t -> {
-                                        discardBuffered.accept(written);
-                                        return Futures.errored(t);
+                                        return discardBuffered.apply(written).thenCompose(x -> Futures.errored(t));
                                     })
                                     .thenCompose(v -> flusher.commit(owner, written, v, () -> true)), dht);
                         },

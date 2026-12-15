@@ -247,10 +247,12 @@ public class BufferedNetworkAccess extends NetworkAccess {
                 || bufferedSize() >= ContentAddressedStorage.MAX_BULK_COMMIT_SIZE / 2;
     }
 
-    /** Throw away what is buffered for these writers, leaving other writers' buffered updates in place. */
-    private synchronized void discard(Set<PublicKeyHash> writers) {
+    /** Throw away what is buffered for these writers, leaving other writers' buffered updates in place. Completes once
+     *  commits in flight have landed, so the writer state recovered after it includes what they wrote. */
+    private synchronized CompletableFuture<Boolean> discard(Set<PublicKeyHash> writers) {
         pointerBuffer.remove(writers);
         blockBuffer.gc(pointerBuffer.getRoots(), writers);
+        return lastCommit.thenApply(x -> true);
     }
 
     /**
