@@ -694,7 +694,7 @@ public class CLI implements Runnable {
         if (!cmd.hasArguments())
             throw new IllegalStateException();
 
-        Path remotePath = resolvedRemotePath(cmd.firstArgument()).toAbsolutePath().normalize();
+        Path remotePath = resolvedRemotePath(cmd.firstArgument()).normalize();
 
         ArchiveNavigator.Target target = resolve(remotePath);
         if (target.isInArchive()) {
@@ -728,11 +728,11 @@ public class CLI implements Runnable {
     public String mv(ParsedCommand cmd) {
         if (! cmd.hasSecondArgument())
             throw new IllegalStateException("Usage: " + Command.mv.example());
-        Path source = resolvedRemotePath(cmd.firstArgument()).toAbsolutePath().normalize();
+        Path source = resolvedRemotePath(cmd.firstArgument()).normalize();
         String destinationArg = cmd.secondArgument();
         // a bare name renames where the file is, anything with a slash says where to put it
         Path destination = destinationArg.contains("/") ?
-                resolvedRemotePath(destinationArg).toAbsolutePath().normalize() :
+                resolvedRemotePath(destinationArg).normalize() :
                 source.getParent().resolve(destinationArg);
 
         ArchiveNavigator.Target target = resolve(source);
@@ -970,7 +970,7 @@ public class CLI implements Runnable {
         String remotePathArg = cmd.hasArguments() ? cmd.firstArgument() : "";
         if (! cmd.hasArguments()) // no args goes to home
             cliContext.pwd = cliContext.home;
-        Path remotePathToCdTo = resolvedRemotePath(remotePathArg).toAbsolutePath().normalize(); // normalize handles ".." etc.
+        Path remotePathToCdTo = resolvedRemotePath(remotePathArg).normalize(); // normalize handles ".." etc.
 
         ArchiveNavigator.Target target = resolve(remotePathToCdTo);
         boolean isDirectory = target.isArchive() ?
@@ -1065,7 +1065,7 @@ public class CLI implements Runnable {
      * @return
      */
     private List<String> remoteFilesLsFiles(String pathArgument, boolean filterDirs) {
-        Path path = resolvedRemotePath(pathArgument).toAbsolutePath();
+        Path path = resolvedRemotePath(pathArgument);
         Optional<ArchiveNavigator.Target> listable = listable(path);
         if (! listable.isPresent() && path.getParent() != null) // a partially typed name completes against its parent
             listable = listable(path.getParent());
@@ -1081,7 +1081,7 @@ public class CLI implements Runnable {
                         .stream()
                         .filter(p -> (! filterDirs) || checkPath(p).fileProperties().isDirectory);
         return children
-                .map(p -> p.isAbsolute() ? cliContext.pwd.relativize(p): p)
+                .map(p -> cliContext.pwd.relativize(p))
                 .map(Path::toString)
                 .collect(Collectors.toList());
     }
