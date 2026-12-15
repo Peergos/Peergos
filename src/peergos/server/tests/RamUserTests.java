@@ -13,13 +13,17 @@ import peergos.server.sync.*;
 import peergos.server.tests.util.*;
 import peergos.server.util.*;
 import peergos.shared.*;
+import peergos.shared.crypto.hash.Hasher;
 import peergos.shared.crypto.hash.PublicKeyHash;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.login.mfa.*;
 import peergos.shared.social.*;
 import peergos.shared.storage.BlockCache;
+import peergos.shared.storage.ContentAddressedStorage;
+import peergos.shared.storage.DelegatingStorage;
 import peergos.shared.storage.UnauthedCachingStorage;
 import peergos.shared.storage.auth.BatId;
+import peergos.shared.storage.auth.BatWithId;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
 import peergos.shared.user.fs.archive.*;
@@ -28,6 +32,7 @@ import peergos.shared.util.*;
 
 import javax.crypto.spec.*;
 import java.io.*;
+import java.lang.reflect.Field;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -956,6 +961,69 @@ public class RamUserTests extends UserTests {
             readPastEnd = false;
         }
         Assert.assertFalse("Final chunk must not be padded to " + Chunk.LEGACY_SIZE + " bytes", readPastEnd);
+    }
+
+    @Test
+    public void bufferedReaderSeekWithinBuffer() throws Exception {
+        String username = generateUsername();
+        String password = "test";
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, password, network, crypto);
+        FileWrapper userRoot = context.getUserRoot().join();
+
+        String filename = "seek-within-buffer.bin";
+        byte[] fileData = new byte[8 * Chunk.LEGACY_SIZE];
+        new Random(7).nextBytes(fileData);
+        userRoot.uploadOrReplaceFile(filename, new AsyncReader.ArrayBacked(fileData), fileData.length,
+                context.network, context.crypto, () -> false, l -> {}).join();
+
+        FileWrapper file = context.getByPath(PathUtil.get(username, filename)).join().get();
+        FileProperties props = file.getFileProperties();
+        int chunkSize = props.chunkSize;
+        AtomicInteger chunkDownloads = new AtomicInteger();
+        NetworkAccess counted = network.withStorage(s -> new DelegatingStorage(s) {
+            @Override
+            public ContentAddressedStorage directToOrigin() {
+                return this;
+            }
+
+            @Override
+            public CompletableFuture<List<FragmentWithHash>> downloadFragments(PublicKeyHash owner, List<Cid> hashes, List<BatWithId> bats,
+                                                                               Hasher h, ProgressConsumer<Long> monitor, double spaceIncreaseFactor) {
+                chunkDownloads.incrementAndGet();
+                return super.downloadFragments(owner, hashes, bats, h, monitor, spaceIncreaseFactor);
+            }
+        });
+        int nBufferedChunks = 3;
+        AsyncReader reader = file.getBufferedInputStream(counted, crypto, props.sizeHigh(), props.sizeLow(), nBufferedChunks, l -> {}).join();
+
+        // the first read prefetches the chunks after it
+        byte[] read = new byte[1024];
+        reader.readIntoArray(read, 0, read.length).join();
+
+        // a seek into a chunk prefetched, behind, or read already downloads nothing. Counted before
+        // the read that follows, which prefetches again
+        for (int c : new int[]{2, 1, 2}) {
+            ForkJoinPool.commonPool().awaitQuiescence(120, TimeUnit.SECONDS);
+            int before = chunkDownloads.get();
+            int target = c * chunkSize + 100;
+            reader = reader.seek(target).join();
+            Assert.assertEquals(before, chunkDownloads.get());
+            reader.readIntoArray(read, 0, read.length).join();
+            Assert.assertArrayEquals(Arrays.copyOfRange(fileData, target, target + read.length), read);
+        }
+
+        // a seek to a far chunk leaves no more than the asked for number of chunks in memory
+        Field buffered = LazyInputStreamCombiner.class.getDeclaredField("bufferedChunks");
+        buffered.setAccessible(true);
+        for (int c : new int[]{7, 3, 5, 1, 6}) {
+            ForkJoinPool.commonPool().awaitQuiescence(120, TimeUnit.SECONDS);
+            int target = c * chunkSize + 10;
+            reader = reader.seek(target).join();
+            int inMemory = ((Map<?, ?>) buffered.get(reader)).size();
+            Assert.assertTrue(inMemory + " chunks in memory", inMemory <= nBufferedChunks);
+            reader.readIntoArray(read, 0, read.length).join();
+            Assert.assertArrayEquals(Arrays.copyOfRange(fileData, target, target + read.length), read);
+        }
     }
 
     @Test
