@@ -112,6 +112,9 @@ public abstract class StaticHandler implements HttpHandler
 
             String reqHost = httpExchange.getRequestHeaders().get("Host").stream().findFirst().orElse("");
             boolean isSubdomain = host.validSubdomain(reqHost);
+            // Set before any response, 404s included: a same-origin page without it would let an app reach WebRTC
+            if (isSubdomain)
+                httpExchange.getResponseHeaders().set("Connection-Allowlist", "(response-origin)");
             String subdomain = host.getSubdomain(reqHost);
             String app = appDomains.getOrDefault(subdomain, "sandbox");
             if (isSubdomain && app.equals("sandbox")) { // serve sandbox assets from sandbox sub dir for root path
