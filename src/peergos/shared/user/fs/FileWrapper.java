@@ -1651,7 +1651,21 @@ public class FileWrapper {
                                                                                     f.length, r.b().startTime(), r.b().startTime(), Optional.of(r.b().streamSecret()), f.monitor))
                                                                     .thenApply(s -> new Pair<>(s, res.right)));
                                                 }
-                                                return transactions.close(flushedVersion, c, r.b())
+                                                // what it stored counts against the space used until cleared, unless it is a file
+                                                // a folder links; committed at once, so a user near their quota gets the space back.
+                                                // The clear and the close go in one commit, which can't be merged over a file another
+                                                // session has just linked, and only in our own space: elsewhere the folder's writer
+                                                // commits apart from ours, and a writer other than the folder's may no longer be ours
+                                                return (parent.owner().equals(transactions.getOwner()) && parent.writer().equals(r.b().writer()) ?
+                                                        r.b().isLinked(parent.writableFilePointer(), flushedVersion, network, crypto.hasher).thenCompose(linked -> {
+                                                            if (linked)
+                                                                return transactions.close(flushedVersion, c, r.b());
+                                                            network.disableCommits();
+                                                            return transactions.clearAndClose(flushedVersion, c, r.b())
+                                                                    .thenCompose(s -> network.enableCommits().commit(parent.owner(), commitWatcher, uploadWriters(parent, transactions))
+                                                                            .thenApply(x -> s));
+                                                        }) :
+                                                        transactions.close(flushedVersion, c, r.b()))
                                                         .thenCompose(s2 -> transactions.open(s2, c, txn))
                                                         .thenCompose(r2 -> {
                                                             if (r2.isB())
