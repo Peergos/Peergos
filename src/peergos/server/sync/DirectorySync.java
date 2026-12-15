@@ -329,12 +329,14 @@ public class DirectorySync {
                         errored = true;
                     } else {
                         SyncFilesystem local = localBuilder.apply(localDirs.get(i));
+                        Set<String> unstorable = ConcurrentHashMap.newKeySet();
                         boolean complete = syncDir(local, remote, syncLocalDeletes.get(i), syncRemoteDeletes.get(i),
                                 owner, network, syncedState, maxDownloadParallelism, minFreeSpacePercent, peergosDir,
-                                crypto, status::isCancelled, perPairLog);
+                                crypto, status::isCancelled, perPairLog, unstorable);
                         long t1 = System.currentTimeMillis();
                         perPairLog.accept("Dir sync took " + (t1 - t0) / 1000 + "s");
-                        pairStatus.setError(null);
+                        // files skipped for their names aren't here, so the folder mustn't read as up to date
+                        pairStatus.setError(unstorable.isEmpty() ? null : unstorableNames(unstorable));
                         if (complete)
                             pairStatus.setStatus(SyncStatus.SYNCED);
                         else {
@@ -452,6 +454,16 @@ public class DirectorySync {
         return Futures.of(new MultiFactorAuthResponse(totp.credentialId, Either.a(code)));
     }
 
+    /** What a folder says about the files it skipped because this device can't store their names */
+    static String unstorableNames(Set<String> relPaths) {
+        String example = relPaths.stream().sorted().findFirst().get();
+        if (relPaths.size() == 1)
+            return "Not synced to this device, as it can't store the name: " + example +
+                    ". Rename it in Drive (e.g. without ? or :) to sync it.";
+        return relPaths.size() + " files not synced to this device, as it can't store their names, e.g. " + example +
+                ". Rename them in Drive (e.g. without ? or :) to sync them. The log lists them all.";
+    }
+
     /** @return false if files that changed elsewhere meanwhile are left for the next pass. A stop throws. */
     public static boolean syncDir(SyncFilesystem localFS,
                                   SyncFilesystem remoteFS,
@@ -466,6 +478,25 @@ public class DirectorySync {
                                   Crypto crypto,
                                   Supplier<Boolean> isCancelled,
                                   Consumer<String> LOG) throws IOException {
+        return syncDir(localFS, remoteFS, syncLocalDeletes, syncRemoteDeletes, owner, network, syncedVersions,
+                maxParallelism, minPercentFreeSpace, peergosDir, crypto, isCancelled, LOG, ConcurrentHashMap.newKeySet());
+    }
+
+    /** As above, adding to unstorable each file skipped because this device can't store its name */
+    public static boolean syncDir(SyncFilesystem localFS,
+                                  SyncFilesystem remoteFS,
+                                  boolean syncLocalDeletes,
+                                  boolean syncRemoteDeletes,
+                                  PublicKeyHash owner,
+                                  NetworkAccess network,
+                                  SyncState syncedVersions,
+                                  int maxParallelism,
+                                  int minPercentFreeSpace,
+                                  Path peergosDir,
+                                  Crypto crypto,
+                                  Supplier<Boolean> isCancelled,
+                                  Consumer<String> LOG,
+                                  Set<String> unstorable) throws IOException {
         // first complete any failed in progress copy ops
         List<CopyOp> ops = syncedVersions.getInProgressCopies();
         if (! ops.isEmpty())
@@ -616,6 +647,10 @@ public class DirectorySync {
                 network.synchronizer.setCommitObserver(ourCommits);
 
             boolean remoteChange = ! remoteVersion.equals(syncedVersion) || remoteVersion.versions.isEmpty();
+            // what Drive holds that this device can't store is found by a scan of Drive, so with nothing changed there
+            // since the last one, it is what that one found
+            if (! remoteChange)
+                unstorable.addAll(syncedVersions.getUnstorable());
             remoteStatePath = File.createTempFile(TEMP_STATE_PREFIX, ".sqlite", peergosDir.toFile()).toString();
             // with nothing changed there since, Drive holds what was synced, except for any deletes we haven't synced
             Set<String> remoteDeletes = remoteChange ? Collections.emptySet() : syncedVersions.getRemoteDeletes();
@@ -645,8 +680,8 @@ public class DirectorySync {
             long t4 = System.currentTimeMillis();
             LOG.accept("Found " + remoteState.filesCount() + " remote files in " + (t4-t3)/1_000 + "s");
 
-            resolveFileFolderClashes(localFS, localState, remoteFS, remoteState, syncedVersions, syncLocalDeletes, syncRemoteDeletes, LOG);
-            resolveFileFolderClashes(remoteFS, remoteState, localFS, localState, syncedVersions, syncRemoteDeletes, syncLocalDeletes, LOG);
+            resolveFileFolderClashes(localFS, localState, remoteFS, remoteState, unstorable, syncedVersions, syncLocalDeletes, syncRemoteDeletes, LOG);
+            resolveFileFolderClashes(remoteFS, remoteState, localFS, localState, Set.of(), syncedVersions, syncRemoteDeletes, syncLocalDeletes, LOG);
 
             TreeSet<String> allPaths = new TreeSet<>(localState.allFilePaths());
             allPaths.addAll(remoteState.allFilePaths());
@@ -915,6 +950,7 @@ public class DirectorySync {
                             } catch (UnrepresentableNameException e) {
                                 // this file alone is left; it is reported every pass until it is renamed
                                 LOG.accept("Sync Local: skipped " + relativePath + ": " + e.getMessage());
+                                unstorable.add(relativePath);
                             } catch (IOException e) {
                                 failed.set(true);
                                 throw new RuntimeException(e);
@@ -932,6 +968,7 @@ public class DirectorySync {
                         } catch (UnrepresentableNameException e) {
                             // this file alone is left; it is reported every pass until it is renamed
                             LOG.accept("Sync Local: skipped " + relativePath + ": " + e.getMessage());
+                            unstorable.add(relativePath);
                         } catch (LostWriteRaceException e) {
                             LOG.accept("Sync: skipped " + e.relPath + " for now: " + e.getMessage());
                             skipped.add(e.relPath);
@@ -980,6 +1017,10 @@ public class DirectorySync {
             Set<String> holdingSkipped = new HashSet<>();
             for (String file : skipped)
                 holdingSkipped.addAll(ancestors(file));
+            // a file this device can't store is in Drive alone, and Drive can't delete a folder with something in it
+            Set<String> holdingUnstorable = new HashSet<>();
+            for (String file : unstorable)
+                holdingUnstorable.addAll(ancestors(file));
             for (String dirPath : allDirs) {
                 if (holdingSkipped.contains(dirPath))
                     continue;
@@ -1006,7 +1047,7 @@ public class DirectorySync {
                     }
                 } else {
                     if (hasSynced) { // delete
-                        if (syncLocalDeletes) {
+                        if (syncLocalDeletes && ! holdingUnstorable.contains(dirPath)) {
                             LOG.accept("Sync Remote: delete dir " + dirPath + " " + progress);
                             deleteDir(remoteFS, remoteFS.resolve(dirPath), LOG);
                             syncedVersions.removeDir(dirPath);
@@ -1020,6 +1061,8 @@ public class DirectorySync {
                 }
             }
 
+            // for the next pass, which doesn't scan Drive if it finds nothing changed there
+            syncedVersions.setUnstorable(unstorable);
             if (skipped.isEmpty())
                 syncedVersions.setSnapshot(remoteFS.getRoot(),
                         versionToSave(owner, network, initialVersion, remoteVersion, ourCommits));
@@ -1147,7 +1190,14 @@ public class DirectorySync {
                         ! isFile(remoteFs, remoteFs.resolve(extraLocal.get(index).relPath))) {// rename
                     FileState toMove = extraLocal.get(index);
                     LOG.accept("Sync Local: Moving " + toMove.relPath + " ==> " + remote.relPath + " " + progress);
-                    move(localFs, localFs.resolve(toMove.relPath), localFs.resolve(remote.relPath));
+                    try {
+                        move(localFs, localFs.resolve(toMove.relPath), localFs.resolve(remote.relPath));
+                    } catch (UncheckedIOException e) {
+                        // a name the storage can't hold is skipped as it is for a copy, the file left where it is
+                        if (e.getCause() instanceof UnrepresentableNameException)
+                            throw (UnrepresentableNameException) e.getCause();
+                        throw e;
+                    }
                     syncedVersions.remove(toMove.relPath);
                     doneFiles.add(toMove.relPath);
                     syncedVersions.add(remote);
@@ -1504,11 +1554,14 @@ public class DirectorySync {
     /** A file on one side where the other side has a folder can't be copied over, and nothing else would resolve
      *  it, so every sync would fail on it. An empty folder holds nothing, so remove it when deletes are synced in
      *  that direction, otherwise move the file aside the way a conflicting edit is.
+     *  @param heldBeyondState files the folder side holds that folderState leaves out, as Drive holds what this
+     *  device can't store
      */
     private static void resolveFileFolderClashes(SyncFilesystem fileFS,
                                                  SyncState fileState,
                                                  SyncFilesystem folderFS,
                                                  SyncState folderState,
+                                                 Set<String> heldBeyondState,
                                                  SyncState syncedVersions,
                                                  boolean deleteEmptyFolder,
                                                  boolean folderSideDeletesSync,
@@ -1531,7 +1584,8 @@ public class DirectorySync {
         for (String path : clashes) {
             String prefix = path + "/";
             boolean emptyFolder = folderFiles.stream().noneMatch(f -> f.startsWith(prefix)) &&
-                    folderDirs.stream().noneMatch(d -> d.startsWith(prefix));
+                    folderDirs.stream().noneMatch(d -> d.startsWith(prefix)) &&
+                    heldBeyondState.stream().noneMatch(f -> f.startsWith(prefix));
             if (emptyFolder && deleteEmptyFolder) {
                 LOG.accept("Sync: deleting empty folder " + path + " where the other side has a file");
                 deleteDir(folderFS, folderFS.resolve(path), LOG);
