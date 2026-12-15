@@ -164,7 +164,9 @@ public class SharedWithCache {
         if (this.ourname == null) {
             return Futures.of(SharedWithState.empty());
         }
-        return base.getUpdated(base.version.mergeAndOverwriteWith(in), network)
+        // in may be another writer's state, which says nothing about the records
+        return in.withWriter(base.owner(), base.writer(), network)
+                .thenCompose(s -> base.getUpdated(base.version.mergeAndOverwriteWith(s), network))
                 .thenCompose(updated -> updated.getDescendentByPath(dir.resolve(DIR_CACHE_FILENAME).toString(), crypto.hasher, network))
                 .thenCompose(fopt -> fopt.map(f -> parseCacheFile(f, network, crypto)).orElse(Futures.of(SharedWithState.empty())));
     }

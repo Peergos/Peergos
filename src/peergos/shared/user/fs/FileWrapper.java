@@ -3765,7 +3765,9 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
         List<FileWrapper> batchableFiles = partitioned.get(true);
         List<FileWrapper> otherChildren = partitioned.get(false);
         return Futures.asyncExceptionally(() -> network.synchronizer.applyComplexUpdate(owner, parentSigner,
-                (version, c) -> version.withWriter(owner, parent.writer(), network)
+                (version, c) -> (context.isSecretLink() ? Futures.of(version) :
+                        deleteSecretLinks(parentPath, childrenToDelete, version, c, context))
+                .thenCompose(v1 -> v1.withWriter(owner, parent.writer(), network))
                 .thenCompose(v2 -> {
                     // Look up committed CHAMP values for batchable files BEFORE removeChildren
                     // changes the CHAMP root.  retrieveAllMetadata uses the CryptreeCache —
@@ -3853,6 +3855,36 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                         context.sharedWithCache.clearSharedWith(parentPath.resolve(child.getName()), s, c, network));
     }
 
+    /** Deletes the secret links to anything at or under path, so none outlives what it points to. */
+    private static CompletableFuture<Snapshot> deleteSecretLinks(Path path, Snapshot in, Committer c, UserContext context) {
+        return context.sharedWithCache.getAllDescendantShares(path, in)
+                .thenCompose(shares -> Futures.reduceAll(shares.entrySet().stream()
+                                .flatMap(swe -> swe.getValue().links().entrySet().stream()
+                                        .flatMap(e -> e.getValue().stream().map(p -> new Pair<>(swe.getKey().resolve(e.getKey()), p)))), in,
+                        (v, linkp) -> context.deleteSecretLink(linkp.right.label, linkp.left, v, c),
+                        (a, b) -> a.mergeAndOverwriteWith(b)));
+    }
+
+    /** Deletes the secret links to each child and to anything under it. The links to files are in their folder's
+     *  sharing record, read once for all of them. */
+    private static CompletableFuture<Snapshot> deleteSecretLinks(Path parentPath,
+                                                                 Collection<FileWrapper> children,
+                                                                 Snapshot in,
+                                                                 Committer c,
+                                                                 UserContext context) {
+        return context.sharedWithCache.getDirSharingState(parentPath, in)
+                .thenCompose(folder -> Futures.reduceAll(children, in,
+                        (v, child) -> {
+                            Path childPath = parentPath.resolve(child.getName());
+                            if (child.isDirectory())
+                                return deleteSecretLinks(childPath, v, c, context);
+                            return Futures.reduceAll(folder.get(child.getName()).links, v,
+                                    (v2, link) -> context.deleteSecretLink(link.label, childPath, v2, c),
+                                    (a, b) -> a.mergeAndOverwriteWith(b));
+                        },
+                        (a, b) -> a.mergeAndOverwriteWith(b)));
+    }
+
     /**
      * @param parent
      * @param context
@@ -3873,12 +3905,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                 (v0, c) -> {
                     return (context.isSecretLink() ?
                             Futures.of(v0) :
-                            context.sharedWithCache.getAllDescendantShares(ourPath, v0)
-                                    .thenCompose(shares -> Futures.reduceAll(shares.entrySet().stream()
-                                                    .flatMap(swe -> swe.getValue().links().entrySet().stream()
-                                                            .flatMap(e -> e.getValue().stream().map(p -> new Pair<>(swe.getKey().resolve(e.getKey()), p)))), v0,
-                                            (v, linkp) -> context.deleteSecretLink(linkp.right.label, linkp.left, v, c),
-                                            (a, b) -> a.mergeAndOverwriteWith(b))))
+                            deleteSecretLinks(ourPath, v0, c, context))
                             .thenCompose(v1 -> IpfsTransaction.call(owner(),
                                             tid -> FileWrapper.deleteAllChunks(
                                                     isLink() ?
