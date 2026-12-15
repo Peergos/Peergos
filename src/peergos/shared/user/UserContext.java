@@ -176,6 +176,33 @@ public class UserContext {
         return transactions;
     }
 
+    /** Of the files at these paths and of these sizes, about to be uploaded, how many bytes an upload of
+     *  them that was interrupted has already stored. Uploading the same file to the same place again
+     *  resumes it (FileWrapper.uploadFilePart), so a check for free space can count them as free. Matched
+     *  on path and size alone, as the file's hash is not known yet: a different file of the same name
+     *  and size starts again, and needs all of its size. What is stored counts against the folder owner's
+     *  space, so this is for a check of the user's own.
+     */
+    @JsMethod
+    public CompletableFuture<Long> getStoredOfInterruptedUploads(String[] paths, double[] sizes) {
+        Map<String, Long> wanted = new HashMap<>();
+        for (int i = 0; i < paths.length; i++)
+            wanted.put(paths[i].startsWith("/") ? paths[i].substring(1) : paths[i], (long) sizes[i]);
+        return network.synchronizer.readOnlyValue(transactions.getOwner(), transactions.getSigner().publicKeyHash)
+                .thenCompose(transactions::getOpenTransactions)
+                .thenCompose(open -> Futures.reduceAll(open.stream()
+                                .filter(t -> t instanceof FileUploadTransaction)
+                                .map(t -> (FileUploadTransaction) t)
+                                .filter(t -> ! t.isLegacy() && wanted.containsKey(t.getPath()) && wanted.get(t.getPath()) == t.size()),
+                        0L,
+                        (total, t) -> getByPath(t.getPath().substring(0, t.getPath().lastIndexOf("/")))
+                                .thenCompose(dir -> dir.isPresent() && dir.get().writer().equals(t.writer()) ?
+                                        dir.get().storedOfUpload(t, network, crypto) :
+                                        Futures.of(0L))
+                                .thenApply(stored -> total + stored),
+                        (a, b) -> b));
+    }
+
     public static CompletableFuture<UserContext> signIn(String username,
                                                         String password,
                                                         Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,

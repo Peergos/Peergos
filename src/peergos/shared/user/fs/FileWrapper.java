@@ -803,6 +803,16 @@ public class FileWrapper {
                         Optional.of(props.isDirectory), Optional.of(props.mimeType), Optional.of(props.created)))));
     }
 
+    /** How much of the file an interrupted upload into this folder was for is already stored, which
+     *  resuming it (resumeUpload) does not send again.
+     */
+    public CompletableFuture<Long> storedOfUpload(FileUploadTransaction txn, NetworkAccess network, Crypto crypto) {
+        int chunkSize = txn.props.chunkSize;
+        long totalChunks = (txn.size() + chunkSize - 1) / chunkSize;
+        return findFirstAbsentChunkIndex(txn.streamSecret(), txn.getFirstLocation(), txn.firstBat, totalChunks, version, network, crypto)
+                .thenApply(chunks -> Math.min(chunks * chunkSize, txn.size()));
+    }
+
     // 8-ary search: PROBE_COUNT probes per CHAMP call, narrowing the range by ~8x each round.
     private static final int PROBE_COUNT = 8;
 
