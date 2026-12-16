@@ -1284,6 +1284,73 @@ public abstract class UserTests {
     }
 
     @Test
+    public void cleanupKeepsLinkedFiles() throws Exception {
+        // cleaning up failed uploads keeps a file whose transaction stayed open: in its folder, moved to another, or in
+        // its folder renamed; and still frees what failed uploads stored, in a folder still there or in one since deleted
+        // whose name a new folder or a file now has
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "terriblepassword", network, crypto);
+        int size = 12 * 1024 * 1024;
+        byte[] kept = new byte[size], moved = new byte[size], renamed = new byte[size];
+        random.nextBytes(kept);
+        random.nextBytes(moved);
+        random.nextBytes(renamed);
+        FileWrapper txnDir = context.getByPath(PathUtil.get(username, UserContext.TRANSACTIONS_DIR_NAME)).join().get();
+        TransactionService txns = new NonClosingTransactionService(network, crypto, txnDir);
+        List<FileWrapper.FileUploadProperties> files = Arrays.asList(
+                new FileWrapper.FileUploadProperties("kept", () -> AsyncReader.build(kept), 0, size, Optional.empty(), Optional.empty(), false, false, x -> {}),
+                new FileWrapper.FileUploadProperties("moved", () -> AsyncReader.build(moved), 0, size, Optional.empty(), Optional.empty(), false, false, x -> {}));
+        context.getUserRoot().join().uploadSubtree(Stream.of(
+                new FileWrapper.FolderUploadProperties(Arrays.asList("dir"), files),
+                new FileWrapper.FolderUploadProperties(Arrays.asList("olddir"), Arrays.asList(
+                        new FileWrapper.FileUploadProperties("renamed", () -> AsyncReader.build(renamed), 0, size, Optional.empty(), Optional.empty(), false, false, x -> {})))),
+                context.mirrorBatId(), context.network, crypto, txns, f -> Futures.of(false), f -> Futures.of(true), () -> true).join();
+        FileWrapper dest = context.getUserRoot().join().mkdir("dest", network, false, context.mirrorBatId(), crypto).join()
+                .getChild("dest", crypto.hasher, network).join().get();
+        context.getByPath(PathUtil.get(username, "dir", "moved")).join().get()
+                .moveTo(dest, context.getByPath(PathUtil.get(username, "dir")).join().get(), PathUtil.get(username, "dir", "moved"), context, () -> Futures.of(true)).join();
+        context.getByPath(PathUtil.get(username, "olddir")).join().get()
+                .rename("newdir", context.getUserRoot().join(), PathUtil.get(username, "olddir"), context).join();
+
+        // uploads cut off past the 20 MiB a commit waits for, which is what the clean-up is for
+        int failedSize = 50 * 1024 * 1024;
+        byte[] failed = new byte[failedSize];
+        random.nextBytes(failed);
+        for (String folder : Arrays.asList("dir", "recreated", "tofile")) {
+            if (! folder.equals("dir"))
+                context.getUserRoot().join().mkdir(folder, network, false, context.mirrorBatId(), crypto).join();
+            try {
+                context.getByPath(PathUtil.get(username, folder)).join().get().uploadFileJS("failed", new ThrowingStream(failed, failedSize / 2), 0, failedSize, false,
+                        context.mirrorBatId(), context.network, crypto, x -> {}, context.getTransactionService(), f -> Futures.of(false)).join();
+                Assert.fail();
+            } catch (CompletionException expected) {}
+        }
+        for (String folder : Arrays.asList("recreated", "tofile"))
+            context.getByPath(PathUtil.get(username, folder)).join().get()
+                    .remove(context.getUserRoot().join(), PathUtil.get(username, folder), context).join();
+        context.getUserRoot().join().mkdir("recreated", network, false, context.mirrorBatId(), crypto).join();
+        context.getUserRoot().join().uploadFileJS("tofile", AsyncReader.build(new byte[10]), 0, 10, false,
+                context.mirrorBatId(), context.network, crypto, x -> {}, context.getTransactionService(), f -> Futures.of(false)).join();
+        Set<Transaction> open = context.getTransactionService().getOpenTransactions(context.getUserRoot().join().getUpdated(network).join().version).join();
+        Assert.assertEquals(6, open.size());
+        List<FileUploadTransaction> cutOff = open.stream()
+                .map(t -> (FileUploadTransaction) t)
+                .filter(t -> t.targetFilename().equals("failed"))
+                .collect(Collectors.toList());
+        Assert.assertEquals(3, cutOff.size());
+
+        context.cleanPartialUploads().join();
+        Snapshot after = context.getUserRoot().join().getUpdated(network).join().version;
+        Assert.assertTrue(context.getTransactionService().getOpenTransactions(after).join().isEmpty());
+        checkFileContents(kept, context.getByPath(PathUtil.get(username, "dir", "kept")).join().get(), context);
+        checkFileContents(moved, context.getByPath(PathUtil.get(username, "dest", "moved")).join().get(), context);
+        checkFileContents(renamed, context.getByPath(PathUtil.get(username, "newdir", "renamed")).join().get(), context);
+        for (FileUploadTransaction t : cutOff)
+            Assert.assertFalse("the upload cut off in " + t.folderPath() + " is freed",
+                    network.retrieveMetadata(t.writeCap(), after).join().isPresent());
+    }
+
+    @Test
     public void appendToFile() {
         String username = generateUsername();
         String password = "test";
