@@ -21,6 +21,7 @@ import peergos.shared.util.*;
 
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 import java.util.function.*;
 import java.util.stream.*;
 
@@ -31,7 +32,8 @@ import java.util.stream.*;
 public interface DeletableContentAddressedStorage extends ContentAddressedStorage {
 
     ExecutorService usagePool = Threads.newPool(4, "Usage-updater");
-    // Per calculation, so that sizing a user's commit doesn't queue behind a large background recalculation
+    // Blocks without recorded metadata looked up at once, per calculation, so that sizing a user's commit doesn't
+    // queue behind a large background recalculation
     int USAGE_PARALLELISM = 16;
 
     Stream<Pair<PublicKeyHash, Cid>> getAllBlockHashes(PublicKeyHash owner, boolean useBlockstore);
@@ -289,17 +291,99 @@ public interface DeletableContentAddressedStorage extends ContentAddressedStorag
     CompletableFuture<List<Cid>> getLinks(PublicKeyHash owner, Cid root, List<Multihash> peerids);
 
     default long getRecursiveBlockSizeSync(PublicKeyHash owner, Cid root, List<Multihash> peerids) {
+        return root.isIdentity() ? 0 : sizeDifference(owner, new SizeStep(null, root), peerids);
+    }
+
+    /** The metadata recorded for these blocks, looked up together. A block missing from this may still be stored. */
+    default Map<Cid, BlockMetadata> getRecordedMetadata(PublicKeyHash owner, List<Cid> blocks) {
+        return getBlockMetadataStore().map(m -> m.getAll(owner, blocks)).orElse(Collections.emptyMap());
+    }
+
+    /** A block replaced by another, or with one of them null, a block whose whole tree is added or removed */
+    record SizeStep(Cid before, Cid after) {
+        boolean isReplacement() {
+            return before != null && after != null;
+        }
+    }
+
+    private long sizeDifference(PublicKeyHash owner, SizeStep root, List<Multihash> peerids) {
         long total = 0;
-        Deque<Cid> queue = new ArrayDeque<>();
-        queue.push(root);
-        while (!queue.isEmpty()) {
-            Cid block = queue.pop();
-            if (block.isIdentity()) continue;
-            total += getSize(owner, block).join().orElse(0);
-            List<Cid> links = getLinks(owner, block, peerids).join();
-            links.stream().filter(c -> !c.isIdentity()).forEach(queue::push);
+        // last in first out, so a wide tree is never all queued at once
+        Deque<SizeStep> pending = new ArrayDeque<>();
+        pending.push(root);
+        while (! pending.isEmpty()) {
+            List<SizeStep> batch = new ArrayList<>();
+            Set<Cid> blocks = new LinkedHashSet<>();
+            while (! pending.isEmpty() && blocks.size() + 2 <= BlockMetadataStore.MAX_LOOKUP) {
+                SizeStep step = pending.pop();
+                batch.add(step);
+                if (step.before != null)
+                    blocks.add(step.before);
+                if (step.after != null)
+                    blocks.add(step.after);
+            }
+            Map<Cid, BlockMetadata> metadata = new HashMap<>(getRecordedMetadata(owner, new ArrayList<>(blocks)));
+            addUnrecorded(owner, batch, metadata, peerids);
+
+            for (SizeStep step : batch) {
+                BlockMetadata before = step.before == null ? null : metadata.get(step.before);
+                BlockMetadata after = step.after == null ? null : metadata.get(step.after);
+                total += (after == null ? 0 : after.size) - (before == null ? 0 : before.size);
+                List<Cid> removed = linksNotIn(before, after);
+                List<Cid> added = linksNotIn(after, before);
+                for (int i = 0; i < Math.max(removed.size(), added.size()); i++)
+                    pending.push(new SizeStep(i < removed.size() ? removed.get(i) : null, i < added.size() ? added.get(i) : null));
+            }
         }
         return total;
+    }
+
+    private static List<Cid> linksNotIn(BlockMetadata block, BlockMetadata other) {
+        if (block == null)
+            return Collections.emptyList();
+        Set<Cid> exclude = other == null ? Collections.emptySet() : new HashSet<>(other.links);
+        return block.links.stream()
+                .filter(c -> ! c.isIdentity() && ! exclude.contains(c))
+                .collect(Collectors.toList());
+    }
+
+    private void addUnrecorded(PublicKeyHash owner, List<SizeStep> batch, Map<Cid, BlockMetadata> metadata, List<Multihash> peerids) {
+        Map<Cid, Supplier<BlockMetadata>> lookups = new LinkedHashMap<>();
+        for (SizeStep step : batch)
+            for (Cid block : Arrays.asList(step.before, step.after)) {
+                if (block == null || metadata.containsKey(block))
+                    continue;
+                if (step.isReplacement())
+                    lookups.put(block, () -> getBlockMetadata(owner, block).join());
+                else // a store can count an absent block in a whole tree as empty
+                    lookups.putIfAbsent(block, () -> new BlockMetadata(getSize(owner, block).join().orElse(0),
+                            getLinks(owner, block, peerids).join(), Collections.emptyList()));
+            }
+        if (lookups.isEmpty())
+            return;
+        ExecutorService pool = new Threads.LimitedExecutor(usagePool, USAGE_PARALLELISM);
+        Map<Cid, BlockMetadata> found = new ConcurrentHashMap<>();
+        CompletableFuture<Boolean> done = new CompletableFuture<>();
+        AtomicInteger remaining = new AtomicInteger(lookups.size());
+        for (Map.Entry<Cid, Supplier<BlockMetadata>> lookup : lookups.entrySet()) {
+            try {
+                pool.execute(() -> {
+                    try {
+                        found.put(lookup.getKey(), lookup.getValue().get());
+                        if (remaining.decrementAndGet() == 0)
+                            done.complete(true);
+                    } catch (Throwable t) {
+                        // the first to fail drops the rest, rather than leaving them to compete with the next attempt
+                        done.completeExceptionally(t);
+                        pool.shutdownNow();
+                    }
+                });
+            } catch (RejectedExecutionException alreadyFailed) {
+                break;
+            }
+        }
+        done.join();
+        metadata.putAll(found);
     }
 
     default CompletableFuture<Long> getRecursiveBlockSize(PublicKeyHash owner, Cid block, List<Multihash> peerids) {
@@ -344,71 +428,7 @@ public interface DeletableContentAddressedStorage extends ContentAddressedStorag
     }
 
     default CompletableFuture<Long> getChangeInContainedSize(PublicKeyHash owner, Cid original, Cid updated) {
-        UsageWalk walk = new UsageWalk(new Threads.LimitedExecutor(usagePool, USAGE_PARALLELISM), new CompletableFuture<>());
-        walk.result.whenComplete((res, err) -> walk.pool.shutdownNow());
-        getChangeInContainedSize(owner, original, updated, walk)
-                .thenAccept(walk.result::complete)
-                .exceptionally(t -> {
-                    walk.result.completeExceptionally(t);
-                    return null;
-                });
-        return walk.result;
-    }
-
-    /** The first step to fail fails the whole walk, so what is left of it is dropped rather than competing with the
-     *  next attempt */
-    record UsageWalk(ExecutorService pool, CompletableFuture<Long> result) {
-        CompletableFuture<Long> run(Supplier<CompletableFuture<Long>> step) {
-            return Futures.runAsync(step, pool).whenComplete((res, err) -> {
-                if (err != null)
-                    result.completeExceptionally(err);
-            });
-        }
-    }
-
-    private CompletableFuture<Long> getChangeInContainedSize(PublicKeyHash owner, Cid original, Cid updated, UsageWalk walk) {
-        return getBlockMetadata(owner, original)
-                .thenCompose(before -> getBlockMetadata(owner, updated).thenCompose(after -> {
-                    int objectDelta = after.size - before.size;
-                    List<Cid> beforeLinks = before.links.stream().filter(c -> !c.isIdentity()).collect(Collectors.toList());
-                    List<Cid> onlyBefore = new ArrayList<>(beforeLinks);
-                    onlyBefore.removeAll(after.links);
-                    List<Cid> afterLinks = after.links.stream().filter(c -> !c.isIdentity()).collect(Collectors.toList());
-                    List<Cid> onlyAfter = new ArrayList<>(afterLinks);
-                    onlyAfter.removeAll(before.links);
-
-                    int nPairs = Math.min(onlyBefore.size(), onlyAfter.size());
-                    List<Pair<Cid, Cid>> pairs = IntStream.range(0, nPairs)
-                            .mapToObj(i -> new Pair<>(onlyBefore.get(i), onlyAfter.get(i)))
-                            .collect(Collectors.toList());
-
-                    List<Cid> extraBefore = onlyBefore.subList(nPairs, onlyBefore.size());
-                    List<Cid> extraAfter = onlyAfter.subList(nPairs, onlyAfter.size());
-
-                    CompletableFuture<Long> beforeRes = walk.run(() -> getAllRecursiveSizes(owner, extraBefore));
-                    CompletableFuture<Long> afterRes = walk.run(() -> getAllRecursiveSizes(owner, extraAfter));
-                    CompletableFuture<Long> pairsRes = walk.run(() -> getSizeDiff(owner, pairs, walk));
-                    return beforeRes.thenCompose(priorSize -> afterRes.thenApply(postSize -> postSize - priorSize + objectDelta))
-                            .thenCompose(total -> pairsRes.thenApply(res -> res + total));
-                }));
-    }
-
-    private CompletableFuture<Long> getAllRecursiveSizes(PublicKeyHash owner, List<Cid> roots) {
-        List<Multihash> peerIds = Arrays.asList(id().join());
-        long total = 0;
-        for (Cid root : roots)
-            total += getRecursiveBlockSizeSync(owner, root, peerIds);
-        return Futures.of(total);
-    }
-
-    private CompletableFuture<Long> getSizeDiff(PublicKeyHash owner, List<Pair<Cid, Cid>> pairs, UsageWalk walk) {
-        List<CompletableFuture<Long>> pairDiffs = pairs.stream()
-                .map(p -> walk.run(() -> getChangeInContainedSize(owner, p.left, p.right, walk)))
-                .collect(Collectors.toList());
-        return Futures.reduceAll(pairDiffs,
-                0L,
-                (s, f) -> f.thenApply(size -> size + s),
-                (a, b) -> a + b);
+        return Futures.runAsync(() -> Futures.of(sizeDifference(owner, new SizeStep(original, updated), Arrays.asList(id().join()))), usagePool);
     }
 
     class HTTP extends ContentAddressedStorage.HTTP implements DeletableContentAddressedStorage {

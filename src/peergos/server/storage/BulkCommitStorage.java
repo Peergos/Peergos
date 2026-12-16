@@ -547,6 +547,16 @@ public class BulkCommitStorage extends DelegatingStorage {
     private DeletableContentAddressedStorage withCallBlocks(Map<Cid, byte[]> cborInCall) {
         return new DelegatingDeletableStorage(unfiltered) {
             @Override
+            public Map<Cid, BlockMetadata> getRecordedMetadata(PublicKeyHash owner, List<Cid> blocks) {
+                List<Cid> notInCall = blocks.stream().filter(b -> ! cborInCall.containsKey(b)).toList();
+                Map<Cid, BlockMetadata> res = new HashMap<>(unfiltered.getRecordedMetadata(owner, notInCall));
+                for (Cid block : blocks)
+                    if (cborInCall.containsKey(block))
+                        res.put(block, BlockMetadataStore.extractMetadata(block, cborInCall.get(block)));
+                return res;
+            }
+
+            @Override
             public CompletableFuture<BlockMetadata> getBlockMetadata(PublicKeyHash owner, Cid block) {
                 byte[] raw = cborInCall.get(block);
                 if (raw != null)
