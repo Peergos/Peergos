@@ -3691,6 +3691,21 @@ public class UserContext {
                         (a, b) -> b)));
     }
 
+    /** The paths at or below this one that have been published in their own right. */
+    public CompletableFuture<List<String>> publishedAtOrBelow(Path path) {
+        return publishedAt(path).thenCompose(at -> publishedBelow(path).thenApply(below -> {
+            List<String> published = new ArrayList<>(below);
+            if (at.flatMap(i -> i.cap).isPresent())
+                published.add(path.toString());
+            return published;
+        }));
+    }
+
+    /** Takes back the public capabilities to these paths, whether or not anything is still there. */
+    public CompletableFuture<Boolean> removePublicCaps(List<String> paths) {
+        return Futures.reduceAll(paths, true, (x, p) -> removePublicCap(p).thenApply(r -> x), (a, b) -> b);
+    }
+
     /** The paths strictly below this one that have been published in their own right. */
     private CompletableFuture<List<String>> publishedBelow(Path path) {
         return writeSynchronizer.getValue(signer.publicKeyHash, signer.publicKeyHash)

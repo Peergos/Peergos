@@ -453,7 +453,8 @@ public class SharedWithCache {
     }
 
     public CompletableFuture<Snapshot> removeSecretLink(Path p, long label, Snapshot in, Committer committer, NetworkAccess network) {
-        return applyAndCommit(p, current -> current.removeLink(getFilename(p), label), in, committer, network);
+        // a record that isn't there has no link to remove, and making one would leave an empty share behind
+        return applyIfPresentAndCommit(p, current -> current.removeLink(getFilename(p), label), in, committer, network);
     }
 
     public CompletableFuture<Snapshot> addSharedWith(Access access, Path p, Set<String> names, Snapshot in, Committer committer, NetworkAccess network) {
