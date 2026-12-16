@@ -31,6 +31,8 @@ import java.util.stream.*;
 public interface DeletableContentAddressedStorage extends ContentAddressedStorage {
 
     ExecutorService usagePool = Threads.newPool(4, "Usage-updater");
+    // Per calculation, so that sizing a user's commit doesn't queue behind a large background recalculation
+    int USAGE_PARALLELISM = 16;
 
     Stream<Pair<PublicKeyHash, Cid>> getAllBlockHashes(PublicKeyHash owner, boolean useBlockstore);
 
@@ -342,6 +344,29 @@ public interface DeletableContentAddressedStorage extends ContentAddressedStorag
     }
 
     default CompletableFuture<Long> getChangeInContainedSize(PublicKeyHash owner, Cid original, Cid updated) {
+        UsageWalk walk = new UsageWalk(new Threads.LimitedExecutor(usagePool, USAGE_PARALLELISM), new CompletableFuture<>());
+        walk.result.whenComplete((res, err) -> walk.pool.shutdownNow());
+        getChangeInContainedSize(owner, original, updated, walk)
+                .thenAccept(walk.result::complete)
+                .exceptionally(t -> {
+                    walk.result.completeExceptionally(t);
+                    return null;
+                });
+        return walk.result;
+    }
+
+    /** The first step to fail fails the whole walk, so what is left of it is dropped rather than competing with the
+     *  next attempt */
+    record UsageWalk(ExecutorService pool, CompletableFuture<Long> result) {
+        CompletableFuture<Long> run(Supplier<CompletableFuture<Long>> step) {
+            return Futures.runAsync(step, pool).whenComplete((res, err) -> {
+                if (err != null)
+                    result.completeExceptionally(err);
+            });
+        }
+    }
+
+    private CompletableFuture<Long> getChangeInContainedSize(PublicKeyHash owner, Cid original, Cid updated, UsageWalk walk) {
         return getBlockMetadata(owner, original)
                 .thenCompose(before -> getBlockMetadata(owner, updated).thenCompose(after -> {
                     int objectDelta = after.size - before.size;
@@ -360,28 +385,25 @@ public interface DeletableContentAddressedStorage extends ContentAddressedStorag
                     List<Cid> extraBefore = onlyBefore.subList(nPairs, onlyBefore.size());
                     List<Cid> extraAfter = onlyAfter.subList(nPairs, onlyAfter.size());
 
-                    CompletableFuture<Long> beforeRes = Futures.runAsync(() -> getAllRecursiveSizes(owner, extraBefore), usagePool);
-                    CompletableFuture<Long> afterRes = Futures.runAsync(() -> getAllRecursiveSizes(owner, extraAfter), usagePool);
-                    CompletableFuture<Long> pairsRes = Futures.runAsync(() -> getSizeDiff(owner, pairs), usagePool);
+                    CompletableFuture<Long> beforeRes = walk.run(() -> getAllRecursiveSizes(owner, extraBefore));
+                    CompletableFuture<Long> afterRes = walk.run(() -> getAllRecursiveSizes(owner, extraAfter));
+                    CompletableFuture<Long> pairsRes = walk.run(() -> getSizeDiff(owner, pairs, walk));
                     return beforeRes.thenCompose(priorSize -> afterRes.thenApply(postSize -> postSize - priorSize + objectDelta))
                             .thenCompose(total -> pairsRes.thenApply(res -> res + total));
                 }));
     }
 
     private CompletableFuture<Long> getAllRecursiveSizes(PublicKeyHash owner, List<Cid> roots) {
-        return Futures.runAsync(() -> {
-            List<Multihash> peerIds = Arrays.asList(id().join());
-            long total = 0;
-            for (Cid root : roots) {
-                total += getRecursiveBlockSizeSync(owner, root, peerIds);
-            }
-            return CompletableFuture.completedFuture(total);
-        }, usagePool);
+        List<Multihash> peerIds = Arrays.asList(id().join());
+        long total = 0;
+        for (Cid root : roots)
+            total += getRecursiveBlockSizeSync(owner, root, peerIds);
+        return Futures.of(total);
     }
 
-    private CompletableFuture<Long> getSizeDiff(PublicKeyHash owner, List<Pair<Cid, Cid>> pairs) {
+    private CompletableFuture<Long> getSizeDiff(PublicKeyHash owner, List<Pair<Cid, Cid>> pairs, UsageWalk walk) {
         List<CompletableFuture<Long>> pairDiffs = pairs.stream()
-                .map(p -> Futures.runAsync(() -> getChangeInContainedSize(owner, p.left, p.right), usagePool))
+                .map(p -> walk.run(() -> getChangeInContainedSize(owner, p.left, p.right, walk)))
                 .collect(Collectors.toList());
         return Futures.reduceAll(pairDiffs,
                 0L,

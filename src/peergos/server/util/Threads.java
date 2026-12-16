@@ -152,6 +152,90 @@ public class Threads {
         }
     }
 
+    /** Runs at most maxConcurrent of its tasks at once on the delegate, queueing the rest. A task must not block on
+     *  another task of the same executor. */
+    public static class LimitedExecutor extends AbstractExecutorService {
+        private final Executor delegate;
+        private final int maxConcurrent;
+        // newest first, so a tree walk goes depth first and its queue stays small
+        private final Deque<Runnable> queue = new ArrayDeque<>();
+        private int running = 0;
+        private boolean shutdown = false;
+
+        public LimitedExecutor(Executor delegate, int maxConcurrent) {
+            this.delegate = delegate;
+            this.maxConcurrent = maxConcurrent;
+        }
+
+        @Override
+        public void execute(Runnable task) {
+            synchronized (this) {
+                if (shutdown)
+                    throw new RejectedExecutionException("Executor has been shut down");
+                queue.push(task);
+                if (running == maxConcurrent)
+                    return;
+                running++;
+            }
+            delegate.execute(this::drain);
+        }
+
+        private void drain() {
+            while (true) {
+                Runnable next;
+                synchronized (this) {
+                    next = queue.poll();
+                    if (next == null) {
+                        running--;
+                        notifyAll();
+                        return;
+                    }
+                }
+                try {
+                    next.run();
+                } catch (Throwable t) {
+                    Logging.LOG().log(java.util.logging.Level.WARNING, t.getMessage(), t);
+                }
+            }
+        }
+
+        @Override
+        public synchronized void shutdown() {
+            shutdown = true;
+        }
+
+        /** Drops the queued tasks, without interrupting the running ones */
+        @Override
+        public synchronized List<Runnable> shutdownNow() {
+            shutdown = true;
+            List<Runnable> dropped = new ArrayList<>(queue);
+            queue.clear();
+            return dropped;
+        }
+
+        @Override
+        public synchronized boolean isShutdown() {
+            return shutdown;
+        }
+
+        @Override
+        public synchronized boolean isTerminated() {
+            return shutdown && running == 0;
+        }
+
+        @Override
+        public synchronized boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+            long deadline = System.nanoTime() + unit.toNanos(timeout);
+            while (! isTerminated()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0)
+                    return false;
+                TimeUnit.NANOSECONDS.timedWait(this, remaining);
+            }
+            return true;
+        }
+    }
+
     /** Turns on the JDK http server's exchange reaper, which is off by default.
      *
      *  Without it a handler that never returns holds its connection for the life of the process. The
