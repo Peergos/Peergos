@@ -18,6 +18,9 @@ public class JdbcTransactionStore implements TransactionStore {
     private static final String SELECT_TRANSACTIONS_BLOCKS = "SELECT tid, hash, time FROM transactions WHERE owner=?;";
     private static final String DELETE_TRANSACTION = "DELETE FROM transactions WHERE tid = ? AND owner = ?;";
     private static final String DELETE_OLD_TRANSACTIONS = "DELETE FROM transactions WHERE time < ? AND owner = ?;";
+    private static final int INSERT_COLUMNS = 4;
+    // keep the bound parameter count per statement well below sqlite's limit of 32766
+    private static final int MAX_INSERT_ROWS = 1_000;
 
     private Supplier<Connection> conn;
     private final SqlSupplier commands;
@@ -66,7 +69,7 @@ public class JdbcTransactionStore implements TransactionStore {
     @Override
     public void addBlock(Multihash hash, TransactionId tid, PublicKeyHash owner) {
         try (Connection conn = getConnection();
-             PreparedStatement insert = conn.prepareStatement(commands.insertTransactionCommand())) {
+             PreparedStatement insert = conn.prepareStatement(commands.insertTransactionCommand(1))) {
             insert.clearParameters();
             insert.setString(1, tid.toString());
             insert.setString(2, owner.toString());
@@ -83,18 +86,28 @@ public class JdbcTransactionStore implements TransactionStore {
     public void addBlocks(List<Multihash> hashes, TransactionId tid, PublicKeyHash owner) {
         if (hashes.isEmpty())
             return;
+        long now = System.currentTimeMillis();
+        String tidStr = tid.toString();
+        String ownerStr = owner.toString();
+        // Insert each chunk with a single statement, otherwise each row is committed (and fsynced) separately.
+        // We can't use a transaction here because the sqlite connection is shared between all threads.
+        for (int start = 0; start < hashes.size(); start += MAX_INSERT_ROWS) {
+            int end = Math.min(start + MAX_INSERT_ROWS, hashes.size());
+            addBlocksChunk(hashes.subList(start, end), tidStr, ownerStr, now);
+        }
+    }
+
+    private void addBlocksChunk(List<Multihash> hashes, String tidStr, String ownerStr, long now) {
         try (Connection conn = getConnection();
-             PreparedStatement insert = conn.prepareStatement(commands.insertTransactionCommand())) {
-            long now = System.currentTimeMillis();
-            String tidStr = tid.toString();
-            String ownerStr = owner.toString();
-            for (Multihash hash : hashes) {
-                insert.setString(1, tidStr);
-                insert.setString(2, ownerStr);
-                insert.setString(3, hash.toString());
-                insert.setLong(4, now);
-                insert.executeUpdate();
+             PreparedStatement insert = conn.prepareStatement(commands.insertTransactionCommand(hashes.size()))) {
+            for (int i = 0; i < hashes.size(); i++) {
+                int param = i * INSERT_COLUMNS;
+                insert.setString(param + 1, tidStr);
+                insert.setString(param + 2, ownerStr);
+                insert.setString(param + 3, hashes.get(i).toString());
+                insert.setLong(param + 4, now);
             }
+            insert.executeUpdate();
         } catch (SQLException sqe) {
             LOG.log(Level.WARNING, sqe.getMessage(), sqe);
             throw new IllegalStateException(sqe);

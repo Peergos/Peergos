@@ -45,8 +45,9 @@ public class SqliteCommands implements SqlSupplier {
     }
 
     @Override
-    public String insertTransactionCommand() {
-        return "INSERT OR IGNORE INTO transactions (tid, owner, hash, time) VALUES (?, ?, ?, ?);";
+    public String insertTransactionCommand(int rows) {
+        return "INSERT OR IGNORE INTO transactions (tid, owner, hash, time) VALUES " +
+                SqlSupplier.valuePlaceholders(4, rows) + ";";
     }
 
     @Override

@@ -12,10 +12,16 @@ import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.Multihash;
 import peergos.shared.storage.*;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.*;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @RunWith(Parameterized.class)
 public class TransactionsStoreTests {
@@ -90,5 +96,124 @@ public class TransactionsStoreTests {
         store.closeTransaction(owner, tid);
         List<Cid> empty = store.getOpenTransactionBlocks(owner);
         Assert.assertTrue("All blocks removed", empty.isEmpty());
+    }
+
+    private static List<Multihash> distinctCids(String prefix, int count) {
+        List<Multihash> res = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            res.add(hashToCid((prefix + "-" + i).getBytes(StandardCharsets.UTF_8), false));
+        }
+        return res;
+    }
+
+    @Test
+    public void bulkUsesOneStatementPerChunk() throws Exception {
+        Path dbPath = Files.createTempFile("peergos-tx-count", ".sqlite");
+        Connection underlying = Sqlite.build(dbPath.toString());
+        try {
+            Connection shared = new Sqlite.UncloseableConnection(underlying);
+            AtomicInteger executeUpdateCount = new AtomicInteger(0);
+            Connection countingConn = (Connection) Proxy.newProxyInstance(
+                    Connection.class.getClassLoader(),
+                    new Class<?>[]{Connection.class},
+                    (proxy, method, args) -> {
+                        try {
+                            Object res = method.invoke(shared, args);
+                            if ("prepareStatement".equals(method.getName()) && res instanceof PreparedStatement) {
+                                PreparedStatement stmt = (PreparedStatement) res;
+                                return Proxy.newProxyInstance(
+                                        PreparedStatement.class.getClassLoader(),
+                                        new Class<?>[]{PreparedStatement.class},
+                                        (stmtProxy, stmtMethod, stmtArgs) -> {
+                                            if ("executeUpdate".equals(stmtMethod.getName()))
+                                                executeUpdateCount.incrementAndGet();
+                                            try {
+                                                return stmtMethod.invoke(stmt, stmtArgs);
+                                            } catch (InvocationTargetException e) {
+                                                throw e.getTargetException();
+                                            }
+                                        });
+                            }
+                            return res;
+                        } catch (InvocationTargetException e) {
+                            throw e.getTargetException();
+                        }
+                    });
+
+            TransactionStore countingStore = JdbcTransactionStore.build(() -> countingConn, new SqliteCommands());
+            PublicKeyHash owner = new PublicKeyHash(hashToCid("count-owner".getBytes(StandardCharsets.UTF_8), true));
+            TransactionId tid = countingStore.startTransaction(owner);
+            List<Multihash> pending = distinctCids("chunk", 2200);
+
+            executeUpdateCount.set(0);
+            countingStore.addBlocks(Collections.emptyList(), tid, owner);
+            Assert.assertEquals("Empty addBlocks executes 0 statements", 0, executeUpdateCount.get());
+
+            countingStore.addBlocks(pending, tid, owner);
+            Assert.assertEquals("2200 blocks should execute 3 chunked statements", 3, executeUpdateCount.get());
+
+            List<Cid> uncommitted = countingStore.getOpenTransactionBlocks(owner);
+            Assert.assertEquals(pending.size(), uncommitted.size());
+            Assert.assertEquals(new HashSet<>(pending), new HashSet<>(uncommitted));
+
+            countingStore.closeTransaction(owner, tid);
+            Assert.assertTrue("All blocks removed", countingStore.getOpenTransactionBlocks(owner).isEmpty());
+        } finally {
+            underlying.close();
+            Files.deleteIfExists(dbPath);
+        }
+    }
+
+    @Test
+    public void concurrentBulkAndIndividualAdds() throws Exception {
+        PublicKeyHash owner = new PublicKeyHash(hashToCid("concurrent-owner".getBytes(StandardCharsets.UTF_8), true));
+        TransactionId tid = store.startTransaction(owner);
+        List<Multihash> bulkCids = distinctCids("bulk", 2200);
+        List<Multihash> singleCids = distinctCids("single", 500);
+
+        // all threads share a single sqlite connection, so no insert may leave it in a transaction
+        List<Throwable> errors = Collections.synchronizedList(new ArrayList<>());
+        Thread bulk = new Thread(() -> {
+            try {
+                store.addBlocks(bulkCids, tid, owner);
+            } catch (Throwable t) {
+                errors.add(t);
+            }
+        });
+        Thread individual = new Thread(() -> {
+            try {
+                for (Multihash cid : singleCids) {
+                    store.addBlock(cid, tid, owner);
+                    store.getOpenTransactionBlocks(owner);
+                }
+            } catch (Throwable t) {
+                errors.add(t);
+            }
+        });
+        bulk.start();
+        individual.start();
+        bulk.join();
+        individual.join();
+        if (!errors.isEmpty())
+            throw new RuntimeException(errors.get(0));
+
+        Set<Multihash> expected = new HashSet<>(bulkCids);
+        expected.addAll(singleCids);
+        List<Cid> uncommitted = store.getOpenTransactionBlocks(owner);
+        Assert.assertEquals(expected.size(), uncommitted.size());
+        Assert.assertEquals(expected, new HashSet<>(uncommitted));
+
+        store.closeTransaction(owner, tid);
+        Assert.assertTrue("All blocks removed", store.getOpenTransactionBlocks(owner).isEmpty());
+    }
+
+    @Test
+    public void multiRowInsertSql() {
+        Assert.assertEquals(
+                "INSERT OR IGNORE INTO transactions (tid, owner, hash, time) VALUES (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?);",
+                new SqliteCommands().insertTransactionCommand(3));
+        Assert.assertEquals(
+                "INSERT INTO transactions (tid, owner, hash, time) VALUES (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?) ON CONFLICT DO NOTHING;",
+                new PostgresCommands().insertTransactionCommand(3));
     }
 }
