@@ -4,6 +4,7 @@ import org.junit.*;
 import org.junit.runner.*;
 import org.junit.runners.*;
 import peergos.server.*;
+import peergos.server.space.*;
 import peergos.server.util.Args;
 import peergos.server.util.Threads;
 import peergos.shared.*;
@@ -15,6 +16,7 @@ import peergos.shared.util.*;
 import java.net.*;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
 
 import static peergos.server.tests.PeergosNetworkUtils.ensureSignedUp;
 
@@ -157,6 +159,61 @@ public class QuotaTests {
         FileWrapper file = context.getByPath(filePath).join().get();
         file.remove(context.getUserRoot().join(), filePath, context).join();
         Assert.assertTrue("the file is gone", context.getByPath(filePath).join().isEmpty());
+    }
+
+    /** Someone whose quota was lowered far below their usage can delete their way back one file at a time */
+    @Test
+    public void deleteWhenFarOverQuota() throws Exception {
+        String username = generateUsername();
+        UserContext context = ensureSignedUp(username, "badpassword", network, crypto);
+        byte[] data = new byte[450 * 1024];
+        int files = 4;
+        for (int i = 0; i < files; i++) {
+            random.nextBytes(data);
+            context.getUserRoot().join().uploadOrReplaceFile("file-" + i, new AsyncReader.ArrayBacked(data), data.length,
+                    network, crypto, () -> false, x -> {}).join();
+            Threads.sleep(2_000);
+        }
+
+        long quota = 256 * 1024;
+        setQuota(username, quota);
+        long tolerance = 1024 * 1024;
+        for (int i = 0; i < files; i++) {
+            long before = context.getSpaceUsage(false).join();
+            if (i < 2)
+                Assert.assertTrue("over by more than the tolerance: " + before, before > quota + tolerance);
+            if (i == 0) {
+                try {
+                    context.getUserRoot().join().uploadOrReplaceFile("extra", new AsyncReader.ArrayBacked(data),
+                            data.length, network, crypto, () -> false, x -> {}).join();
+                    Assert.fail("Quota wasn't enforced");
+                } catch (CompletionException e) {
+                    String message = peergos.shared.util.Exceptions.getRootCause(e).getMessage();
+                    Assert.assertTrue(message, message.replace('+', ' ').contains("Storage quota reached"));
+                }
+            }
+            Path filePath = PathUtil.get(username, "file-" + i);
+            FileWrapper file = context.getByPath(filePath).join().get();
+            file.remove(context.getUserRoot().join(), filePath, context).join();
+            Assert.assertTrue("the file is gone", context.getByPath(filePath).join().isEmpty());
+            Threads.sleep(2_000);
+            long after = context.getSpaceUsage(false).join();
+            Assert.assertTrue("usage fell: " + before + " -> " + after, after < before);
+        }
+        Assert.assertTrue("back under quota", context.getSpaceUsage(false).join() < quota);
+    }
+
+    private static void setQuota(String username, long quota) throws Exception {
+        Args dbArgs = args.with("quotas-sql-file", args.getArg("quotas-sql-file", "quotas.sql"));
+        JdbcQuotas quotas = JdbcQuotas.build(Builder.getDBConnector(dbArgs, "quotas-sql-file"), Builder.getSqlCommands(dbArgs));
+        Assert.assertTrue(quotas.setQuota(username, quota));
+        // the server caches quotas for up to an hour
+        java.lang.reflect.Field cache = SpaceCheckingKeyFilter.class.getDeclaredField("quotas");
+        cache.setAccessible(true);
+        Map<?, ?> cached = (Map<?, ?>) cache.get(null);
+        synchronized (cached) {
+            cached.clear();
+        }
     }
 
     @Ignore // Can always just increae their quota for now

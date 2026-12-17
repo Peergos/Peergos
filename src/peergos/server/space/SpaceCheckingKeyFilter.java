@@ -919,7 +919,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
      *  A write is otherwise allowed only if it fits in the remaining quota, which leaves a user who is
      *  over quota unable to delete anything: freeing space itself takes a write. A commit carries its
      *  blocks and its pointer updates together, so the net effect is knowable before anything is
-     *  applied, and one that brings the user back within quota is let through.
+     *  applied, and one that frees space is let through, even if it leaves the user still over quota.
      *
      * @param delta computes the change in stored bytes, only called when the write would be rejected
      */
@@ -938,7 +938,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
             UserUsage usage = getUsage(username, usageStore);
             // against what is committed and what other writes have reserved. Nothing is reserved here, so two such
             // commits can both pass, each fitting on its own; this is for a commit that frees space.
-            if (usage.expectedUsage() + change > quota)
+            if (change >= 0 && usage.expectedUsage() + change > quota)
                 throw e;
             // a commit that shrinks a capped space is allowed, even if it is still over its cap afterwards. It is judged
             // by everything the commit does under the cap, as a rotation grows one writer by what it frees in another
