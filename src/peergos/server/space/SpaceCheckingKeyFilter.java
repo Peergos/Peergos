@@ -594,7 +594,7 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
 
     private void requireIdentityForPayments(byte[] signedTime) {
         if (! quotaAdmin.acceptsAuthKeys() && AuthKey.RequestAuth.parse(signedTime).isPresent())
-            throw new IllegalStateException("Quota and payment properties need an identity signature here");
+            throw new IllegalStateException("Payment properties need an identity signature here");
     }
 
     @Override
@@ -617,11 +617,10 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
 
     @Override
     public CompletableFuture<Long> getQuota(PublicKeyHash owner, byte[] signedTime) {
-        requireIdentityForPayments(signedTime);
         auth.isAllowedTime(QUOTA_PATH, signedTime, 24*3600, dht, owner);
         CurrentIdentity.require(core, owner);
-        String user = usageStore.getOwner(owner);
-        return quotaAdmin.getQuota(user, owner, signedTime);
+        // by name, as a payment server can't check an auth key
+        return Futures.of(quotaAdmin.getQuota(usageStore.getOwner(owner)));
     }
 
     @Override
