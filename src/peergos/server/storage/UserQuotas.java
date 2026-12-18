@@ -215,7 +215,12 @@ public class UserQuotas implements QuotaAdmin {
                                                                      byte[] signedTime) {
         auth.isAllowedTime(SpaceUsage.PAYMENT_PROPERTIES_PATH, signedTime, 300, dht, owner);
         String username = CurrentIdentity.require(core, owner);
-        return Futures.of(new PaymentProperties(getQuota(username)));
+        return Futures.of(getPaymentProperties(username, newClientSecret));
+    }
+
+    @Override
+    public PaymentProperties getPaymentProperties(String username, boolean newClientSecret) {
+        return new PaymentProperties(getQuota(username));
     }
 
     public void setQuota(String username, long quota) {

@@ -18,7 +18,6 @@ import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.mutable.*;
 import peergos.shared.storage.*;
-import peergos.shared.storage.auth.AuthKey;
 import peergos.shared.user.*;
 import peergos.shared.util.*;
 
@@ -592,11 +591,6 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
         }
     }
 
-    private void requireIdentityForPayments(byte[] signedTime) {
-        if (! quotaAdmin.acceptsAuthKeys() && AuthKey.RequestAuth.parse(signedTime).isPresent())
-            throw new IllegalStateException("Payment properties need an identity signature here");
-    }
-
     @Override
     public CompletableFuture<Long> getUsage(PublicKeyHash owner, byte[] signedTime, boolean local) {
         auth.isAllowedTime(USAGE_PATH, signedTime, 300, dht, owner);
@@ -610,9 +604,10 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
 
     @Override
     public CompletableFuture<PaymentProperties> getPaymentProperties(PublicKeyHash owner, boolean newClientSecret, byte[] signedTime) {
-        requireIdentityForPayments(signedTime);
+        auth.isAllowedTime(PAYMENT_PROPERTIES_PATH, signedTime, 300, dht, owner);
         CurrentIdentity.require(core, owner);
-        return quotaAdmin.getPaymentProperties(usageStore.getOwner(owner), owner, newClientSecret, signedTime);
+        // by name, as a payment server can't check an auth key
+        return Futures.of(quotaAdmin.getPaymentProperties(usageStore.getOwner(owner), newClientSecret));
     }
 
     @Override
