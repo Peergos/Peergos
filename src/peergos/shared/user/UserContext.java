@@ -628,16 +628,23 @@ public class UserContext {
 
     /** Whether to start moving to hybrid writers: only once our home server is new enough to take an SLH-DSA
      *  identity, as for a rotation, so that one comes first and our new writers name the new identity. A move already
-     *  started is finished regardless.
+     *  started is finished regardless. Nor for an identity with named keys, as the peergos user's has the pki key,
+     *  whose identity a login doesn't replace either.
      */
     private CompletableFuture<Boolean> startsHybridWriterMove() {
         return hasEd25519Home().thenCompose(ed25519 -> {
             if (! ed25519)
                 return Futures.of(false);
-            return authoriser.homeAcceptsAuthKeys().thenApply(newEnough -> {
-                if (! newEnough)
-                    LOG.info("Not moving " + username + " to hybrid writers, as our home server can't take an SLH-DSA identity's signatures");
-                return newEnough;
+            return WriterData.getWriterData(signer.publicKeyHash, signer.publicKeyHash, network.mutable, network.dhtClient).thenCompose(cwd -> {
+                if (! cwd.props.get().namedOwnedKeys.isEmpty()) {
+                    LOG.info("Not moving " + username + " to hybrid writers, as its identity owns named keys");
+                    return Futures.of(false);
+                }
+                return authoriser.homeAcceptsAuthKeys().thenApply(newEnough -> {
+                    if (! newEnough)
+                        LOG.info("Not moving " + username + " to hybrid writers, as our home server can't take an SLH-DSA identity's signatures");
+                    return newEnough;
+                });
             });
         });
     }
@@ -1559,7 +1566,8 @@ public class UserContext {
                 props.asLink(), toParent, parentKey, nextChunk,
                 new CryptreeNode.ChildrenLinks(Collections.singletonList(new NamedRelativeCapability(new PathElement(props.name), toTarget,
                         Optional.of(props.isDirectory), Optional.of(props.mimeType), Optional.of(props.created)))),
-                oldCap.bat, mirrorBatId(), crypto.random, crypto.hasher);
+                // caps to a node from before BATs have none to read this with
+                old.bats.isEmpty() ? Optional.empty() : oldCap.bat, mirrorBatId(), crypto.random, crypto.hasher);
     }
 
     /** Point the holder of a nested space, in its own space's new writer, at the nested space's new cap */
