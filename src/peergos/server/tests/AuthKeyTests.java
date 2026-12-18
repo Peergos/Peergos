@@ -327,7 +327,7 @@ public class AuthKeyTests {
     public void onlyARefusalTheIdentityGetsPastMarksAPath() {
         RequestAuthoriser authoriser = authoriserFor(signUp());
         Path payments = new Path("payments", keyed -> keyed ?
-                Futures.errored(new IllegalStateException("Quota and payment properties need an identity signature here")) :
+                Futures.errored(new IllegalStateException("Payment properties need an identity signature here")) :
                 Futures.of(true));
         Assert.assertTrue(payments.call(authoriser).join());
         Assert.assertTrue(payments.call(authoriser).join());

@@ -15,6 +15,7 @@ import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.storage.*;
+import peergos.shared.storage.auth.*;
 import peergos.shared.storage.controller.*;
 import peergos.shared.user.*;
 import peergos.shared.util.*;
@@ -273,12 +274,25 @@ public class PaidSignupTests {
         Assert.assertEquals(user.signer.publicKeyHash, again.signer.publicKeyHash);
         Assert.assertEquals(2 * PLAN, (long) again.getQuota().join());
 
+        // quota takes an auth key, so costs no identity signature
+        PublicKeyHash owner = user.signer.publicKeyHash;
+        AuthKey key = AuthKey.random(crypto.random, System.currentTimeMillis() + 3600_000L);
+        byte[] registration = key.register(owner, paid.coreNode.getHomeServer(username).join().get(), user.signer.secret).join();
+        Assert.assertTrue(paid.account.registerAuthKey(username, registration).join());
+        byte[] keyed = key.sign(owner, SpaceUsage.QUOTA_PATH, crypto.hasher).join();
+        Assert.assertEquals(2 * PLAN, (long) paid.spaceUsage.getQuota(owner, keyed).join());
+        AuthKey unregistered = AuthKey.random(crypto.random, System.currentTimeMillis() + 3600_000L);
+        byte[] unknown = unregistered.sign(owner, SpaceUsage.QUOTA_PATH, crypto.hasher).join();
+        try {
+            paid.spaceUsage.getQuota(owner, unknown).join();
+            Assert.fail("Took an unregistered auth key");
+        } catch (CompletionException expected) {}
+
         String transport = slh ? " body" : " url";
         List<String> calls = new ArrayList<>(payments.signed);
         Assert.assertFalse(calls.isEmpty());
         Assert.assertTrue(calls.toString(), calls.stream().allMatch(c -> c.endsWith(transport)));
         Assert.assertTrue(calls.toString(), calls.stream().anyMatch(c -> c.contains(HttpQuotaAdmin.REQUEST_QUOTA)));
-        Assert.assertTrue(calls.toString(), calls.stream().anyMatch(c -> c.contains(HttpQuotaAdmin.QUOTA_PUBLIC)));
         Assert.assertTrue(calls.toString(), calls.stream().anyMatch(c -> c.contains(HttpQuotaAdmin.PAYMENT_PROPERTIES)));
     }
 
