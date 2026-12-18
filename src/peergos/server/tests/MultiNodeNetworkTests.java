@@ -652,6 +652,11 @@ public class MultiNodeNetworkTests {
         long before = mirroredBlockCount(iNode2, username);
         Assert.assertTrue("mirror holds the user's blocks", before > 0);
 
+        // as a gc on the mirror leaves if it runs before the user's first pointer arrives, which its first one can
+        Path snapshot = argsToCleanUp.get(iNode2).getPeergosDir().resolve("pointer-snapshots").resolve(username + ".cbor");
+        Files.createDirectories(snapshot.getParent());
+        Files.write(snapshot, new CborObject.CborList(Collections.emptyList()).serialize());
+
         user.deleteAccount(password, UserTests::noMfa).join();
         awaitMirrorCaughtUp(iNode2, iNode1, owner);
         expireTransactions(argsToCleanUp.get(iNode2), owner);
