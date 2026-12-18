@@ -224,7 +224,7 @@ public class CoreNodeHandler implements HttpHandler
         String username = CoreNodeUtils.deserializeString(din);
         byte[] raw = Serialize.deserializeByteArray(din, 100);
         BatWithId mirrorBat = BatWithId.fromCbor(CborObject.fromByteArray(raw));
-        byte[] auth = Serialize.deserializeByteArray(din, 4096);
+        byte[] auth = Serialize.deserializeByteArray(din, 4096 + PublicSigningKey.MAX_SIGNATURE_BYTES);
         ProofOfWork proof = ProofOfWork.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, 100)));
         boolean res = coreNode.startMirror(username, mirrorBat, auth, proof).get();
         dout.writeBoolean(res);
@@ -233,7 +233,7 @@ public class CoreNodeHandler implements HttpHandler
     void startPaidMirror(DataInputStream din, DataOutputStream dout, HttpExchange exchange) throws Exception
     {
         String username = CoreNodeUtils.deserializeString(din);
-        byte[] auth = Serialize.deserializeByteArray(din, 4096);
+        byte[] auth = Serialize.deserializeByteArray(din, 4096 + PublicSigningKey.MAX_SIGNATURE_BYTES);
         ProofOfWork proof = ProofOfWork.fromCbor(CborObject.fromByteArray(Serialize.deserializeByteArray(din, 100)));
         Either<PaymentProperties, RequiredDifficulty> res = coreNode.startPaidMirror(username, auth, proof).get();
         dout.writeBoolean(res.isA());
@@ -279,7 +279,7 @@ public class CoreNodeHandler implements HttpHandler
     void migrateUser(DataInputStream din, DataOutputStream dout) throws Exception
     {
         String username = CoreNodeUtils.deserializeString(din);
-        byte[] raw = Serialize.deserializeByteArray(din, 4096);
+        byte[] raw = Serialize.deserializeByteArray(din, 2 * UserPublicKeyLink.MAX_SIZE);
         List<UserPublicKeyLink> newChain = ((CborObject.CborList)CborObject.fromByteArray(raw)).map(UserPublicKeyLink::fromCbor);
         Multihash currentStorageId = Cid.cast(Serialize.deserializeByteArray(din, 128));
         boolean hasBat = din.readBoolean();
