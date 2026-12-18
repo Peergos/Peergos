@@ -31,6 +31,7 @@ public class HttpQuotaAdmin implements QuotaAdmin {
     public static final String QUOTA_PRIVATE_REMOVE = "quota-remove";
     public static final String QUOTA_PRIVATE_TIME = "quota-by-name-time";
     public static final String PAYMENT_PROPERTIES = "payment-properties";
+    public static final String PAYMENT_PROPERTIES_PRIVATE = "payment-properties-by-name";
     public static final String QUOTA_PUBLIC = "quota";
     public static final String REQUEST_QUOTA = "request";
 
@@ -75,6 +76,13 @@ public class HttpQuotaAdmin implements QuotaAdmin {
     public long getQuota(String username) {
         return poster.get(QUOTA_URL + QUOTA_PRIVATE + "?username=" + enc(username))
                 .thenApply(res -> ((CborObject.CborLong)CborObject.fromByteArray(res)).value).join();
+    }
+
+    @Override
+    public PaymentProperties getPaymentProperties(String username, boolean newClientSecret) {
+        return poster.get(QUOTA_URL + PAYMENT_PROPERTIES_PRIVATE + "?username=" + enc(username)
+                        + "&new-client-secret=" + newClientSecret)
+                .thenApply(res -> PaymentProperties.fromCbor(CborObject.fromByteArray(res))).join();
     }
 
     @Override
@@ -178,10 +186,4 @@ public class HttpQuotaAdmin implements QuotaAdmin {
 
     @Override
     public void removeSpaceRequest(String username, byte[] unsigned) {}
-
-
-    @Override
-    public boolean acceptsAuthKeys() {
-        return false;
-    }
 }

@@ -123,6 +123,7 @@ public class PaidSignupTests {
                         TimeLimited.isAllowedTime(signature(ex, params, "auth"), 120, dht, owner);
                         yield properties(param.apply("username"));
                     }
+                    case HttpQuotaAdmin.PAYMENT_PROPERTIES_PRIVATE -> properties(param.apply("username"));
                     case HttpQuotaAdmin.QUOTA_PUBLIC -> {
                         PublicKeyHash owner = PublicKeyHash.fromString(param.apply("owner"));
                         TimeLimited.isAllowedTime(signature(ex, params, "auth"), 120, dht, owner);
@@ -274,26 +275,32 @@ public class PaidSignupTests {
         Assert.assertEquals(user.signer.publicKeyHash, again.signer.publicKeyHash);
         Assert.assertEquals(2 * PLAN, (long) again.getQuota().join());
 
-        // quota takes an auth key, so costs no identity signature
+        // quota and payment properties take an auth key, so cost no identity signature
         PublicKeyHash owner = user.signer.publicKeyHash;
         AuthKey key = AuthKey.random(crypto.random, System.currentTimeMillis() + 3600_000L);
         byte[] registration = key.register(owner, paid.coreNode.getHomeServer(username).join().get(), user.signer.secret).join();
         Assert.assertTrue(paid.account.registerAuthKey(username, registration).join());
         byte[] keyed = key.sign(owner, SpaceUsage.QUOTA_PATH, crypto.hasher).join();
         Assert.assertEquals(2 * PLAN, (long) paid.spaceUsage.getQuota(owner, keyed).join());
+        byte[] keyedProps = key.sign(owner, SpaceUsage.PAYMENT_PROPERTIES_PATH, crypto.hasher).join();
+        Assert.assertEquals(2 * PLAN, paid.spaceUsage.getPaymentProperties(owner, true, keyedProps).join().desiredQuota);
         AuthKey unregistered = AuthKey.random(crypto.random, System.currentTimeMillis() + 3600_000L);
         byte[] unknown = unregistered.sign(owner, SpaceUsage.QUOTA_PATH, crypto.hasher).join();
         try {
             paid.spaceUsage.getQuota(owner, unknown).join();
             Assert.fail("Took an unregistered auth key");
         } catch (CompletionException expected) {}
+        byte[] unknownProps = unregistered.sign(owner, SpaceUsage.PAYMENT_PROPERTIES_PATH, crypto.hasher).join();
+        try {
+            paid.spaceUsage.getPaymentProperties(owner, true, unknownProps).join();
+            Assert.fail("Took an unregistered auth key");
+        } catch (CompletionException expected) {}
 
         String transport = slh ? " body" : " url";
         List<String> calls = new ArrayList<>(payments.signed);
         Assert.assertFalse(calls.isEmpty());
-        Assert.assertTrue(calls.toString(), calls.stream().allMatch(c -> c.endsWith(transport)));
-        Assert.assertTrue(calls.toString(), calls.stream().anyMatch(c -> c.contains(HttpQuotaAdmin.REQUEST_QUOTA)));
-        Assert.assertTrue(calls.toString(), calls.stream().anyMatch(c -> c.contains(HttpQuotaAdmin.PAYMENT_PROPERTIES)));
+        Assert.assertTrue(calls.toString(), calls.stream()
+                .allMatch(c -> c.equals("/" + HttpQuotaAdmin.QUOTA_URL + HttpQuotaAdmin.REQUEST_QUOTA + transport)));
     }
 
     @Test

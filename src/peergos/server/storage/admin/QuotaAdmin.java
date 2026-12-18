@@ -43,13 +43,6 @@ public interface QuotaAdmin extends QuotaControl {
 
     default void setPki(CoreNode core) {}
 
-    /** False where quota and payment properties are checked again by a payment server, which needs the identity's
-     *  own signature rather than an auth key
-     */
-    default boolean acceptsAuthKeys() {
-        return true;
-    }
-
     /** How to check the time-limited auth of quota and payment property reads, where they are checked here */
     default void setTimeLimitedAuth(TimeLimitedAuth auth) {}
 
@@ -91,6 +84,9 @@ public interface QuotaAdmin extends QuotaControl {
     }
 
     long getQuota(String username);
+
+    /** For a caller that has checked the request is from username */
+    PaymentProperties getPaymentProperties(String username, boolean newClientSecret);
 
     void removeQuota(String username);
 
