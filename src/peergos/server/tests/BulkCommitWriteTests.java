@@ -138,7 +138,7 @@ public class BulkCommitWriteTests {
         PublicKeyHash owner = user.signer.publicKeyHash;
         byte[] block = new CborObject.CborLong(4).serialize();
         // a signature over the wrong list
-        byte[] wrong = user.signer.secret.signMessage(crypto.hasher.sha256(randomBytes(32)).join(), SigningDomain.BLOCK_WRITE_AUTH).join();
+        byte[] wrong = user.signer.secret.signMessage(crypto.hasher.sha256(randomBytes(32)).join(), SigningDomain.BLOCK_LIST).join();
 
         BulkCommit commit = new BulkCommit(Optional.of(new TransactionId("1")), Arrays.asList(
                 new WriterCommit(user.signer.publicKeyHash, Arrays.asList(block), Collections.emptyList(),
@@ -155,7 +155,7 @@ public class BulkCommitWriteTests {
         Optional<Long> next = PointerUpdate.increment(service.mutable
                 .getPointerTarget(owner, user.signer.publicKeyHash, service.storage).join().sequence);
         byte[] sig = WriterCommit.blockListPayload(Arrays.asList(hash), next, crypto.hasher)
-                .thenCompose(payload -> user.signer.secret.signMessage(payload, SigningDomain.BLOCK_WRITE_AUTH)).join();
+                .thenCompose(payload -> user.signer.secret.signMessage(payload, SigningDomain.BLOCK_LIST)).join();
 
         TransactionId tid = service.storage.startTransaction(owner).join();
         BulkCommit commit = new BulkCommit(Optional.of(tid), Arrays.asList(
@@ -180,7 +180,7 @@ public class BulkCommitWriteTests {
         PointerUpdate before = service.mutable.getPointerTarget(owner, owner, service.storage).join();
         byte[] sig = WriterCommit.blockListPayload(Arrays.asList(childHash),
                         PointerUpdate.increment(before.sequence), crypto.hasher)
-                .thenCompose(payload -> user.signer.secret.signMessage(payload, SigningDomain.BLOCK_WRITE_AUTH)).join();
+                .thenCompose(payload -> user.signer.secret.signMessage(payload, SigningDomain.BLOCK_LIST)).join();
         TransactionId tid = service.storage.startTransaction(owner).join();
         service.storage.bulkCommit(owner, new BulkCommit(Optional.of(tid), Arrays.asList(
                 new WriterCommit(owner, Arrays.asList(child), Collections.emptyList(),

@@ -1,6 +1,6 @@
 package peergos.server.tests;
 
-import peergos.shared.crypto.asymmetric.SigningDomain;
+import peergos.shared.crypto.asymmetric.*;
 
 import org.junit.*;
 import peergos.server.*;
@@ -645,6 +645,17 @@ public class WriterQuotaTests {
         }), net.dhtClient).join();
     }
 
+    /** As linkUnder, for another user's key. A hybrid key isn't inlined in its hash, so the sharee stores it first */
+    private void linkOwnersKeyUnder(UserContext sharee, FileWrapper shared, SigningPrivateKeyAndPublicHash parent) {
+        NetworkAccess net = network.clear();
+        PublicKeyHash shareeKey = sharee.signer.publicKeyHash;
+        SigningPrivateKeyAndPublicHash key = shared.signingPair();
+        PublicSigningKey publicKey = net.dhtClient.getSigningKey(shared.owner(), key.publicKeyHash).join().get();
+        IpfsTransaction.call(shareeKey, tid -> net.dhtClient.putSigningKey(shareeKey, parent, publicKey, crypto.hasher, tid),
+                net.dhtClient).join();
+        linkUnder(sharee, key, parent);
+    }
+
     @Test
     public void aShareeCantKeepARevokedKeyByNamingItUnderTheirOwnWriter() {
         UserContext owner = signUp();
@@ -652,7 +663,7 @@ public class WriterQuotaTests {
         PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(sharee));
         Path dir = sharedDir(owner, "team", sharee);
         FileWrapper shared = sharee.getByPath(dir).join().get();
-        linkUnder(sharee, shared.signingPair(), sharee.signer);
+        linkOwnersKeyUnder(sharee, shared, sharee.signer);
         awaitUsageUpdate();
 
         owner.unShareWriteAccessWith(dir, Set.of(sharee.username)).join();
@@ -669,7 +680,7 @@ public class WriterQuotaTests {
         PeergosNetworkUtils.friendBetweenGroups(List.of(sharee), List.of(third));
         Path dir = sharedDir(owner, "team", sharee);
         Path mine = sharedDir(sharee, "mine", third);
-        linkUnder(sharee, sharee.getByPath(dir).join().get().signingPair(), sharee.getByPath(mine).join().get().signingPair());
+        linkOwnersKeyUnder(sharee, sharee.getByPath(dir).join().get(), sharee.getByPath(mine).join().get().signingPair());
         awaitUsageUpdate();
 
         sharee.setWriteShareQuota(mine, Optional.of(1L)).join();
@@ -1360,7 +1371,7 @@ public class WriterQuotaTests {
         PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(sharee));
         Path dir = sharedDir(owner, "team", sharee);
         FileWrapper shared = sharee.getByPath(dir).join().get();
-        linkUnder(sharee, shared.signingPair(), sharee.signer);
+        linkOwnersKeyUnder(sharee, shared, sharee.signer);
         awaitUsageUpdate();
         // the edge an older version recorded for that
         usageStore().addOwnedKey(sharee.signer.publicKeyHash, shared.signingPair().publicKeyHash);
@@ -1383,7 +1394,7 @@ public class WriterQuotaTests {
         // the sharee names the owner's key under a writing space of their own, then drops that space
         Path mine = sharedDir(sharee, "mine", third);
         FileWrapper team = sharee.getByPath(dir).join().get();
-        linkUnder(sharee, team.signingPair(), sharee.getByPath(mine).join().get().signingPair());
+        linkOwnersKeyUnder(sharee, team, sharee.getByPath(mine).join().get().signingPair());
         awaitUsageUpdate();
         long counted = owner.getSpaceUsage(false).join();
         sharee.unShareWriteAccessWith(mine, Set.of(third.username)).join();
