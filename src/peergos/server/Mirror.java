@@ -140,13 +140,13 @@ public class Mirror {
                         }
                         usage.addUserIfAbsent(username);
                         usage.addWriter(username, owner);
+                        removeUnownedWriters(username, owner, snapshot.pointerState.keySet(), usage);
                         for (Map.Entry<PublicKeyHash, byte[]> pointer : snapshot.pointerState.entrySet()) {
                             PublicKeyHash writer = pointer.getKey();
                             byte[] value = pointer.getValue();
                             usage.addWriter(username, writer);
                             mirrorMerkleTree(username, owner, writer, List.of(nodeId), value, Optional.of(instanceBat), storage, targetPointers, transactions, usage, hasher);
                         }
-                        removeUnownedWriters(username, owner, snapshot.pointerState.keySet(), usage);
                         userCount++;
                     } catch (Exception e) {
                         if (e.getCause() instanceof UnknownHostException) {
@@ -208,13 +208,13 @@ public class Mirror {
         List<Multihash> storageProviders = core.getStorageProviders(owner);
         Set<PublicKeyHash> ownedKeys = DeletableContentAddressedStorage.getOwnedKeysRecursive(owner, owner, p2pPointers,
                 (h, s) -> DeletableContentAddressedStorage.getWriterData(storageProviders, owner, h, s, true, ourId, hasher, storage), storage, hasher).join();
+        removeUnownedWriters(username, owner, ownedKeys, usage);
         for (PublicKeyHash ownedKey : ownedKeys) {
             Optional<byte[]> version = mirrorMutableSubspace(username, owner, ownedKey, storageProviders, mirrorBat, p2pPointers, storage,
                     targetPointers, transactions, usage, hasher);
             if (version.isPresent())
                 versions.put(ownedKey, version.get());
         }
-        removeUnownedWriters(username, owner, ownedKeys, usage);
         if (loginAuth.isPresent()) {
             SigningKeyPair login = loginAuth.get();
             Either<UserStaticData, MultiFactorAuthRequest> loginData = p2pAccount.getLoginData(username, login.publicSigningKey,
@@ -236,6 +236,9 @@ public class Mirror {
 
     /** A writer the user has dropped is otherwise kept forever, and gc keeps walking its pointer into a tree
      *  the source has already collected.
+     *
+     *  Call this before mirroring the pointers: until those move, gc still finds the writer through the old tree. A gc
+     *  between the two the other way round keeps the writer's blocks, and then skips the user as unchanged from then on.
      */
     public static void removeUnownedWriters(String username,
                                             PublicKeyHash owner,

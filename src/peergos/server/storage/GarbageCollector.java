@@ -487,7 +487,9 @@ public class GarbageCollector {
                                         .map(m -> Map.entry(w, m))).stream())
                         .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
                 PointerSnapshot initialUsageRoots = new PointerSnapshot(allPointers);
-                if (loaded.equals(initialUsageRoots)) {
+                // no roots doesn't mean unchanged: a user with none yet, or whose blocks were still pending, looks the same
+                // once their account is deleted, with blocks to collect
+                if (! loaded.roots.isEmpty() && loaded.equals(initialUsageRoots)) {
                     return;
                 }
             } catch (IOException e) {
