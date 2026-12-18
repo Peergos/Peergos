@@ -636,24 +636,28 @@ public class WriterQuotaTests {
 
     /** The sharee names a key they hold as owned by one of their own writers, with a proof the key signs */
     private void linkUnder(UserContext sharee, SigningPrivateKeyAndPublicHash key, SigningPrivateKeyAndPublicHash parent) {
+        linkUnder(sharee, key, Optional.empty(), parent);
+    }
+
+    /** @param toStore the key's public key, if the sharee's space needs its block: a hybrid key isn't inlined in its hash */
+    private void linkUnder(UserContext sharee,
+                           SigningPrivateKeyAndPublicHash key,
+                           Optional<PublicSigningKey> toStore,
+                           SigningPrivateKeyAndPublicHash parent) {
         NetworkAccess net = network.clear();
         PublicKeyHash shareeKey = sharee.signer.publicKeyHash;
         OwnerProof proof = OwnerProof.build(key, parent.publicKeyHash).join();
-        IpfsTransaction.call(shareeKey, tid -> net.synchronizer.applyComplexUpdate(shareeKey, parent, (s, committer) -> {
-            CommittedWriterData current = s.get(parent);
-            return current.props.get().addOwnedKeyAndCommit(shareeKey, parent, proof, current.hash, current.sequence, net, committer, tid);
-        }), net.dhtClient).join();
+        IpfsTransaction.call(shareeKey, tid -> net.synchronizer.applyComplexUpdate(shareeKey, parent, (s, committer) ->
+                toStore.map(k -> net.dhtClient.putSigningKey(shareeKey, parent, k, crypto.hasher, tid))
+                        .orElse(Futures.of(key.publicKeyHash)).thenCompose(x -> {
+                    CommittedWriterData current = s.get(parent);
+                    return current.props.get().addOwnedKeyAndCommit(shareeKey, parent, proof, current.hash, current.sequence, net, committer, tid);
+                })), net.dhtClient).join();
     }
 
-    /** As linkUnder, for another user's key. A hybrid key isn't inlined in its hash, so the sharee stores it first */
     private void linkOwnersKeyUnder(UserContext sharee, FileWrapper shared, SigningPrivateKeyAndPublicHash parent) {
-        NetworkAccess net = network.clear();
-        PublicKeyHash shareeKey = sharee.signer.publicKeyHash;
         SigningPrivateKeyAndPublicHash key = shared.signingPair();
-        PublicSigningKey publicKey = net.dhtClient.getSigningKey(shared.owner(), key.publicKeyHash).join().get();
-        IpfsTransaction.call(shareeKey, tid -> net.dhtClient.putSigningKey(shareeKey, parent, publicKey, crypto.hasher, tid),
-                net.dhtClient).join();
-        linkUnder(sharee, key, parent);
+        linkUnder(sharee, key, network.dhtClient.getSigningKey(shared.owner(), key.publicKeyHash).join(), parent);
     }
 
     @Test

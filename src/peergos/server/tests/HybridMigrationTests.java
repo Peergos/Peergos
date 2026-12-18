@@ -383,6 +383,97 @@ public class HybridMigrationTests {
         old.assertMigrated();
     }
 
+    /** A home from before BATs has none, and neither do the caps to it, so the link left in its place mustn't need one */
+    @Test
+    public void aHomeWithoutABatMovesToAHybridWriter() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String username = generateUsername(random), password = "password";
+        UserContext made = login(username, password);
+        Path home = PathUtil.get(username);
+        byte[] data = upload(made, home, "old.bin", 1000);
+        WritableAbsoluteCapability cap = made.getUserRoot().join().writableFilePointer();
+        WritableAbsoluteCapability withoutBat = cap.withMapKey(cap.getMapKey(), Optional.empty());
+        removeBats(made, made.getUserRoot().join());
+        replaceHomeCap(username, password, withoutBat);
+
+        UserContext old = login(username, password);
+        Assert.assertTrue(old.getUserRoot().join().writableFilePointer().bat.isEmpty());
+        Assert.assertTrue("the account has a mirror BAT", old.mirrorBatId().isPresent());
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        Assert.assertTrue(old.switchHomeToHybridWriter(x -> {}).join());
+        // a fresh login, part way through the move, reads the link with the old cap
+        for (int i = 0; i < 2; i++) {
+            UserContext moved = login(username, password);
+            assertHybrid(moved, moved.getUserRoot().join().writer());
+            Assert.assertArrayEquals(data, read(moved, home.resolve("old.bin")));
+        }
+        FileWrapper viaOldCap = network.clear().getFile(withoutBat, username).join().get();
+        Assert.assertTrue(viaOldCap.isLink());
+    }
+
+    /** A friend from before BATs holds an entry point without one to their sharing folder, which nothing re-sends */
+    @Test
+    public void aFriendsCapWithoutABatSurvivesTheMove() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String username = generateUsername(random), password = "password";
+        UserContext owner = login(username, password);
+        UserContext friend = login(generateUsername(random), password);
+        friendBetweenGroups(Arrays.asList(owner), Arrays.asList(friend));
+        owner = login(username, password);
+        FileWrapper sharing = owner.getByPath(PathUtil.get(username, "shared", friend.username)).join().get();
+        AbsoluteCapability cap = sharing.writableFilePointer().readOnly();
+        AbsoluteCapability withoutBat = cap.withMapKey(cap.getMapKey(), Optional.empty());
+        removeBats(owner, sharing);
+        Assert.assertTrue(network.clear().getFile(withoutBat, username).join().isPresent());
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        UserContext moved = login(username, password);
+        assertHybrid(moved, moved.getUserRoot().join().writer());
+        Assert.assertTrue(network.clear().getFile(withoutBat, username).join().get().isLink());
+    }
+
+    /** The peergos user, whose identity owns the pki key, isn't migrated by a login */
+    @Test
+    public void anIdentityWithANamedKeyKeepsItsHome() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        String username = generateUsername(random), password = "password";
+        UserContext made = login(username, password);
+        SigningKeyPair pki = SigningKeyPair.random(crypto.random, crypto.signer);
+        made.addNamedOwnedKeyAndCommit("pki", new SigningPrivateKeyAndPublicHash(
+                ContentAddressedStorage.hashKey(pki.publicSigningKey), pki.secretSigningKey)).join();
+        PublicKeyHash home = made.getUserRoot().join().writer();
+
+        SigningKeyPair.HYBRID_WRITERS = true;
+        UserContext again = login(username, password);
+        Assert.assertEquals(home, again.getUserRoot().join().writer());
+        Assert.assertFalse(again.isMovingToHybridWriters().join());
+    }
+
+    private static void removeBats(UserContext context, FileWrapper dir) {
+        CborObject.CborMap node = (CborObject.CborMap) dir.getPointer().fileAccess.toCbor();
+        node.put("bats", new CborObject.CborList(Collections.emptyList()));
+        WritableAbsoluteCapability cap = dir.writableFilePointer();
+        PublicKeyHash owner = context.signer.publicKeyHash;
+        context.network.synchronizer.applyComplexUpdate(owner, dir.signingPair(), (s, c) -> {
+            Cid current = (Cid) dir.getPointer().fileAccess.committedHash().get();
+            CryptreeNode without = CryptreeNode.fromCbor(node, cap.rBaseKey, current);
+            return IpfsTransaction.call(owner, tid -> context.network.uploadChunk(s, c, without, owner, cap.getMapKey(), dir.signingPair(), tid),
+                    context.network.dhtClient);
+        }).join();
+    }
+
+    private static void replaceHomeCap(String username, String password, WritableAbsoluteCapability cap) {
+        UserContext context = login(username, password);
+        Pair<SymmetricKey, UserStaticData> login = stayLoggedIn(username, password);
+        UserStaticData.EntryPoints entries = login.right.getData(login.left)
+                .replaceEntryPoint(e -> e.ownerName.equals(username) && Arrays.equals(e.pointer.getMapKey(), cap.getMapKey()), new EntryPoint(cap, username));
+        SecretGenerationAlgorithm alg = context.getKeyGenAlgorithm().join();
+        PublicSigningKey loginPub = UserUtil.generateUser(username, password, crypto, alg).join().getUser().publicSigningKey;
+        Assert.assertTrue(context.network.account.setLoginData(new LoginData(username, new UserStaticData(entries, login.left), loginPub,
+                Optional.empty()), context.signer, false).join());
+    }
+
     /** A login that stops once the home has moved leaves the account working through the old home's link, and the
      *  next login finishes
      */
