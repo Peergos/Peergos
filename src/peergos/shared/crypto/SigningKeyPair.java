@@ -91,7 +91,7 @@ public class SigningKeyPair implements Cborable
     }
 
     /** Whether new non-identity writers get composite Ed25519 + ML-DSA keys. */
-    public static boolean HYBRID_WRITERS = false;
+    public static boolean HYBRID_WRITERS = true;
 
     /** For the browser, which can't reach a static field */
     @JsMethod
@@ -106,7 +106,7 @@ public class SigningKeyPair implements Cborable
     }
 
     /** Whether new accounts get SLH-DSA identities, rather than Ed25519 */
-    public static boolean SLHDSA_IDENTITIES = false;
+    public static boolean SLHDSA_IDENTITIES = true;
 
     /** For the browser, which can't reach a static field */
     @JsMethod
