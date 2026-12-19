@@ -98,6 +98,8 @@ public interface QuotaAdmin extends QuotaControl {
 
     void approveSpaceRequest(PublicKeyHash adminIdentity, Multihash instanceIdentity, byte[] signedRequest);
 
+    void rejectSpaceRequest(PublicKeyHash adminIdentity, Multihash instanceIdentity, byte[] signedRejection);
+
     void removeSpaceRequest(String username, byte[] unsigned);
 
     static QuotaControl.SpaceRequest parseQuotaRequest(PublicKeyHash owner, byte[] signedRequest, ContentAddressedStorage dht) {

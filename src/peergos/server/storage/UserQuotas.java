@@ -140,6 +140,16 @@ public class UserQuotas implements QuotaAdmin {
     }
 
     @Override
+    public void rejectSpaceRequest(PublicKeyHash adminIdentity, Multihash instanceIdentity, byte[] signedRejection) {
+        PublicSigningKey admin = dht.getSigningKey(adminIdentity, adminIdentity).join()
+                .orElseThrow(() -> new IllegalStateException("Couldn't retrieve admin key!"));
+        byte[] raw = admin.unsignMessage(signedRejection, SigningDomain.SPACE_REQUEST_REJECTION).join();
+        QuotaControl.LabelledSignedSpaceRequest rejected = QuotaControl.LabelledSignedSpaceRequest
+                .fromRejection(CborObject.fromByteArray(raw));
+        removeSpaceRequest(rejected.username, rejected.signedRequest);
+    }
+
+    @Override
     public void removeSpaceRequest(String username, byte[] unsigned) {
         spaceRequests.removeSpaceRequest(username, unsigned);
     }

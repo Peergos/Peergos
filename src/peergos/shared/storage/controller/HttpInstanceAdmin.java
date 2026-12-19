@@ -16,6 +16,7 @@ public class HttpInstanceAdmin implements InstanceAdmin {
     public static final String VERSION = "version";
     public static final String PENDING = "pending";
     public static final String APPROVE = "approve";
+    public static final String REJECT = "reject";
     public static final String SIGNUPS = "signups";
     public static final String WAIT_LIST = "waitlist";
     public static final String TOKENS = "tokens";
@@ -52,6 +53,14 @@ public class HttpInstanceAdmin implements InstanceAdmin {
         return AuthTransport.send(poster, Constants.ADMIN_URL + APPROVE
                 + "?admin=" + encode(adminIdentity.toString())
                 + "&instance=" + encode(instanceIdentity.toString()), "req", signedRequest)
+                .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> rejectSpaceRequest(PublicKeyHash adminIdentity, Multihash instanceIdentity, byte[] signedRejection) {
+        return AuthTransport.send(poster, Constants.ADMIN_URL + REJECT
+                + "?admin=" + encode(adminIdentity.toString())
+                + "&instance=" + encode(instanceIdentity.toString()), "req", signedRejection)
                 .thenApply(res -> ((CborObject.CborBoolean)CborObject.fromByteArray(res)).value);
     }
 

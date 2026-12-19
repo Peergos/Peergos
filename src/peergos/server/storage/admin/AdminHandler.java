@@ -59,8 +59,16 @@ public class AdminHandler implements HttpHandler {
                 case HttpInstanceAdmin.APPROVE: {
                     PublicKeyHash admin = PublicKeyHash.fromString(params.get("admin").get(0));
                     Multihash instance = Cid.decode(params.get("instance").get(0));
-                    byte[] signedReq = HttpUtil.signature(exchange, params, "req");
+                    byte[] signedReq = HttpUtil.signature(exchange, params, "req", 2);
                     boolean result = target.approveSpaceRequest(admin, instance, signedReq).join();
+                    reply = new CborObject.CborBoolean(result);
+                    break;
+                }
+                case HttpInstanceAdmin.REJECT: {
+                    PublicKeyHash admin = PublicKeyHash.fromString(params.get("admin").get(0));
+                    Multihash instance = Cid.decode(params.get("instance").get(0));
+                    byte[] signedRejection = HttpUtil.signature(exchange, params, "req", 2);
+                    boolean result = target.rejectSpaceRequest(admin, instance, signedRejection).join();
                     reply = new CborObject.CborBoolean(result);
                     break;
                 }

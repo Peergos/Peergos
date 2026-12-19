@@ -3220,11 +3220,10 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<Boolean> rejectSpaceRequest(DecodedSpaceRequest req) {
-        throw new IllegalStateException("Unimplemented!");
-//        byte[] adminSignedRequest = signer.secret.signMessage(req.source.serialize());
-//        return network.dhtClient.id()
-//                .thenCompose(instanceId -> network.instanceAdmin
-//                        .rejectSpaceRequest(signer.publicKeyHash, instanceId, adminSignedRequest));
+        return signer.secret.signMessage(req.source.toRejection().serialize(), SigningDomain.SPACE_REQUEST_REJECTION)
+                .thenCompose(signedRejection -> network.dhtClient.id()
+                        .thenCompose(instanceId -> network.instanceAdmin
+                                .rejectSpaceRequest(signer.publicKeyHash, instanceId, signedRejection)));
     }
 
     @JsMethod

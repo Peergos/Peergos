@@ -54,6 +54,18 @@ public interface QuotaControl {
             byte[] req = map.getByteArray("r");
             return new LabelledSignedSpaceRequest(username, req);
         }
+
+        /** What an admin signs to reject this. An approval signs this request itself, and Ed25519 keys ignore the
+         *  signing domain, so the two have to differ or a rejection could be replayed as an approval. */
+        public CborObject toRejection() {
+            Map<String, Cborable> props = new TreeMap<>();
+            props.put("reject", this);
+            return CborObject.CborMap.build(props);
+        }
+
+        public static LabelledSignedSpaceRequest fromRejection(Cborable cbor) {
+            return ((CborObject.CborMap) cbor).get("reject", LabelledSignedSpaceRequest::fromCbor);
+        }
     }
 
     class SpaceRequest implements Cborable {

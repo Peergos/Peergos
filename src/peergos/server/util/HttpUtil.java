@@ -29,10 +29,15 @@ public class HttpUtil {
 
     /** A request's signature: in the url, or in the body if it was too big for that (see AuthTransport) */
     public static byte[] signature(HttpExchange exchange, Map<String, List<String>> params, String param) throws IOException {
+        return signature(exchange, params, param, 1);
+    }
+
+    /** @param signatures how many are nested in it, e.g. an admin's over a request its user has signed */
+    public static byte[] signature(HttpExchange exchange, Map<String, List<String>> params, String param, int signatures) throws IOException {
         List<String> inUrl = params.get(param);
         if (inUrl != null)
             return ArrayOps.hexToBytes(inUrl.get(inUrl.size() - 1));
-        return Serialize.readFully(exchange.getRequestBody(), 4096 + PublicSigningKey.MAX_SIGNATURE_BYTES);
+        return Serialize.readFully(exchange.getRequestBody(), 4096 + signatures * PublicSigningKey.MAX_SIGNATURE_BYTES);
     }
 
     /** Parse a url query string ignoring encoding
