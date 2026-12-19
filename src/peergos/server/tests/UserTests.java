@@ -1142,11 +1142,18 @@ public abstract class UserTests {
         FileWrapper home = context.getUserRoot().join();
         Set<Transaction> open = context.getTransactionService().getOpenTransactions(home.version).join();
         Assert.assertTrue(open.size() > 0);
+        // what it stored counts as free space for the same file in the same place, and for nothing else
+        String path = "/" + username + "/" + subdir + "/" + filename;
+        long stored = context.getStoredOfInterruptedUploads(new String[] {path}, new double[] {size}).join();
+        Assert.assertTrue("stored " + stored, stored > 0 && stored <= size / 2);
+        Assert.assertEquals(0L, (long) context.getStoredOfInterruptedUploads(new String[] {path}, new double[] {size + 1}).join());
+        Assert.assertEquals(0L, (long) context.getStoredOfInterruptedUploads(new String[] {path + "2"}, new double[] {size}).join());
         // Now try again, with confirmation from the user to resume upload
         FileWrapper parent = context.getByPath(Paths.get(username, subdir)).join().get();
         parent.uploadFileJS(filename, AsyncReader.build(data), 0, size, false, context.mirrorBatId(),
                 network, crypto, x -> {}, context.getTransactionService(), f -> Futures.of(true)).join();
         checkFileContents(data, context.getByPath(Paths.get(username, subdir, filename)).join().get(), context);
+        Assert.assertEquals(0L, (long) context.getStoredOfInterruptedUploads(new String[] {path}, new double[] {size}).join());
     }
 
     @Test
