@@ -43,6 +43,7 @@ public abstract class StagedFileSystem implements SyncFilesystem {
                           Supplier<Boolean> isCancelled,
                           Consumer<String> progress) throws IOException {
         CopyOp first = ops.get(0);
+        checkWritable(first.target);
         List<Pair<Long, Long>> ranges = ops.stream().map(op -> new Pair<>(op.diffStart, op.diffEnd)).collect(Collectors.toList());
         if (resuming && completingCopy(first.target)) {
             // all of the copy is here, and part of it already in the target, which only finishing makes whole
