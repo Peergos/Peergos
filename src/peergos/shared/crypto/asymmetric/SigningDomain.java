@@ -17,6 +17,7 @@ public enum SigningDomain {
     TIME_LIMITED("time-limited-request"),
     SPACE_REQUEST("space-request"),
     SPACE_REQUEST_APPROVAL("space-request-approval"),
+    SPACE_REQUEST_REJECTION("space-request-rejection"),
     WRITER_QUOTA("writer-quota"),
     SERVER_MESSAGE("server-message"),
     CHAT("chat"),

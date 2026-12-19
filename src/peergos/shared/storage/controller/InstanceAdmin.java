@@ -31,6 +31,10 @@ public interface InstanceAdmin {
                                                    Multihash instanceIdentity,
                                                    byte[] signedRequest);
 
+    CompletableFuture<Boolean> rejectSpaceRequest(PublicKeyHash adminIdentity,
+                                                  Multihash instanceIdentity,
+                                                  byte[] signedRejection);
+
     /** Whether this identity is an admin here. Only its owner may ask, so who the admins are stays
      *  hidden, as it does from getPendingSpaceRequests, which gives anyone else an empty list.
      *

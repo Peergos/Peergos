@@ -185,5 +185,8 @@ public class HttpQuotaAdmin implements QuotaAdmin {
     public void approveSpaceRequest(PublicKeyHash adminIdentity, Multihash instanceIdentity, byte[] signedRequest) {}
 
     @Override
+    public void rejectSpaceRequest(PublicKeyHash adminIdentity, Multihash instanceIdentity, byte[] signedRejection) {}
+
+    @Override
     public void removeSpaceRequest(String username, byte[] unsigned) {}
 }

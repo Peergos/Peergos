@@ -97,6 +97,17 @@ public class Admin implements InstanceAdmin {
     }
 
     @Override
+    public CompletableFuture<Boolean> rejectSpaceRequest(PublicKeyHash adminIdentity,
+                                                         Multihash instanceIdentity,
+                                                         byte[] signedRejection) {
+        String username = CurrentIdentity.require(core, adminIdentity);
+        if (! adminUsernames.contains(username))
+            throw new IllegalStateException("User is not an admin on this instance!");
+        quotas.rejectSpaceRequest(adminIdentity, instanceIdentity, signedRejection);
+        return Futures.of(true);
+    }
+
+    @Override
     public CompletableFuture<Boolean> isAdmin(PublicKeyHash identity, byte[] signedRequest) {
         auth.isAllowed(Constants.ADMIN_URL + HttpInstanceAdmin.IS_ADMIN, signedRequest, 60, ipfs, identity);
         return Futures.of(adminUsernames.contains(CurrentIdentity.require(core, identity)));
