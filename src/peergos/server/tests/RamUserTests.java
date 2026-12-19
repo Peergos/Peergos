@@ -1392,6 +1392,38 @@ public class RamUserTests extends UserTests {
     }
 
     @Test
+    public void cliRemovesAndMovesFiles() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "test01", network.clear(), crypto);
+        for (String name : List.of("a.txt", "b.txt", "c.txt", "d.txt"))
+            context.getUserRoot().join()
+                    .uploadOrReplaceFile(name, AsyncReader.build(new byte[10]), 10, network, crypto, () -> false, x -> {})
+                    .join();
+        context.getUserRoot().join().mkdir("sub", network, false, context.mirrorBatId(), crypto).join();
+
+        // on Windows, a remote path made absolute took the local drive letter, which rm and mv then failed on
+        CLI cli = new CLI(new CLIContext(null, context, "", username));
+        String home = "/" + username;
+        cli.rm(CLI.fromLine("rm " + home + "/a.txt"));
+        cli.mv(CLI.fromLine("mv " + home + "/b.txt b2.txt"));
+        cli.mv(CLI.fromLine("mv " + home + "/b2.txt " + home + "/b3.txt"));
+        cli.mv(CLI.fromLine("mv " + home + "/c.txt " + home + "/sub/c2.txt"));
+        // and so did cd, after which every relative path carried the drive
+        cli.cd(CLI.fromLine("cd sub"));
+        cli.rm(CLI.fromLine("rm c2.txt"));
+        cli.mv(CLI.fromLine("mv ../d.txt " + home + "/sub/d.txt"));
+
+        Assert.assertTrue(context.getByPath(home + "/a.txt").join().isEmpty());
+        Assert.assertTrue(context.getByPath(home + "/b.txt").join().isEmpty());
+        Assert.assertTrue(context.getByPath(home + "/b2.txt").join().isEmpty());
+        Assert.assertTrue(context.getByPath(home + "/b3.txt").join().isPresent());
+        Assert.assertTrue(context.getByPath(home + "/c.txt").join().isEmpty());
+        Assert.assertTrue(context.getByPath(home + "/sub/c2.txt").join().isEmpty());
+        Assert.assertTrue(context.getByPath(home + "/d.txt").join().isEmpty());
+        Assert.assertTrue(context.getByPath(home + "/sub/d.txt").join().isPresent());
+    }
+
+    @Test
     public void browseZipArchive() throws Exception {
         String username = generateUsername();
         UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "test01", network.clear(), crypto);
