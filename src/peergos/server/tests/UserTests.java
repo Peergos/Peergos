@@ -2674,6 +2674,53 @@ public abstract class UserTests {
     }
 
     @Test
+    public void bulkDeleteRemovesSecretLinks() {
+        String username = generateUsername();
+        String password = "test01";
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, password, network.clear(), crypto);
+        Path home = PathUtil.get(username);
+        Path folder = home.resolve("folder");
+        Path own = home.resolve("own");
+        context.getUserRoot().join().mkdir("folder", context.network, false, context.mirrorBatId(), crypto).join();
+        context.getUserRoot().join().mkdir("own", context.network, false, context.mirrorBatId(), crypto).join();
+        // a folder of its own writer, as one shared for writing is
+        context.shareWriteAccessWith(own, Collections.emptySet()).join();
+        context.getByPath(folder).join().get().mkdir("inner", context.network, false, context.mirrorBatId(), crypto).join();
+        byte[] data = randomData(1024);
+        for (Path file : Arrays.asList(folder.resolve("inner").resolve("nested.txt"), home.resolve("loose.txt"), own.resolve("a.txt")))
+            context.getByPath(file.getParent()).join().get().uploadOrReplaceFile(file.getFileName().toString(),
+                    new AsyncReader.ArrayBacked(data), data.length, context.network, crypto, () -> false, l -> {}).join();
+
+        // links to a file, to a folder and to a file inside it, and to a file in the other writer's folder:
+        // each goes with what it points to
+        List<SecretLink> links = Stream.of(home.resolve("loose.txt"), folder, folder.resolve("inner").resolve("nested.txt"), own.resolve("a.txt"))
+                .map(p -> context.createSecretLink(p.toString(), false, Optional.empty(), Optional.empty(), "", false).join()
+                        .toLink(context.signer.publicKeyHash))
+                .collect(Collectors.toList());
+        links.forEach(link -> context.network.getSecretLink(link).join());
+
+        FileWrapper userRoot = context.getUserRoot().join();
+        List<FileWrapper> toDelete = userRoot.getChildren(crypto.hasher, context.network).join().stream()
+                .filter(f -> f.getName().equals("loose.txt") || f.getName().equals("folder"))
+                .collect(Collectors.toList());
+        Assert.assertEquals(2, toDelete.size());
+        FileWrapper.deleteChildren(userRoot, toDelete, home, context).join();
+        FileWrapper ownFolder = context.getByPath(own).join().get();
+        FileWrapper.deleteChildren(ownFolder, Arrays.asList(context.getByPath(own.resolve("a.txt")).join().get()), own, context).join();
+
+        for (SecretLink link : links) {
+            try {
+                context.network.getSecretLink(link).join();
+                Assert.fail("a link to something deleted is still there");
+            } catch (RuntimeException e) {
+                // the ram storage throws synchronously, not inside the future
+                Throwable cause = e instanceof CompletionException ? e.getCause() : e;
+                Assert.assertTrue(cause.getMessage(), cause.getMessage().startsWith(SecretLink.MISSING));
+            }
+        }
+    }
+
+    @Test
     public void internalCopy() {
         String username = generateUsername();
         String password = "test01";
