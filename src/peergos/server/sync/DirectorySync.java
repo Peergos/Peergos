@@ -959,6 +959,12 @@ public class DirectorySync {
                             syncedVersions.removeDir(dirPath);
                         }
                     } else {
+                        try {
+                            localFS.checkWritable(localFS.resolve(dirPath));
+                        } catch (UnrepresentableNameException e) {
+                            LOG.accept("Sync Local: skipped " + dirPath + ": " + e.getMessage());
+                            continue;
+                        }
                         LOG.accept("Sync Local: mkdir " + dirPath + " " + progress);
                         localFS.mkdirs(localFS.resolve(dirPath));
                         syncedVersions.addDir(dirPath);
@@ -1413,7 +1419,8 @@ public class DirectorySync {
     }
 
     /** A file moved into a folder that took its name has to make way for the folder first */
-    private static void move(SyncFilesystem fs, Path from, Path to) {
+    private static void move(SyncFilesystem fs, Path from, Path to) throws IOException {
+        fs.checkWritable(to);
         if (! to.startsWith(from)) {
             fs.moveTo(from, to);
             return;

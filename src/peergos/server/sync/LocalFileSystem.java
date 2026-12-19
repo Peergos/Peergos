@@ -93,11 +93,27 @@ public class LocalFileSystem extends StagedFileSystem {
         return PathUtil.getUntrimmed(p);
     }
 
-    private Path local(Path p) {
+    private Path contained(Path p) {
         Path full = base.resolve(p).normalize();
         if (p.isAbsolute() || ! full.startsWith(base))
             throw new IllegalStateException("Refusing a path outside the sync folder: " + p);
         return full;
+    }
+
+    /** A symlink in the sync folder can lead anywhere, and the names under it can come from someone else */
+    private Path local(Path p) {
+        Path full = contained(p);
+        if (! full.equals(base) && throughSymlink(full.getParent()))
+            throw new IllegalStateException("Refusing a path through a symlink in the sync folder: " + p);
+        return full;
+    }
+
+    /** Whether full, or any folder above it in the sync folder, is a symlink. The sync folder itself may be one. */
+    private boolean throughSymlink(Path full) {
+        for (Path f = full; ! f.equals(base); f = f.getParent())
+            if (Files.isSymbolicLink(f))
+                return true;
+        return false;
     }
 
     private Path local(String p) {
@@ -106,12 +122,20 @@ public class LocalFileSystem extends StagedFileSystem {
 
     @Override
     public boolean exists(Path p) {
-        return local(p).toFile().exists();
+        return contained(p).toFile().exists();
+    }
+
+    @Override
+    public void checkWritable(Path p) throws UnrepresentableNameException {
+        if (throughSymlink(contained(p)))
+            throw new UnrepresentableNameException("there is a symlink at or above it in the sync folder");
     }
 
     @Override
     public void mkdirs(Path p) {
         File f = local(p).toFile();
+        if (throughSymlink(f.toPath()))
+            throw new IllegalStateException("Refusing to use a symlink as a folder: " + p);
         if (f.exists() && f.isDirectory())
             return;
         if (!f.mkdirs() && ! f.exists())
@@ -120,7 +144,10 @@ public class LocalFileSystem extends StagedFileSystem {
 
     @Override
     public boolean canCreate(Path p) {
-        for (Path dir = local(p).getParent(); dir != null && ! dir.equals(base); dir = dir.getParent())
+        Path full = contained(p);
+        if (! full.equals(base) && throughSymlink(full.getParent()))
+            return false;
+        for (Path dir = full.getParent(); dir != null && ! dir.equals(base); dir = dir.getParent())
             if (Files.exists(dir, LinkOption.NOFOLLOW_LINKS))
                 return Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS);
         return true;
@@ -370,7 +397,7 @@ public class LocalFileSystem extends StagedFileSystem {
         byte[] buf = new byte[5*1024*1024];
         directories.forEach(folder -> {
             Path dir = local(folder.path());
-            dir.toFile().mkdirs();
+            mkdirs(folder.path());
             for (FileWrapper.FileUploadProperties file : folder.files) {
                 // written aside and moved into place, as an upload to Peergos is only seen once it is complete
                 Path target = dir.resolve(file.filename);

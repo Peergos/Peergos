@@ -50,6 +50,9 @@ public interface SyncFilesystem {
         return true;
     }
 
+    /** Fails if p is, or is inside, something the scan of this filesystem leaves out, so nothing may be put there */
+    default void checkWritable(Path p) throws UnrepresentableNameException {}
+
     void delete(Path p);
 
     /** Deletes the files in dir that are still as scanned, and returns the names of those that are now gone. Anything
