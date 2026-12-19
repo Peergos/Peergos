@@ -169,6 +169,9 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
     private static final int MIRROR_PARALLELISM = 30;
     private final Semaphore mirrorSemaphore = new Semaphore(MIRROR_PARALLELISM);
     private final Semaphore mirrorTreeSemaphore = new Semaphore(MIRROR_PARALLELISM);
+    private static final int CHAMP_READ_PARALLELISM = 200;
+    private final Semaphore champReadSemaphore = new Semaphore(CHAMP_READ_PARALLELISM);
+    private final ExecutorService champReadPool = Threads.newBlockingPool();
 
     public S3BlockStorage(S3Config config,
                           List<Cid> ids,
@@ -1479,7 +1482,35 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
             throw new IllegalStateException("Reads from Glacier are disabled!");
         if (! hasBlock(owner, root))
             return Futures.errored(new IllegalStateException("Champ root not present locally: " + root + " for owner: " + owner));
-        return getChampLookup(owner, root, caps, committedRoot, hasher);
+        return new ParallelReads().getChampLookup(owner, root, caps, committedRoot, hasher);
+    }
+
+    /** Reads which don't block the caller, so the lookups in a bulk champ get wait for S3 at the same time. Lookups
+     *  waiting for the same block all continue on the thread that read it, so it is the reads that have to be async.
+     */
+    private class ParallelReads extends DelegatingStorage {
+        ParallelReads() {
+            super(S3BlockStorage.this);
+        }
+
+        @Override
+        public ContentAddressedStorage directToOrigin() {
+            return this;
+        }
+
+        @Override
+        public CompletableFuture<Optional<CborObject>> get(PublicKeyHash owner, Cid hash, Optional<BatWithId> bat) {
+            return CompletableFuture.supplyAsync(() -> {
+                if (cborCache.hasBlock(hash))
+                    return S3BlockStorage.this.get(owner, hash, bat).join();
+                champReadSemaphore.acquireUninterruptibly();
+                try {
+                    return S3BlockStorage.this.get(owner, hash, bat).join();
+                } finally {
+                    champReadSemaphore.release();
+                }
+            }, champReadPool);
+        }
     }
 
     @Override
