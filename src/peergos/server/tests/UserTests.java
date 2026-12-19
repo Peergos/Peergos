@@ -1207,6 +1207,91 @@ public abstract class UserTests {
     }
 
     @Test
+    public void declinedResumeFreesWhatTheUploadStored() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "terriblepassword", network, crypto);
+        long usedBefore = context.getSpaceUsage(false).join();
+
+        String filename = "somefile";
+        int size = 50 * 1024 * 1024;
+        byte[] data = new byte[size];
+        random.nextBytes(data);
+        String subdir = "dir";
+        try {
+            FileWrapper.FileUploadProperties fileUpload = new FileWrapper.FileUploadProperties(filename, () -> new ThrowingStream(data, size / 2), 0, size, Optional.empty(), Optional.empty(), false, false, x -> {});
+            FileWrapper.FolderUploadProperties dirUploads = new FileWrapper.FolderUploadProperties(Arrays.asList(subdir), Arrays.asList(fileUpload));
+            context.getUserRoot().join().uploadSubtree(Stream.of(dirUploads), context.mirrorBatId(), context.network, crypto, context.getTransactionService(), f -> Futures.of(false), f -> Futures.of(true), () -> true).join();
+        } catch (Exception e) {
+        }
+        long stored = usageWhen(context, u -> u - usedBefore >= Chunk.DEFAULT_SIZE) - usedBefore;
+        Assert.assertTrue("the failed upload stored a chunk at least, so this tests something: " + stored, stored >= Chunk.DEFAULT_SIZE);
+        Assert.assertFalse(context.getTransactionService().getOpenTransactions(context.getUserRoot().join().version).join().isEmpty());
+
+        // the file has changed since, so the upload starts again rather than resuming
+        byte[] changed = new byte[size];
+        random.nextBytes(changed);
+        FileWrapper parent = context.getByPath(PathUtil.get(username, subdir)).join().get();
+        parent.uploadFileJS(filename, AsyncReader.build(changed), 0, size, false, context.mirrorBatId(),
+                context.network, crypto, x -> {}, context.getTransactionService(), f -> Futures.of(false)).join();
+        checkFileContents(changed, context.getByPath(PathUtil.get(username, subdir, filename)).join().get(), context);
+
+        long grew = usageWhen(context, u -> u - usedBefore >= size && u - usedBefore < size + Chunk.DEFAULT_SIZE) - usedBefore;
+        Assert.assertTrue("the new file counts in the space used, " + grew, grew >= size);
+        Assert.assertTrue("what the declined upload stored is freed, but the space used grew by " + grew, grew < size + Chunk.DEFAULT_SIZE);
+    }
+
+    /** The space used once it is as expected and stays so for a second, or after 30 s: it is counted from a queue,
+     *  and may pass through the expected range on its way elsewhere. */
+    private static long usageWhen(UserContext context, java.util.function.LongPredicate expected) throws InterruptedException {
+        long last = -1;
+        int same = 0;
+        for (int i = 0; i < 60 && same < 2; i++) {
+            Thread.sleep(500);
+            long now = context.getSpaceUsage(false).join();
+            same = now == last && expected.test(now) ? same + 1 : 0;
+            last = now;
+        }
+        return last;
+    }
+
+    @Test
+    public void declinedResumeKeepsLinkedFiles() throws Exception {
+        // a file's link can commit while its transaction stays open, as a cross-owner upload's does when its second
+        // commit is lost: what that transaction names is then the file's, in its folder or moved to another
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "terriblepassword", network, crypto);
+        int size = 12 * 1024 * 1024;
+        byte[] replaced = new byte[size], moved = new byte[size], other = new byte[size];
+        random.nextBytes(replaced);
+        random.nextBytes(moved);
+        random.nextBytes(other);
+        FileWrapper txnDir = context.getByPath(PathUtil.get(username, UserContext.TRANSACTIONS_DIR_NAME)).join().get();
+        TransactionService txns = new NonClosingTransactionService(network, crypto, txnDir);
+        List<FileWrapper.FileUploadProperties> files = Arrays.asList(
+                new FileWrapper.FileUploadProperties("replaced", () -> AsyncReader.build(replaced), 0, size, Optional.empty(), Optional.empty(), false, false, x -> {}),
+                new FileWrapper.FileUploadProperties("moved", () -> AsyncReader.build(moved), 0, size, Optional.empty(), Optional.empty(), false, false, x -> {}));
+        context.getUserRoot().join().uploadSubtree(Stream.of(new FileWrapper.FolderUploadProperties(Arrays.asList("dir"), files)),
+                context.mirrorBatId(), context.network, crypto, txns, f -> Futures.of(false), f -> Futures.of(true), () -> true).join();
+        FileWrapper dest = context.getUserRoot().join().mkdir("dest", network, false, context.mirrorBatId(), crypto).join()
+                .getChild("dest", crypto.hasher, network).join().get();
+        context.getByPath(PathUtil.get(username, "dir", "moved")).join().get()
+                .moveTo(dest, context.getByPath(PathUtil.get(username, "dir")).join().get(), PathUtil.get(username, "dir", "moved"), context, () -> Futures.of(true)).join();
+
+        // a replacement that fails part way, and a new file under the moved one's name, both declining to resume
+        try {
+            context.getByPath(PathUtil.get(username, "dir")).join().get().uploadFileJS("replaced", new ThrowingStream(other, size / 2), 0, size, true,
+                    context.mirrorBatId(), context.network, crypto, x -> {}, context.getTransactionService(), f -> Futures.of(false)).join();
+            Assert.fail();
+        } catch (Exception e) {
+        }
+        context.getByPath(PathUtil.get(username, "dir")).join().get().uploadFileJS("moved", AsyncReader.build(other), 0, size, false,
+                context.mirrorBatId(), context.network, crypto, x -> {}, context.getTransactionService(), f -> Futures.of(false)).join();
+        checkFileContents(replaced, context.getByPath(PathUtil.get(username, "dir", "replaced")).join().get(), context);
+        checkFileContents(other, context.getByPath(PathUtil.get(username, "dir", "moved")).join().get(), context);
+        checkFileContents(moved, context.getByPath(PathUtil.get(username, "dest", "moved")).join().get(), context);
+    }
+
+    @Test
     public void appendToFile() {
         String username = generateUsername();
         String password = "test";

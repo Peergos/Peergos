@@ -133,6 +133,31 @@ public class FileUploadTransaction implements Transaction {
         return new WritableAbsoluteCapability(owner, writer.publicKeyHash, firstMapKey(), firstBat, baseKey, writeKey);
     }
 
+    /** Whether, in the given version, the chunks are a file's rather than an unfinished upload's: a file's link can
+     *  commit while its transaction stays open (a cross-owner upload whose second commit was lost, or a client from
+     *  before link and close were one commit). An unfinished upload's first chunk names, as its parent, the folder it
+     *  was uploaded into, which doesn't list it; a move to another folder rewrites that parent link. Without a first
+     *  chunk nothing is linked; a legacy transaction, a version without our writer, or what can't be read, counts as
+     *  linked.
+     */
+    public CompletableFuture<Boolean> isLinked(AbsoluteCapability folder, Snapshot version, NetworkAccess network, Hasher hasher) {
+        if (isLegacy() || ! version.contains(writer.publicKeyHash))
+            return Futures.of(true);
+        return network.retrieveMetadata(writeCap(), version)
+                .thenCompose(first -> {
+                    if (! first.isPresent())
+                        return Futures.of(false);
+                    Optional<RelativeCapability> up = first.get().fileAccess.getParentCapability(baseKey);
+                    if (! up.isPresent() || ! Arrays.equals(up.get().getMapKey(), folder.getMapKey()))
+                        return Futures.of(true);
+                    return network.retrieveMetadata(folder, version)
+                            .thenCompose(dir -> dir.get().fileAccess.getAllChildrenCapabilitiesInSnapshot(version, folder, hasher, network))
+                            .thenApply(children -> children.stream()
+                                    .anyMatch(child -> Arrays.equals(child.cap.getMapKey(), firstMapKey())));
+                })
+                .exceptionally(t -> true);
+    }
+
     @Override
     public CborObject toCbor() {
         Map<String, Cborable> map = new HashMap<>();
