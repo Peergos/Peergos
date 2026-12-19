@@ -46,7 +46,11 @@ public interface TransactionService {
                 .thenCompose(s -> close(s, committer, transaction));
     }
 
-    default CompletableFuture<Snapshot> clearAndClosePendingTransactions(Snapshot version, Committer committer, Predicate<Transaction> filter) {
+    /** Closes the chosen transactions, and clears those whose data no file links. */
+    default CompletableFuture<Snapshot> clearAndClosePendingTransactions(Snapshot version,
+                                                                         Committer committer,
+                                                                         Predicate<Transaction> filter,
+                                                                         BiFunction<Snapshot, Transaction, CompletableFuture<Boolean>> isLinked) {
         return getOpenTransactions(version)
                 .thenCompose(openTransactions -> {
                     List<Transaction> toClose = openTransactions.stream()
@@ -55,7 +59,8 @@ public interface TransactionService {
                     System.out.println("Open file upload transactions: " + openTransactions.size());
                     System.out.println("Stale file upload transactions: " + toClose.size());
                     return Futures.reduceAll(toClose, version,
-                            (s, t) -> clearAndClose(s, committer, t),
+                            (s, t) -> isLinked.apply(s, t)
+                                    .thenCompose(linked -> linked ? close(s, committer, t) : clearAndClose(s, committer, t)),
                             (a, b) -> b);
                 });
     }

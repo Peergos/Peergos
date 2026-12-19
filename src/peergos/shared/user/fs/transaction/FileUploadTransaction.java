@@ -120,6 +120,13 @@ public class FileUploadTransaction implements Transaction {
         return canonical.substring(canonical.lastIndexOf("/") + 1);
     }
 
+    /** The path of the folder the upload went into, when it started. */
+    public String folderPath() {
+        // an older client on Windows recorded the path with backslashes; a name may hold one
+        String canonical = path.contains("/") ? path : path.replaceAll("\\\\", "/");
+        return canonical.substring(0, Math.max(0, canonical.lastIndexOf("/")));
+    }
+
     @Override
     public long startTimeEpochMillis() {
         return startTimeEpochMillis;
@@ -133,29 +140,44 @@ public class FileUploadTransaction implements Transaction {
         return new WritableAbsoluteCapability(owner, writer.publicKeyHash, firstMapKey(), firstBat, baseKey, writeKey);
     }
 
-    /** Whether, in the given version, the chunks are a file's rather than an unfinished upload's: a file's link can
-     *  commit while its transaction stays open (a cross-owner upload whose second commit was lost, or a client from
-     *  before link and close were one commit). An unfinished upload's first chunk names, as its parent, the folder it
-     *  was uploaded into, which doesn't list it; a move to another folder rewrites that parent link. Without a first
-     *  chunk nothing is linked; a legacy transaction, a version without our writer, or what can't be read, counts as
-     *  linked.
+    /** Whether the chunks may be a file's rather than an unfinished upload's: a file's link can commit while its
+     *  transaction stays open (a cross-owner upload whose second commit was lost, or a client from before link and
+     *  close were one commit). Asked of the folder now at the path the upload went to: they are a file's if it lists
+     *  the first chunk, and aren't if it is the folder the first chunk names as its parent. Otherwise (that folder
+     *  renamed, moved or deleted, or the file moved, whose parent link then names its new folder) they may be while
+     *  the folder the first chunk names exists. Without a first chunk, or with its writer gone, nothing is linked; a
+     *  legacy transaction, a first chunk without a parent link, or what can't be read, may be.
      */
-    public CompletableFuture<Boolean> isLinked(AbsoluteCapability folder, Snapshot version, NetworkAccess network, Hasher hasher) {
-        if (isLegacy() || ! version.contains(writer.publicKeyHash))
+    public CompletableFuture<Boolean> mayBeLinked(Optional<AbsoluteCapability> atPath, Snapshot version, NetworkAccess network, Hasher hasher) {
+        if (isLegacy())
             return Futures.of(true);
-        return network.retrieveMetadata(writeCap(), version)
-                .thenCompose(first -> {
-                    if (! first.isPresent())
-                        return Futures.of(false);
-                    Optional<RelativeCapability> up = first.get().fileAccess.getParentCapability(baseKey);
-                    if (! up.isPresent() || ! Arrays.equals(up.get().getMapKey(), folder.getMapKey()))
-                        return Futures.of(true);
-                    return network.retrieveMetadata(folder, version)
-                            .thenCompose(dir -> dir.get().fileAccess.getAllChildrenCapabilitiesInSnapshot(version, folder, hasher, network))
-                            .thenApply(children -> children.stream()
-                                    .anyMatch(child -> Arrays.equals(child.cap.getMapKey(), firstMapKey())));
-                })
+        return version.withWriter(owner, writer.publicKeyHash, network)
+                .thenCompose(v -> ! v.contains(writer.publicKeyHash) ? Futures.of(false) : network.retrieveMetadata(writeCap(), v)
+                        .thenCompose(first -> {
+                            if (! first.isPresent())
+                                return Futures.of(false);
+                            Optional<RelativeCapability> up = first.get().fileAccess.getParentCapability(baseKey);
+                            if (! up.isPresent())
+                                return Futures.of(true);
+                            return (atPath.isPresent() ? lists(atPath.get(), v, network, hasher) : Futures.of(false)).thenCompose(listed -> {
+                                if (listed)
+                                    return Futures.of(true);
+                                if (atPath.isPresent() && Arrays.equals(up.get().getMapKey(), atPath.get().getMapKey()))
+                                    return Futures.of(false);
+                                // a parent link holds the folder's parent key, which finds the folder but can't list it
+                                AbsoluteCapability folder = up.get().toAbsolute(writeCap().readOnly());
+                                return network.retrieveMetadata(folder, v).thenApply(Optional::isPresent);
+                            });
+                        }))
                 .exceptionally(t -> true);
+    }
+
+    private CompletableFuture<Boolean> lists(AbsoluteCapability folder, Snapshot version, NetworkAccess network, Hasher hasher) {
+        return version.withWriter(folder.owner, folder.writer, network)
+                .thenCompose(v -> network.retrieveMetadata(folder, v)
+                        .thenCompose(dir -> dir.get().fileAccess.getAllChildrenCapabilitiesInSnapshot(v, folder, hasher, network))
+                        .thenApply(children -> children.stream()
+                                .anyMatch(child -> Arrays.equals(child.cap.getMapKey(), firstMapKey()))));
     }
 
     @Override

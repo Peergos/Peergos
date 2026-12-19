@@ -1500,7 +1500,7 @@ public class FileWrapper {
                         return Futures.errored(t);
                     Set<String> names = opened.stream().map(Transaction::name).collect(Collectors.toSet());
                     return network.synchronizer.applyComplexUpdate(txns.getOwner(), txns.getSigner(),
-                                    (s, c) -> txns.clearAndClosePendingTransactions(s, c, txn -> names.contains(txn.name())))
+                                    (s, c) -> txns.clearAndClosePendingTransactions(s, c, txn -> names.contains(txn.name()), (v, txn) -> Futures.of(false)))
                             .thenCompose(x -> Futures.<FileWrapper>errored(t));
                 });
     }
@@ -1667,7 +1667,7 @@ public class FileWrapper {
                                                 // session has just linked, and only in our own space: elsewhere the folder's writer
                                                 // commits apart from ours, and a writer other than the folder's may no longer be ours
                                                 return (parent.owner().equals(transactions.getOwner()) && parent.writer().equals(r.b().writer()) ?
-                                                        r.b().isLinked(parent.writableFilePointer(), flushedVersion, network, crypto.hasher).thenCompose(linked -> {
+                                                        r.b().mayBeLinked(Optional.of(parent.writableFilePointer()), flushedVersion, network, crypto.hasher).thenCompose(linked -> {
                                                             if (linked)
                                                                 return transactions.close(flushedVersion, c, r.b());
                                                             network.disableCommits();

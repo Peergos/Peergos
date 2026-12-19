@@ -6387,7 +6387,18 @@ public class UserContext {
         TransactionService txns = getTransactionService();
         return getUserRoot().thenCompose(home -> network.synchronizer
                 .applyComplexUpdate(home.owner(), txns.getSigner(),
-                        (s, comitter) -> txns.clearAndClosePendingTransactions(s, comitter, filter)));
+                        (s, comitter) -> txns.clearAndClosePendingTransactions(s, comitter, filter, this::isLinked)));
+    }
+
+    /** Whether a file may link what a transaction stored, though the transaction stayed open: asked of the folder now at
+     *  the path the upload went to, and of the folder the first chunk names as its parent.
+     */
+    private CompletableFuture<Boolean> isLinked(Snapshot version, Transaction t) {
+        FileUploadTransaction upload = (FileUploadTransaction) t;
+        // at the version this update holds: a fresh read of our own writer would wait for the update to finish
+        return Futures.asyncExceptionally(() -> getByPath(upload.folderPath(), version), e -> Futures.of(Optional.empty()))
+                .thenCompose(folder -> upload.mayBeLinked(folder.filter(FileWrapper::isDirectory).map(f -> f.getPointer().capability),
+                        version, network, crypto.hasher));
     }
 
     public void logout() {
