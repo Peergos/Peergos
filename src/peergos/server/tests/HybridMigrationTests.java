@@ -1026,6 +1026,113 @@ public class HybridMigrationTests {
         Assert.assertArrayEquals(data, read(after, revoked.resolve("r.bin")));
     }
 
+    /** A home whose writer owns a key with no writing space, so that nothing short of the whole tree is searched for
+     *  it, and a file whose write share was revoked, which is still a writing space of its own, in a large folder
+     */
+    private static class LargeAccount {
+        final String password = generatePassword();
+        final UserContext owner;
+        final Path home, dir, revoked, ordinary;
+        final Map<Path, byte[]> files = new HashMap<>();
+        final PublicKeyHash homeWriter, space, unused;
+
+        LargeAccount() {
+            SigningKeyPair.HYBRID_WRITERS = false;
+            int linksPerChunk = CryptreeNode.getMaxChildLinksPerBlob();
+            CryptreeNode.setMaxChildLinkPerBlob(10);
+            try {
+                owner = login(generateUsername(random), password);
+                UserContext friend = login(generateUsername(random), generatePassword());
+                friendBetweenGroups(Arrays.asList(owner), Arrays.asList(friend));
+                home = PathUtil.get(owner.username);
+                mkdir(owner, home, "a");
+                dir = home.resolve("a").resolve("b");
+                mkdir(owner, home.resolve("a"), "b");
+                for (int i = 0; i < 45; i++)
+                    files.put(dir.resolve(i + ".bin"), upload(owner, dir, i + ".bin", 100));
+                revoked = dir.resolve("44.bin");
+                ordinary = dir.resolve("43.bin");
+                owner.shareWriteAccessWith(revoked, Collections.singleton(friend.username)).join();
+                owner.unShareWriteAccess(revoked, friend.username).join();
+                PublicKeyHash id = owner.signer.publicKeyHash;
+                SigningPrivateKeyAndPublicHash homeSigner = owner.getUserRoot().join().signingPair();
+                homeWriter = homeSigner.publicKeyHash;
+                AtomicReference<PublicKeyHash> made = new AtomicReference<>();
+                owner.network.synchronizer.applyComplexUpdate(id, homeSigner, (s, c) -> CryptreeNode.initAndAuthoriseSigner(id, homeSigner,
+                        SigningKeyPair.random(crypto.random, crypto.signer), owner.network, s, c).thenApply(p -> {
+                            made.set(p.right.publicKeyHash);
+                            return p.left;
+                        })).join();
+                unused = made.get();
+                space = writer(owner, revoked);
+                Assert.assertNotEquals(homeWriter, space);
+                Assert.assertTrue(owned(id, homeWriter).containsAll(Set.of(space, unused)));
+            } finally {
+                CryptreeNode.setMaxChildLinkPerBlob(linksPerChunk);
+            }
+        }
+
+        void assertMigrated() {
+            SigningKeyPair.HYBRID_WRITERS = true;
+            UserContext after = login(owner.username, password);
+            Assert.assertFalse(after.isMovingToHybridWriters().join());
+            assertAllHybrid(after, after.getUserRoot().join(), home);
+            Assert.assertNotEquals(writer(after, home), writer(after, revoked));
+            Assert.assertNotEquals(space, writer(after, revoked));
+            for (Map.Entry<Path, byte[]> file : files.entrySet())
+                Assert.assertArrayEquals(file.getValue(), read(after, file.getKey()));
+        }
+    }
+
+    /** Searching for the spaces in a home looks its nodes up in bulk, not one request each */
+    @Test
+    public void theSearchForNestedSpacesIsInBulk() {
+        LargeAccount old = new LargeAccount();
+        AtomicInteger requests = new AtomicInteger(), lookups = new AtomicInteger();
+        NetworkAccess counting = device((call, a) -> {
+            if (call.equals("getChampLookup")) {
+                requests.incrementAndGet();
+                lookups.addAndGet(((List<?>) a[2]).size());
+            }
+            return null;
+        }, WORKS, WORKS);
+        AbsoluteCapability home = old.owner.getUserRoot().join().getPointer().capability;
+        Snapshot version = new Snapshot(new HashMap<>()).withWriter(home.owner, home.writer, counting).join();
+        FileWrapper.MovedSubtree found = FileWrapper.findNestedWritingSpaces(home, counting, new FileWrapper.MovedSubtree(), version).join();
+        Assert.assertEquals(List.of(old.space), found.nestedWritingSpaces.stream().map(c -> c.writer).collect(java.util.stream.Collectors.toList()));
+        Assert.assertEquals(1, found.nestedHolders.size());
+        Assert.assertEquals(old.homeWriter, found.nestedHolders.get(0).writer);
+        Assert.assertTrue("Looked up " + lookups, lookups.get() > old.files.size());
+        Assert.assertTrue(requests + " requests for " + lookups + " lookups", requests.get() < lookups.get() / 2);
+        old.assertMigrated();
+    }
+
+    /** A search that can't read part of the home, here an ordinary file, stops the move, as it can't tell that there is
+     *  no writing space there
+     */
+    @Test
+    public void aSearchThatCantReadAFileStopsTheMove() {
+        LargeAccount old = new LargeAccount();
+        RetrievedCapability file = old.owner.getByPath(old.ordinary).join().get().getPointer();
+        byte[] unreadable = file.capability.getMapKey();
+        Multihash block = file.fileAccess.committedHash().get();
+        AtomicInteger refused = new AtomicInteger();
+        NetworkAccess refusing = device((call, a) -> {
+            // a lookup that fails is tried again block by block
+            if (! (call.equals("getChampLookup") ?
+                    ((List<ChunkMirrorCap>) a[2]).stream().anyMatch(c -> Arrays.equals(c.mapKey, unreadable)) :
+                    call.startsWith("get") && Arrays.asList(a).contains(block)))
+                return null;
+            refused.incrementAndGet();
+            return "Read failed";
+        }, WORKS, WORKS);
+        SigningKeyPair.HYBRID_WRITERS = true;
+        UserContext stopped = ensureSignedUp(old.owner.username, old.password, refusing, crypto);
+        Assert.assertTrue(refused.get() > 0);
+        Assert.assertEquals(old.homeWriter, stopped.getUserRoot().join().writer());
+        old.assertMigrated();
+    }
+
     /** A move that sent the shares again, and then failed, sends none of them twice when the next login tries again */
     @Test
     public void aMoveTriedAgainSendsNoCapTwice() {

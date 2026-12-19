@@ -3364,6 +3364,9 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
         return findNestedWritingSpaces(dirCap, network, res, found -> false, initialVersion);
     }
 
+    // how many nodes a search looks up at once: a few full bulk requests
+    private static final int SEARCH_BATCH_SIZE = 4 * ContentAddressedStorage.MAX_CHAMP_GETS;
+
     /** The same, stopping once those found are enough */
     public static CompletableFuture<MovedSubtree> findNestedWritingSpaces(AbsoluteCapability dirCap,
                                                                          NetworkAccess network,
@@ -3373,24 +3376,61 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
         if (enough.test(res))
             return Futures.of(res);
         return initialVersion.withWriter(dirCap.owner, dirCap.writer, network)
-                .thenCompose(version -> network.getMetadata(version.get(dirCap.writer), dirCap)
-                        .thenCompose(mOpt -> {
-                            if (mOpt.isEmpty() || ! mOpt.get().isDirectory())
-                                return Futures.of(res);
-                            CryptreeNode chunk = mOpt.get();
-                            return chunk.getDirectChildrenCapabilities(dirCap, version, network)
-                                    .thenCompose(children -> Futures.reduceAll(children, res, (r, child) -> {
-                                        if (child.cap.writer.equals(dirCap.writer))
-                                            return findNestedWritingSpaces(child.cap, network, r, enough, version);
-                                        r.nestedWritingSpaces.add(child.cap);
-                                        r.nestedHolders.add(dirCap);
-                                        return Futures.of(r);
-                                    }, (a, b) -> b))
-                                    // a directory's later chunks hold more of its children
-                                    .thenCompose(r -> chunk.getNextChunkLocation(dirCap.rBaseKey, Optional.empty(),
-                                                    dirCap.getMapKey(), dirCap.bat, network.hasher)
-                                            .thenCompose(next -> findNestedWritingSpaces(dirCap.withMapKey(next.left, next.right),
-                                                    network, r, enough, version)));
+                .thenCompose(version -> findNestedWritingSpaces(Collections.singletonList(dirCap), network, res, enough, version));
+    }
+
+    /** Files are looked up too, as a link to one that is a writing space of its own is listed in its directory just as
+     *  a file is.
+     *
+     * @param nodes nodes of one writing space
+     */
+    private static CompletableFuture<MovedSubtree> findNestedWritingSpaces(List<AbsoluteCapability> nodes,
+                                                                          NetworkAccess network,
+                                                                          MovedSubtree res,
+                                                                          Predicate<MovedSubtree> enough,
+                                                                          Snapshot version) {
+        List<List<AbsoluteCapability>> batches = new ArrayList<>();
+        for (int i = 0; i < nodes.size(); i += SEARCH_BATCH_SIZE)
+            batches.add(nodes.subList(i, Math.min(i + SEARCH_BATCH_SIZE, nodes.size())));
+        return Futures.reduceAll(batches, res, (r, batch) -> enough.test(r) ?
+                        Futures.of(r) :
+                        network.retrieveMetadataInWriter(batch, version)
+                                .thenCompose(found -> Futures.combineAllInOrder(found.stream()
+                                        .filter(n -> n.fileAccess.isDirectory())
+                                        .map(dir -> searchDirectory(dir, network, r, version))
+                                        .collect(Collectors.toList())))
+                                .thenCompose(next -> findNestedWritingSpaces(next.stream()
+                                        .flatMap(List::stream)
+                                        .collect(Collectors.toList()), network, r, enough, version)),
+                (a, b) -> b);
+    }
+
+    /** Note the writing spaces that are children in this chunk of a directory.
+     *
+     * @return where to search next: its other children and the directory's next chunk
+     */
+    private static CompletableFuture<List<AbsoluteCapability>> searchDirectory(RetrievedCapability dir,
+                                                                              NetworkAccess network,
+                                                                              MovedSubtree res,
+                                                                              Snapshot version) {
+        AbsoluteCapability dirCap = dir.capability;
+        return dir.fileAccess.getDirectChildrenCapabilities(dirCap, version, network)
+                .thenCompose(children -> dir.fileAccess.getNextChunkLocation(dirCap.rBaseKey, Optional.empty(),
+                                dirCap.getMapKey(), dirCap.bat, network.hasher)
+                        .thenApply(nextChunk -> {
+                            List<AbsoluteCapability> next = new ArrayList<>();
+                            synchronized (res) {
+                                for (NamedAbsoluteCapability child : children) {
+                                    if (child.cap.writer.equals(dirCap.writer))
+                                        next.add(child.cap);
+                                    else {
+                                        res.nestedWritingSpaces.add(child.cap);
+                                        res.nestedHolders.add(dirCap);
+                                    }
+                                }
+                            }
+                            next.add(dirCap.withMapKey(nextChunk.left, nextChunk.right));
+                            return next;
                         }));
     }
 

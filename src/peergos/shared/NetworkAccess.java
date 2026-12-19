@@ -472,6 +472,13 @@ public class NetworkAccess {
                         res.stream().flatMap(p -> p.right.stream()).collect(Collectors.toList())));
     }
 
+    /** Those of the given caps, which have the same writer, that are in its tree, without following it to a successor */
+    public CompletableFuture<List<RetrievedCapability>> retrieveMetadataInWriter(List<AbsoluteCapability> links, Snapshot current) {
+        if (links.isEmpty() || ! hasTree(current, links.get(0).writer))
+            return Futures.of(Collections.emptyList());
+        return retrieveAllMetadataSingleWriter(links, current, 0).thenApply(p -> p.left);
+    }
+
     public CompletableFuture<Pair<List<RetrievedCapability>, List<AbsoluteCapability>>> retrieveAllMetadataSingleWriter(
             List<AbsoluteCapability> links,
             Snapshot current) {
