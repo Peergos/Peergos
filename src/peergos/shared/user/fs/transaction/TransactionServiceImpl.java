@@ -64,7 +64,7 @@ public class TransactionServiceImpl implements TransactionService {
                             if (!(Exceptions.getRootCause(t) instanceof FileExistsException))
                                 throw new RuntimeException(t);
                             return dir.getChild(transaction.name(), crypto.hasher, networkAccess)
-                                    .thenCompose(fopt -> read(version, fopt.get()))
+                                    .thenCompose(fopt -> read(dir.version, fopt.get()))
                                     .thenApply(Optional::get)
                                     .thenApply(txn -> {
                                         if (txn instanceof FileUploadTransaction) {
@@ -77,17 +77,19 @@ public class TransactionServiceImpl implements TransactionService {
 
     @Override
     public CompletableFuture<Snapshot> close(Snapshot version, Committer committer, Transaction transaction) {
-        return updatedTransactionDir(version).thenCompose(dir ->
+        // a resumed or restarted upload into a folder another writer holds, as another user's does, comes with that folder's
+        // version, without our writer
+        return version.withWriter(getOwner(), signer.publicKeyHash, networkAccess).thenCompose(withOurs -> updatedTransactionDir(withOurs).thenCompose(dir ->
                 dir.getChild(transaction.name(), crypto.hasher, networkAccess).thenCompose(fileOpt -> {
                     boolean hasChild = fileOpt.isPresent();
                     if (!hasChild)
                         return CompletableFuture.completedFuture(version);
                     FileWrapper child = fileOpt.get();
-                    return dir.removeChild(version, committer, child, networkAccess, crypto.random, crypto.hasher)
+                    return dir.removeChild(withOurs, committer, child, networkAccess, crypto.random, crypto.hasher)
                             .thenCompose(v -> IpfsTransaction.call(child.owner(),
                                     tid -> FileWrapper.deleteAllChunks(child.writableFilePointer(),
                                             child.signingPair(), tid, crypto.hasher, networkAccess, v, committer), networkAccess.dhtClient));
-                }));
+                })));
     }
 
     @Override

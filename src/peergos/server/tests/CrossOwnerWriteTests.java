@@ -81,6 +81,50 @@ public class CrossOwnerWriteTests {
         Assert.assertEquals(data.length, sharee.getByPath(folder.resolve("big.bin")).join().get().getSize());
     }
 
+    @Test
+    public void interruptedUploadToSharedDirCanBeRetried() {
+        UserContext sharer = ensureSignedUp(generateUsername(random), generatePassword(), sharerNet, crypto);
+        UserContext sharee = ensureSignedUp(generateUsername(random), generatePassword(), shareeNet, crypto);
+        friendBetweenGroups(Arrays.asList(sharer), Arrays.asList(sharee));
+
+        String folderName = "toshare";
+        Path folder = PathUtil.get(sharer.username, folderName);
+        sharer.getUserRoot().join().mkdir(folderName, sharer.network, false, sharer.mirrorBatId(), crypto).join();
+        sharer.shareWriteAccessWith(folder, Collections.singleton(sharee.username)).join();
+
+        // two uploads cut off past the 20 MiB a commit waits for leave their transactions open in the uploader's own space
+        int size = 50 * 1024 * 1024;
+        byte[] resumed = new byte[size], restarted = new byte[size], changed = new byte[size];
+        random.nextBytes(resumed);
+        random.nextBytes(restarted);
+        random.nextBytes(changed);
+        for (Pair<String, byte[]> file : Arrays.asList(new Pair<>("resumed.bin", resumed), new Pair<>("restarted.bin", restarted))) {
+            try {
+                sharee.getByPath(folder).join().get()
+                        .uploadFileJS(file.left, new UserTests.ThrowingStream(file.right, size / 2), 0, size, false, sharee.mirrorBatId(),
+                                sharee.network, crypto, x -> {}, sharee.getTransactionService(), f -> Futures.of(false)).join();
+                Assert.fail();
+            } catch (CompletionException expected) {}
+        }
+        Assert.assertEquals(2, openUploads(sharee));
+
+        // one is resumed, the other has changed since and starts again
+        sharee.getByPath(folder).join().get()
+                .uploadFileJS("resumed.bin", AsyncReader.build(resumed), 0, size, false, sharee.mirrorBatId(),
+                        sharee.network, crypto, x -> {}, sharee.getTransactionService(), f -> Futures.of(true)).join();
+        sharee.getByPath(folder).join().get()
+                .uploadFileJS("restarted.bin", AsyncReader.build(changed), 0, size, false, sharee.mirrorBatId(),
+                        sharee.network, crypto, x -> {}, sharee.getTransactionService(), f -> Futures.of(false)).join();
+        UserTests.checkFileContents(resumed, sharer.getByPath(folder.resolve("resumed.bin")).join().get(), sharer);
+        UserTests.checkFileContents(changed, sharer.getByPath(folder.resolve("restarted.bin")).join().get(), sharer);
+        Assert.assertEquals(0, openUploads(sharee));
+    }
+
+    private static int openUploads(UserContext context) {
+        Snapshot latest = context.getUserRoot().join().getUpdated(context.network).join().version;
+        return context.getTransactionService().getOpenTransactions(latest).join().size();
+    }
+
     private static void addWriters(UserContext context, Map<PublicKeyHash, PublicKeyHash> ownerOfWriter) {
         PublicKeyHash owner = context.signer.publicKeyHash;
         Set<PublicKeyHash> visited = new HashSet<>();
