@@ -28,6 +28,7 @@ import peergos.shared.crypto.hash.*;
 import peergos.shared.crypto.symmetric.*;
 import peergos.server.*;
 import peergos.shared.hamt.ChampWrapper;
+import peergos.shared.inode.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.Multihash;
 import peergos.shared.io.ipfs.bases.Charsets;
@@ -2718,6 +2719,110 @@ public abstract class UserTests {
                 Assert.assertTrue(cause.getMessage(), cause.getMessage().startsWith(SecretLink.MISSING));
             }
         }
+    }
+
+    @Test
+    public void moveToTrashRevokesAccess() {
+        String username = generateUsername();
+        String password = "test01";
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, password, network.clear(), crypto);
+        Path home = PathUtil.get(username);
+        Path trash = home.resolve(".trash");
+        context.getUserRoot().join().mkdir(".trash", context.network, true, context.mirrorBatId(), crypto).join();
+        for (String dir : Arrays.asList("plain", "open", "old", "own", "linkedDir"))
+            context.getUserRoot().join().mkdir(dir, context.network, false, context.mirrorBatId(), crypto).join();
+        // a folder of its own writer, as one shared for writing is
+        context.shareWriteAccessWith(home.resolve("own"), Collections.emptySet()).join();
+        byte[] data = randomData(1024);
+        Path published = home.resolve("open").resolve("published.txt");
+        Path publishedBeforeLinks = home.resolve("old").resolve("published.txt");
+        Path underLink = home.resolve("linkedDir").resolve("inner.txt");
+        Path retried = home.resolve("retried.txt");
+        for (Path file : Arrays.asList(home.resolve("plain").resolve("a.txt"), published, publishedBeforeLinks, home.resolve("linked.txt"),
+                home.resolve("own").resolve("a.txt"), underLink, retried))
+            context.getByPath(file.getParent()).join().get().uploadOrReplaceFile(file.getFileName().toString(),
+                    new AsyncReader.ArrayBacked(data), data.length, context.network, crypto, () -> false, l -> {}).join();
+        AbsoluteCapability oldCap = context.getByPath(publishedBeforeLinks).join().get().getPointer().capability.readOnly();
+        publishWithoutLink(context, publishedBeforeLinks, oldCap);
+        context.makePublic(context.getByPath(published).join().get()).join();
+        AbsoluteCapability publishedCap = context.getByPath(published).join().get().getPointer().capability.readOnly();
+        Assert.assertTrue(context.getPublicFile(published).join().isPresent());
+        Assert.assertTrue(context.getPublicFile(publishedBeforeLinks).join().isPresent());
+        SecretLink link = context.createSecretLink(home.resolve("linked.txt").toString(), false,
+                Optional.empty(), Optional.empty(), "", false).join().toLink(context.signer.publicKeyHash);
+        AbsoluteCapability linkedCap = context.getByPath(home.resolve("linked.txt")).join().get().getPointer().capability.readOnly();
+        AbsoluteCapability plainCap = context.getByPath(home.resolve("plain")).join().get().getPointer().capability;
+        // the folder's link reaches the file in it, and so does whoever opened it
+        context.createSecretLink(home.resolve("linkedDir").toString(), false, Optional.empty(), Optional.empty(), "", false).join();
+        AbsoluteCapability underLinkCap = context.getByPath(underLink).join().get().getPointer().capability.readOnly();
+        context.makePublic(context.getByPath(retried).join().get()).join();
+        AbsoluteCapability retriedCap = context.getByPath(retried).join().get().getPointer().capability.readOnly();
+
+        Map<Path, String> trashNames = Map.of(PathUtil.get("plain"), "t1", PathUtil.get("open"), "t2", PathUtil.get("linked.txt"), "t3",
+                PathUtil.get("old"), "t4", PathUtil.get("own", "a.txt"), "t5", PathUtil.get("linkedDir", "inner.txt"), "t6");
+        for (Map.Entry<Path, String> e : trashNames.entrySet()) {
+            Path path = home.resolve(e.getKey());
+            context.getByPath(path).join().get().moveToTrash(context.getByPath(trash).join().get(),
+                    context.getByPath(path.getParent()).join().get(), path, e.getValue(), context).join();
+        }
+
+        // a move that fails leaves the publish, so the next try still rotates
+        try {
+            context.getByPath(retried).join().get().moveToTrash(context.getByPath(trash).join().get(),
+                    context.getUserRoot().join(), retried, "t1", context).join();
+            Assert.fail("moved onto a name the trash already has");
+        } catch (CompletionException expected) {}
+        Assert.assertFalse("the publish is left for the retry", context.publishedAtOrBelow(retried).join().isEmpty());
+        context.getByPath(retried).join().get().moveToTrash(context.getByPath(trash).join().get(),
+                context.getUserRoot().join(), retried, "t7", context).join();
+        Assert.assertTrue("unpublished on the retry", context.getPublicFile(retried).join().isEmpty());
+        Assert.assertTrue("no public capability left on the retry", context.publishedAtOrBelow(retried).join().isEmpty());
+        Assert.assertTrue("old keys rotated on the retry", context.network.getFile(retriedCap, username).join().isEmpty());
+        Assert.assertTrue("keys reached through a linked folder rotated", context.network.getFile(underLinkCap, username).join().isEmpty());
+
+        // nothing shared: the folder keeps its keys and only its pointers change
+        Assert.assertEquals(plainCap, context.getByPath(trash.resolve("t1")).join().get().getPointer().capability);
+        // a folder with something published below it is rotated, though the publish was its only share
+        Assert.assertTrue("unpublished", context.getPublicFile(published).join().isEmpty());
+        Assert.assertTrue("old keys rotated", context.network.getFile(publishedCap, username).join().isEmpty());
+        // and so is one published before publishing went through a link, which no share records
+        Assert.assertTrue("unpublished", context.getPublicFile(publishedBeforeLinks).join().isEmpty());
+        Assert.assertTrue("old keys rotated", context.network.getFile(oldCap, username).join().isEmpty());
+        // the public capabilities themselves are gone, not just made useless by the rotation
+        for (String dir : Arrays.asList("open", "old"))
+            Assert.assertTrue("no public capability left in " + dir, context.publishedAtOrBelow(home.resolve(dir)).join().isEmpty());
+        boolean linkResolves = true;
+        try {
+            context.network.getSecretLink(link).join();
+        } catch (RuntimeException expected) {
+            linkResolves = false;
+        }
+        Assert.assertFalse("link deleted", linkResolves);
+        Assert.assertTrue("linked file's keys rotated", context.network.getFile(linkedCap, username).join().isEmpty());
+        Snapshot now = context.network.synchronizer.getValue(context.signer.publicKeyHash, context.signer.publicKeyHash).join();
+        Assert.assertTrue("no shares left", context.sharedWithCache.getAllDescendantShares(trash, now).join().isEmpty());
+        Assert.assertTrue("no record left where it was", context.sharedWithCache.getAllDescendantShares(home.resolve("open"), now).join().isEmpty());
+
+        for (Path inTrash : Arrays.asList(PathUtil.get("t1", "a.txt"), PathUtil.get("t2", "published.txt"), PathUtil.get("t3"),
+                PathUtil.get("t4", "published.txt"), PathUtil.get("t5"), PathUtil.get("t6"), PathUtil.get("t7"))) {
+            FileWrapper f = context.getByPath(trash.resolve(inTrash)).join().get();
+            byte[] read = Serialize.readFully(f.getInputStream(context.network, crypto, x -> {}).join(), data.length).join();
+            Assert.assertArrayEquals(data, read);
+        }
+    }
+
+    /** Publishes the way it was done before publishing went through a link: a public capability and nothing else. */
+    private static void publishWithoutLink(UserContext context, Path path, AbsoluteCapability cap) {
+        SigningPrivateKeyAndPublicHash signer = context.signer;
+        NetworkAccess network = context.network;
+        network.synchronizer.applyComplexUpdate(signer.publicKeyHash, signer, (s, c) -> IpfsTransaction.call(signer.publicKeyHash, tid -> {
+            CommittedWriterData current = s.get(signer);
+            WriterData wd = current.props.get();
+            return InodeFileSystem.createEmpty(signer.publicKeyHash, signer, network.dhtClient, network.hasher, tid)
+                    .thenCompose(empty -> empty.addCap(signer.publicKeyHash, signer, path.toString(), cap, Optional.empty(), tid))
+                    .thenCompose(updated -> network.dhtClient.put(signer.publicKeyHash, signer, updated.serialize(), network.hasher, tid))
+                    .thenCompose(root -> c.commit(signer.publicKeyHash, signer, wd.withPublicRoot(root), current, tid));
+        }, network.dhtClient)).join();
     }
 
     @Test

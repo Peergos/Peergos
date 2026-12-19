@@ -2864,13 +2864,54 @@ public class FileWrapper {
         return moveTo(target, parent, ourPath, getName(), context, preserveAccess);
     }
 
+    /** Moves this, which must be ours, into the trash as trashName. Nobody else can read it there: its secret links
+     *  go, the move rotates its keys if it, anything below it or a folder above it was shared, linked or published,
+     *  and its public capabilities go last. A deleted link leaves its record, so a move that fails leaves enough
+     *  behind for the next try to rotate too.
+     */
+    @JsMethod
+    public CompletableFuture<Boolean> moveToTrash(FileWrapper trash, FileWrapper parent, Path ourPath, String trashName, UserContext context) {
+        if (context.signer == null || ! owner().equals(context.signer.publicKeyHash) || ! trash.owner().equals(owner()))
+            return Futures.errored(new IllegalStateException("Only your own files can go to your trash"));
+        return context.publishedAtOrBelow(ourPath)
+                .thenCompose(published -> sharedAbove(ourPath, context)
+                        .thenCompose(sharedAbove -> context.network.synchronizer.applyComplexUpdate(owner(), signingPair(),
+                                        (v, c) -> deleteSecretLinks(ourPath, v, c, context))
+                                .thenCompose(x -> moveTo(trash, parent, ourPath, trashName, sharedAbove || ! published.isEmpty(),
+                                        context, () -> Futures.of(false))))
+                        .thenCompose(moved -> context.removePublicCaps(published)));
+    }
+
+    /** Whether a folder above ourPath, below the home folder, has readers, writers or links, which reach ourPath too. */
+    private static CompletableFuture<Boolean> sharedAbove(Path ourPath, UserContext context) {
+        List<Path> above = new ArrayList<>();
+        for (Path p = ourPath.getParent(); p != null && p.getNameCount() > 1; p = p.getParent())
+            above.add(p);
+        return Futures.reduceAll(above, false,
+                (shared, p) -> shared ? Futures.of(true) : context.sharedWith(p)
+                        .thenApply(s -> ! s.readAccess.isEmpty() || ! s.writeAccess.isEmpty() || ! s.links.isEmpty()),
+                (a, b) -> a || b);
+    }
+
     /** Move into target and take newName there, in a single commit */
+    @JsMethod(name = "moveToAs")
     public CompletableFuture<Boolean> moveTo(FileWrapper target,
                                              FileWrapper parent,
                                              Path ourPath,
                                              String newName,
                                              UserContext context,
                                              Supplier<CompletableFuture<Boolean>> preserveAccess) {
+        return moveTo(target, parent, ourPath, newName, false, context, preserveAccess);
+    }
+
+    /** As above, where rotateKeys says a move must rotate keys whatever the sharing records say. */
+    private CompletableFuture<Boolean> moveTo(FileWrapper target,
+                                              FileWrapper parent,
+                                              Path ourPath,
+                                              String newName,
+                                              boolean rotateKeys,
+                                              UserContext context,
+                                              Supplier<CompletableFuture<Boolean>> preserveAccess) {
         ensureUnmodified();
 
         if (! isLegalName(newName))
@@ -2901,7 +2942,7 @@ public class FileWrapper {
 
             NetworkAccess net = context.network;
             String name = getName();
-            return context.getPublicFile(ourPath).thenApply(opt -> opt.isPresent())
+            return (rotateKeys ? Futures.of(true) : context.getPublicFile(ourPath).thenApply(Optional::isPresent))
                     .thenCompose(isPublic -> net.synchronizer.applyComplexUpdate(owner(), signingPair(),
                             // the folders and we may all have changed since we were retrieved, so move what is there now
                             (v, c) -> parent.getUpdated(v, net)
