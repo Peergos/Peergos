@@ -234,6 +234,96 @@ public class SyncTests {
         Assert.assertTrue(state.getInProgressCopies().isEmpty());
     }
 
+    /** Nothing remote is written through a symlink in the sync folder, or over one, and the rest still syncs */
+    @Test
+    public void symlinksAreNotFollowed() throws Exception {
+        Path local = Files.createTempDirectory("peergos-sync");
+        Path remote = Files.createTempDirectory("peergos-sync");
+        Path outside = Files.createTempDirectory("peergos-sync-outside");
+        Files.createDirectories(outside.resolve("config"));
+        Files.createSymbolicLink(local.resolve("home"), outside);
+        Files.createSymbolicLink(local.resolve("dangling"), outside.resolve("missing"));
+        Files.createDirectories(local.resolve("real"));
+        Files.createSymbolicLink(local.resolve("real/nested"), outside);
+        write(local, "moved.txt", "moved");
+        SyncState state = new JdbcTreeState(":memory:");
+        syncBoth(local, remote, state);
+
+        write(remote, "home/direct", "evil1");
+        write(remote, "home/config/autostart/evil.desktop", "evil2");
+        write(remote, "real/nested/config/evil", "evil3");
+        write(remote, "dangling", "evil4");
+        Files.createDirectories(remote.resolve("home/emptydir/sub"));
+        Files.move(remote.resolve("moved.txt"), remote.resolve("home/config/moved.txt"));
+        write(remote, "real/ok", "fine");
+        write(remote, "zlast/ok", "fine");
+        Map<String, String> remoteBefore = tree(remote);
+        for (int pass = 0; pass < 3; pass++) {
+            syncBoth(local, remote, state);
+            Assert.assertEquals(Map.of("config", "dir"), tree(outside));
+            Assert.assertTrue(Files.isSymbolicLink(local.resolve("home")));
+            Assert.assertTrue(Files.isSymbolicLink(local.resolve("dangling")));
+            Assert.assertEquals("fine", Files.readString(local.resolve("real/ok")));
+            Assert.assertEquals("fine", Files.readString(local.resolve("zlast/ok")));
+            Assert.assertEquals("moved", Files.readString(local.resolve("moved.txt")));
+            Assert.assertEquals(remoteBefore, tree(remote));
+        }
+        Assert.assertTrue(state.getInProgressCopies().isEmpty());
+
+        // the link is gone, so what was skipped now syncs
+        Files.delete(local.resolve("home"));
+        syncBoth(local, remote, state);
+        Assert.assertEquals("evil2", Files.readString(local.resolve("home/config/autostart/evil.desktop")));
+        Assert.assertEquals("moved", Files.readString(local.resolve("home/config/moved.txt")));
+        Assert.assertFalse(Files.exists(local.resolve("moved.txt")));
+        Assert.assertEquals(Map.of("config", "dir"), tree(outside));
+    }
+
+    /** The case reported: every folder above the new file exists, or is made, through the link */
+    @Test
+    public void newFileThroughASymlinkStaysOutOfItsTarget() throws Exception {
+        Path local = Files.createTempDirectory("peergos-sync");
+        Path remote = Files.createTempDirectory("peergos-sync");
+        Path outside = Files.createTempDirectory("peergos-sync-outside");
+        Files.createDirectories(outside.resolve("config"));
+        Files.createSymbolicLink(local.resolve("home"), outside);
+        write(remote, "home/config/autostart/evil.desktop", "evil");
+        syncBoth(local, remote, new JdbcTreeState(":memory:"));
+        Assert.assertEquals(Map.of("config", "dir"), tree(outside));
+    }
+
+    private static void assertRefused(Runnable op) {
+        try {
+            op.run();
+        } catch (IllegalStateException expected) {
+            return;
+        }
+        Assert.fail("should have been refused");
+    }
+
+    @Test
+    public void localFileSystemRefusesPathsThroughSymlinks() throws Exception {
+        Path local = Files.createTempDirectory("peergos-sync");
+        Path outside = Files.createTempDirectory("peergos-sync-outside");
+        Files.createDirectories(outside.resolve("config"));
+        Files.createSymbolicLink(local.resolve("home"), outside);
+        write(local, "f", "f");
+        LocalFileSystem fs = new LocalFileSystem(local, crypto.hasher);
+        for (String p : List.of("home", "home/new", "home/config/new/deeper"))
+            assertRefused(() -> fs.mkdirs(fs.resolve(p)));
+        assertRefused(() -> fs.moveTo(fs.resolve("f"), fs.resolve("home/config/f")));
+        Assert.assertFalse(fs.canCreate(fs.resolve("home/config/f")));
+        Assert.assertEquals(Map.of("config", "dir"), tree(outside));
+
+        // a sync folder that is itself reached through a link is fine
+        Path linkedRoot = outside.resolveSibling(outside.getFileName() + "-link");
+        Files.createSymbolicLink(linkedRoot, local);
+        LocalFileSystem viaLink = new LocalFileSystem(linkedRoot, crypto.hasher);
+        viaLink.mkdirs(viaLink.resolve("a/b"));
+        Assert.assertTrue(Files.isDirectory(local.resolve("a/b")));
+        Files.delete(linkedRoot);
+    }
+
     @Test
     public void ignoredDeletesAreOnlyLoggedOnce() throws Exception {
         Path base1 = Files.createTempDirectory("peergos-sync");
