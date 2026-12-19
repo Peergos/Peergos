@@ -61,6 +61,8 @@ public class StorageHandler implements HttpHandler {
         long t1 = System.currentTimeMillis();
         String path = httpExchange.getRequestURI().getPath();
         Optional<PublicKeyHash> ownerHash = Optional.empty();
+        // a raw block is whatever its author wrote, and a public server serves it to a GET on the origin of the ui
+        HttpUtil.setDownloadOnlyHeaders(httpExchange);
         try {
             if (! HttpUtil.allowedQuery(httpExchange, isPublicServer)) {
                 httpExchange.sendResponseHeaders(405, 0);

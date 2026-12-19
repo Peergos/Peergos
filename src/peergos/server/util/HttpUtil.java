@@ -27,6 +27,15 @@ public class HttpUtil {
         return true;
     }
 
+    /** For replies whose bytes someone else chose: a browser opening one must only ever save it, never render it */
+    public static void setDownloadOnlyHeaders(HttpExchange exchange) {
+        Headers headers = exchange.getResponseHeaders();
+        headers.set("Content-Type", "application/octet-stream");
+        headers.set("Content-Disposition", "attachment");
+        headers.set("X-Content-Type-Options", "nosniff");
+        headers.set("Content-Security-Policy", "sandbox; default-src 'none'");
+    }
+
     /** A request's signature: in the url, or in the body if it was too big for that (see AuthTransport) */
     public static byte[] signature(HttpExchange exchange, Map<String, List<String>> params, String param) throws IOException {
         return signature(exchange, params, param, 1);

@@ -63,6 +63,9 @@ public class AndroidFileReflector implements HttpHandler {
     public void handle(HttpExchange httpExchange) {
         long t1 = System.currentTimeMillis();
         String path = httpExchange.getRequestURI().getPath();
+        // the cap comes from the url, so a link can make us serve anyone's file on the origin of the ui
+        HttpUtil.setDownloadOnlyHeaders(httpExchange);
+        httpExchange.getResponseHeaders().set("Cross-Origin-Resource-Policy", "same-origin");
         try {
             if (path.startsWith("/"))
                 path = path.substring(1);

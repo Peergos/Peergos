@@ -316,7 +316,8 @@ public class UserService {
                 basicAuth, local, host, nodeIds, false);
         if (! isPublicServer && publicHostname.isEmpty()) {
             int port = local.getPort();
-            // the file reflector is loaded by navigating to it, and only serves caps the caller already has
+            // the android download manager fetches from the file reflector, and can't send the token. Any link can
+            // reach it with a cap of its author's choosing, so its replies must never be rendered
             addHandler(localhostServer, null, "/" + Constants.ANDROID_FILE_REFLECTOR,
                     new LocalOnlyHandler(new AndroidFileReflector(crypto, coreNode, mutable, storage), port, Optional.empty(), true),
                     basicAuth, local, host, nodeIds, false);
