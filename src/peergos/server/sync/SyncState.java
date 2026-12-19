@@ -63,4 +63,10 @@ public interface SyncState extends Closeable {
     void setSnapshot(String basePath, Snapshot s);
 
     Snapshot getSnapshot(String basePath);
+
+    /** What Drive held, at its last scan, that this device can't store. A pass that finds Drive unchanged since
+     *  doesn't scan it again, so this is how it still knows. */
+    Set<String> getUnstorable();
+
+    void setUnstorable(Set<String> relPaths);
 }
