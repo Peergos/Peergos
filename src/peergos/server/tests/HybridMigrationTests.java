@@ -1089,6 +1089,40 @@ public class HybridMigrationTests {
     public void theSearchForNestedSpacesIsInBulk() {
         LargeAccount old = new LargeAccount();
         AtomicInteger requests = new AtomicInteger(), lookups = new AtomicInteger();
+        FileWrapper.MovedSubtree found = search(old.owner, requests, lookups);
+        Assert.assertEquals(List.of(old.space), found.nestedWritingSpaces.stream().map(c -> c.writer).collect(java.util.stream.Collectors.toList()));
+        Assert.assertEquals(1, found.nestedHolders.size());
+        Assert.assertEquals(old.homeWriter, found.nestedHolders.get(0).writer);
+        Assert.assertTrue("Looked up " + lookups, lookups.get() > old.files.size());
+        Assert.assertTrue(requests + " requests for " + lookups + " lookups", requests.get() < lookups.get() / 2);
+        old.assertMigrated();
+    }
+
+    /** Narrow folders far apart in a large one are searched together, not one after the other */
+    @Test
+    public void narrowFoldersAreSearchedTogether() {
+        SigningKeyPair.HYBRID_WRITERS = false;
+        UserContext owner = login(generateUsername(random), generatePassword());
+        Path home = PathUtil.get(owner.username), large = home.resolve("large");
+        mkdir(owner, home, "large");
+        int folders = 3, depth = 15;
+        for (int i = 0; i < folders; i++) {
+            // as many files before each as are looked up at once
+            for (int f = 0; f < 80; f++)
+                upload(owner, large, i + "-" + f, 10);
+            Path parent = large;
+            for (int d = 0; d < depth; d++) {
+                mkdir(owner, parent, "narrow" + i);
+                parent = parent.resolve("narrow" + i);
+            }
+        }
+        AtomicInteger requests = new AtomicInteger(), lookups = new AtomicInteger();
+        Assert.assertTrue(search(owner, requests, lookups).nestedWritingSpaces.isEmpty());
+        Assert.assertTrue("Looked up " + lookups, lookups.get() > folders * (80 + depth));
+        Assert.assertTrue(requests + " requests for " + lookups + " lookups", requests.get() < folders * depth);
+    }
+
+    private static FileWrapper.MovedSubtree search(UserContext owner, AtomicInteger requests, AtomicInteger lookups) {
         NetworkAccess counting = device((call, a) -> {
             if (call.equals("getChampLookup")) {
                 requests.incrementAndGet();
@@ -1096,15 +1130,55 @@ public class HybridMigrationTests {
             }
             return null;
         }, WORKS, WORKS);
-        AbsoluteCapability home = old.owner.getUserRoot().join().getPointer().capability;
+        AbsoluteCapability home = owner.getUserRoot().join().getPointer().capability;
         Snapshot version = new Snapshot(new HashMap<>()).withWriter(home.owner, home.writer, counting).join();
-        FileWrapper.MovedSubtree found = FileWrapper.findNestedWritingSpaces(home, counting, new FileWrapper.MovedSubtree(), version).join();
-        Assert.assertEquals(List.of(old.space), found.nestedWritingSpaces.stream().map(c -> c.writer).collect(java.util.stream.Collectors.toList()));
-        Assert.assertEquals(1, found.nestedHolders.size());
-        Assert.assertEquals(old.homeWriter, found.nestedHolders.get(0).writer);
-        Assert.assertTrue("Looked up " + lookups, lookups.get() > old.files.size());
-        Assert.assertTrue(requests + " requests for " + lookups + " lookups", requests.get() < lookups.get() / 2);
+        return FileWrapper.findNestedWritingSpaces(home, counting, new FileWrapper.MovedSubtree(), version).join();
+    }
+
+    /** A login that moves an account searches its home for writing spaces once, and moves them all */
+    @Test
+    public void aMoveSearchesTheHomeOnce() {
+        LargeAccount old = new LargeAccount();
+        Assert.assertEquals(1, timesSearched(old, () -> {}));
         old.assertMigrated();
+    }
+
+    /** Unless the home is written to between its move and that of the spaces in it */
+    @Test
+    public void aHomeWrittenToSinceItMovedIsSearchedAgain() {
+        LargeAccount old = new LargeAccount();
+        PublicKeyHash id = old.owner.signer.publicKeyHash;
+        AtomicBoolean made = new AtomicBoolean(false);
+        int searches = timesSearched(old, () -> {
+            if (made.get() || writerData(id, old.homeWriter).successor.isEmpty())
+                return;
+            made.set(true);
+            SigningKeyPair.HYBRID_WRITERS = false;
+            try {
+                mkdir(ensureSignedUp(old.owner.username, old.password, device(), crypto), old.home, "late");
+            } finally {
+                SigningKeyPair.HYBRID_WRITERS = true;
+            }
+        });
+        Assert.assertTrue(made.get());
+        Assert.assertEquals(2, searches);
+        old.assertMigrated();
+    }
+
+    /** How many times a login that moves the account looks up a file that nothing but a search of the home reads */
+    private static int timesSearched(LargeAccount old, Runnable onRead) {
+        byte[] file = old.owner.getByPath(old.ordinary).join().get().getPointer().capability.getMapKey();
+        AtomicInteger searches = new AtomicInteger();
+        NetworkAccess counting = device((call, a) -> {
+            if (call.equals("getChampLookup") && ((List<ChunkMirrorCap>) a[2]).stream().anyMatch(c -> Arrays.equals(c.mapKey, file)))
+                searches.incrementAndGet();
+            onRead.run();
+            return null;
+        }, WORKS, WORKS);
+        SigningKeyPair.HYBRID_WRITERS = true;
+        UserContext moved = ensureSignedUp(old.owner.username, old.password, counting, crypto);
+        Assert.assertFalse(moved.isMovingToHybridWriters().join());
+        return searches.get();
     }
 
     /** A search that can't read part of the home, here an ordinary file, stops the move, as it can't tell that there is

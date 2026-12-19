@@ -3354,55 +3354,59 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
         }
     }
 
-    /** Find the writing spaces nested in a directory's subtree, and the directory or link holding each one's cap,
-     *  without stopping at them or reading any file's chunks.
-     */
-    public static CompletableFuture<MovedSubtree> findNestedWritingSpaces(AbsoluteCapability dirCap,
-                                                                         NetworkAccess network,
-                                                                         MovedSubtree res,
-                                                                         Snapshot initialVersion) {
-        return findNestedWritingSpaces(dirCap, network, res, found -> false, initialVersion);
-    }
-
     // how many nodes a search looks up at once: a few full bulk requests
     private static final int SEARCH_BATCH_SIZE = 4 * ContentAddressedStorage.MAX_CHAMP_GETS;
 
-    /** The same, stopping once those found are enough */
+    /** Find the writing spaces nested in a directory's subtree, and the directory or link holding each one's cap,
+     *  without stopping at them or reading any file's chunks. Files are looked up too, as a link to one that is a
+     *  writing space of its own is listed in its directory just as a file is.
+     */
     public static CompletableFuture<MovedSubtree> findNestedWritingSpaces(AbsoluteCapability dirCap,
                                                                          NetworkAccess network,
                                                                          MovedSubtree res,
-                                                                         Predicate<MovedSubtree> enough,
                                                                          Snapshot initialVersion) {
-        if (enough.test(res))
-            return Futures.of(res);
-        return initialVersion.withWriter(dirCap.owner, dirCap.writer, network)
-                .thenCompose(version -> findNestedWritingSpaces(Collections.singletonList(dirCap), network, res, enough, version));
+        return initialVersion.withWriter(dirCap.owner, dirCap.writer, network).thenCompose(version -> {
+            List<AbsoluteCapability> pending = new ArrayList<>();
+            pending.add(dirCap);
+            CompletableFuture<MovedSubtree> done = new CompletableFuture<>();
+            findNestedWritingSpaces(pending, network, res, version, done);
+            return done;
+        });
     }
 
-    /** Files are looked up too, as a link to one that is a writing space of its own is listed in its directory just as
-     *  a file is.
+    /** A loop over all that is left to search, rather than a recursion into each directory, so that batches are full
+     *  even when directories are small, and the depth of futures doesn't grow with the tree.
      *
-     * @param nodes nodes of one writing space
+     * @param pending nodes of one writing space
      */
-    private static CompletableFuture<MovedSubtree> findNestedWritingSpaces(List<AbsoluteCapability> nodes,
-                                                                          NetworkAccess network,
-                                                                          MovedSubtree res,
-                                                                          Predicate<MovedSubtree> enough,
-                                                                          Snapshot version) {
-        List<List<AbsoluteCapability>> batches = new ArrayList<>();
-        for (int i = 0; i < nodes.size(); i += SEARCH_BATCH_SIZE)
-            batches.add(nodes.subList(i, Math.min(i + SEARCH_BATCH_SIZE, nodes.size())));
-        return Futures.reduceAll(batches, res, (r, batch) -> enough.test(r) ?
-                        Futures.of(r) :
-                        network.retrieveMetadataInWriter(batch, version)
-                                .thenCompose(found -> Futures.combineAllInOrder(found.stream()
-                                        .filter(n -> n.fileAccess.isDirectory())
-                                        .map(dir -> searchDirectory(dir, network, r, version))
-                                        .collect(Collectors.toList())))
-                                .thenCompose(next -> findNestedWritingSpaces(next.stream()
-                                        .flatMap(List::stream)
-                                        .collect(Collectors.toList()), network, r, enough, version)),
-                (a, b) -> b);
+    private static void findNestedWritingSpaces(List<AbsoluteCapability> pending,
+                                                NetworkAccess network,
+                                                MovedSubtree res,
+                                                Snapshot version,
+                                                CompletableFuture<MovedSubtree> done) {
+        while (! pending.isEmpty()) {
+            // from the end, so what is pending stays small
+            List<AbsoluteCapability> last = pending.subList(Math.max(0, pending.size() - SEARCH_BATCH_SIZE), pending.size());
+            List<AbsoluteCapability> batch = new ArrayList<>(last);
+            last.clear();
+            CompletableFuture<List<List<AbsoluteCapability>>> searched = network.retrieveMetadataInWriter(batch, version)
+                    .thenCompose(found -> Futures.combineAllInOrder(found.stream()
+                            .filter(n -> n.fileAccess.isDirectory())
+                            .map(dir -> searchDirectory(dir, network, res, version))
+                            .collect(Collectors.toList())));
+            if (! searched.isDone() || searched.isCompletedExceptionally()) {
+                searched.thenAccept(next -> {
+                    next.forEach(pending::addAll);
+                    findNestedWritingSpaces(pending, network, res, version, done);
+                }).exceptionally(t -> {
+                    done.completeExceptionally(t);
+                    return null;
+                });
+                return;
+            }
+            searched.thenAccept(next -> next.forEach(pending::addAll));
+        }
+        done.complete(res);
     }
 
     /** Note the writing spaces that are children in this chunk of a directory.

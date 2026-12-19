@@ -193,6 +193,19 @@ public class UserContext {
                                                         NetworkAccess network,
                                                         Crypto crypto,
                                                         Consumer<String> progressCallback) {
+        return signIn(username, password, mfa, cacheMfaLoginData, forceProxy, network, crypto, progressCallback, Optional.empty());
+    }
+
+    /** @param homeSearch what moving our home to a hybrid writer, just before this login, found in it */
+    private static CompletableFuture<UserContext> signIn(String username,
+                                                         String password,
+                                                         Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                         boolean cacheMfaLoginData,
+                                                         boolean forceProxy,
+                                                         NetworkAccess network,
+                                                         Crypto crypto,
+                                                         Consumer<String> progressCallback,
+                                                         Optional<Walk> homeSearch) {
         return Futures.asyncExceptionally(() -> getWriterDataCbor(network, username),
                 e ->  {
                     if (e.getMessage().contains("hash not present") || e.getMessage().contains("No pointer present for writer"))
@@ -232,17 +245,17 @@ public class UserContext {
                 // not from an identity whose replacement stopped part way: the chain may name the new one already, whose
                 // WriterData wouldn't get what we wrote under the old one
                 .thenCompose(ctx -> ctx.identityRotationFailed ? Futures.of(ctx) : ctx.startsHybridWriterMove().thenCompose(legacy -> legacy ?
-                        Futures.asyncExceptionally(() -> ctx.switchHomeToHybridWriter(progressCallback), t -> {
+                        Futures.asyncExceptionally(() -> ctx.moveHomeToHybridWriter(progressCallback).thenApply(Optional::of), t -> {
                                     LOG.log(Level.WARNING, "Couldn't move our home to a hybrid writer", t);
-                                    return Futures.of(false);
+                                    return Futures.of(Optional.<Walk>empty());
                                 })
                                 // silent, so the upgrade message stays up until the login finishes
-                                .thenCompose(switched -> switched ?
-                                        signIn(username, password, mfa, false, forceProxy, network, crypto, t -> {}) :
+                                .thenCompose(moved -> moved.isPresent() ?
+                                        signIn(username, password, mfa, false, forceProxy, network, crypto, t -> {}, moved) :
                                         Futures.of(ctx)) :
                         ctx.isMovingToHybridWriters().thenCompose(moving -> ! moving ?
                                 Futures.of(ctx) :
-                                Futures.asyncExceptionally(() -> ctx.finishMoveToHybridWriters(password, mfa, progressCallback), t -> {
+                                Futures.asyncExceptionally(() -> ctx.finishMoveToHybridWriters(password, mfa, progressCallback, homeSearch), t -> {
                                             LOG.log(Level.WARNING, "Couldn't finish moving to hybrid writers, which the next login retries", t);
                                             return Futures.of(false);
                                         })
@@ -653,6 +666,11 @@ public class UserContext {
      *  a CRQC can't forge our pointers. The next login finishes with finishMoveToHybridWriters.
      */
     public CompletableFuture<Boolean> switchHomeToHybridWriter(Consumer<String> progressCallback) {
+        return moveHomeToHybridWriter(progressCallback).thenApply(x -> true);
+    }
+
+    /** @return the writing spaces found in our home, as of its move */
+    private CompletableFuture<Walk> moveHomeToHybridWriter(Consumer<String> progressCallback) {
         progressCallback.accept(UPGRADING_MESSAGE);
         return getUserRoot().thenCompose(home -> getSharingFolder()
                 .thenCompose(sharing -> sharing.getChildren(crypto.hasher, network))
@@ -661,17 +679,18 @@ public class UserContext {
                         .filter(d -> d.isDirectory() && ! d.isLink() && d.writer().equals(home.writer()))
                         .map(FileWrapper::writableFilePointer)
                         .collect(Collectors.toList()))
-                // the spaces in it that its writer owns go with it, so are looked for before the move, if there are
-                // any, until each has been found
+                // the spaces in it that its writer owns, if any, go with it, so are looked for before the move
                 .thenCompose(sharingDirs -> home.version.withWriter(signer.publicKeyHash, home.writer(), network)
                         .thenCompose(v -> v.get(home.writer()).props.get().directOwnedKeys(signer.publicKeyHash, network.dhtClient, crypto.hasher)
                                 .thenCompose(owned -> owned.isEmpty() ?
-                                        Futures.of(new Walk(Optional.empty(), new FileWrapper.MovedSubtree(), true)) :
+                                        Futures.of(new Walk(Optional.empty(), new FileWrapper.MovedSubtree(), false)) :
                                         sharedSpaces(v).thenCompose(shared ->
-                                                nestedSpaces(home.getPointer().capability, v, owned, shared, true))))
-                        .thenCompose(walk -> switchSpace(home, signer, Optional.empty(), sharingDirs,
-                                new AtomicReference<>(walk), Collections.emptyMap()))))
-                .thenApply(x -> true);
+                                                nestedSpaces(home.getPointer().capability, v, owned, shared, Optional.empty()))))
+                        .thenCompose(walk -> {
+                            AtomicReference<Walk> walked = new AtomicReference<>(walk);
+                            return switchSpace(home, signer, Optional.empty(), sharingDirs, walked, Collections.emptyMap())
+                                    .thenApply(x -> walked.get());
+                        })));
     }
 
     /** Whether our identity is to be replaced by an SLH-DSA one, or the replacement has started. A legacy account's
@@ -1072,6 +1091,13 @@ public class UserContext {
     public CompletableFuture<Boolean> finishMoveToHybridWriters(String password,
                                                                Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
                                                                Consumer<String> progressCallback) {
+        return finishMoveToHybridWriters(password, mfa, progressCallback, Optional.empty());
+    }
+
+    private CompletableFuture<Boolean> finishMoveToHybridWriters(String password,
+                                                                Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                                Consumer<String> progressCallback,
+                                                                Optional<Walk> homeSearch) {
         // Not every client can make hybrid keys, so one with hybrid writers off can't be made to finish with them.
         // With its own it would move the nested spaces to Ed25519 writers, which nothing moves again
         if (! SigningKeyPair.HYBRID_WRITERS) {
@@ -1084,7 +1110,7 @@ public class UserContext {
         List<String> unsent = new ArrayList<>();
         return getUserRoot().thenCompose(home -> getWriterQuotas(owner)
                 .thenCompose(quotas -> sharedSpaces(home.version)
-                        .thenCompose(shared -> switchNestedSpaces(home, quotas, shared)))
+                        .thenCompose(shared -> switchNestedSpaces(home, quotas, shared, homeSearch)))
                 .thenCompose(x -> writeSynchronizer.applyComplexUpdate(owner, home.signingPair(),
                         (s, c) -> sharedWithCache.getAllShares(username, s)
                                 .thenCompose(shares -> Futures.reduceAll(shares.entrySet(), s,
@@ -1107,8 +1133,9 @@ public class UserContext {
      */
     private CompletableFuture<Boolean> switchNestedSpaces(FileWrapper space,
                                                          Map<PublicKeyHash, Long> quotas,
-                                                         Map<PublicKeyHash, FileWrapper.MovedSubtree> shared) {
-        return nestedSpaces(space.getPointer().capability, space.version, shared)
+                                                         Map<PublicKeyHash, FileWrapper.MovedSubtree> shared,
+                                                         Optional<Walk> earlier) {
+        return nestedSpaces(space.getPointer().capability, space.version, shared, earlier)
                 .thenCompose(walk -> switchNestedSpaces(space, walk.found, quotas, shared));
     }
 
@@ -1123,10 +1150,10 @@ public class UserContext {
                     if (nested.isEmpty() || ! nested.get().isWritable())
                         return Futures.of(b);
                     if (! n.cap.writer.isEd25519())
-                        return switchNestedSpaces(nested.get(), quotas, shared);
+                        return switchNestedSpaces(nested.get(), quotas, shared, Optional.empty());
                     // found once, before it moves, as the move takes along the spaces in it that its writer owns, and
                     // the spaces in it are then moved from what was found
-                    return Futures.asyncExceptionally(() -> nestedSpaces(n.cap, nested.get().version, shared).thenApply(Optional::of),
+                    return Futures.asyncExceptionally(() -> nestedSpaces(n.cap, nested.get().version, shared, Optional.empty()).thenApply(Optional::of),
                             t -> leftIfInvalid(n.cap.writer, t, Optional.<Walk>empty())).thenCompose(walk -> {
                         if (walk.isEmpty())
                             return Futures.of(b);
@@ -1140,29 +1167,25 @@ public class UserContext {
                 (a, b) -> a && b);
     }
 
-    /** The writing spaces nested in a space, as the shared ones in it, or a walk of its tree, found them. A walk for
-     *  only those its writer owns stops once it has found them all, so may not find every space in it.
+    /** The writing spaces nested in a space with a given tree, as the shared ones in it, or a walk of its tree, found
+     *  them
      */
     private static class Walk {
         final Optional<Multihash> tree;
         final FileWrapper.MovedSubtree found;
-        final boolean onlyOwned;
+        final boolean wholeTree;
 
-        Walk(Optional<Multihash> tree, FileWrapper.MovedSubtree found, boolean onlyOwned) {
+        Walk(Optional<Multihash> tree, FileWrapper.MovedSubtree found, boolean wholeTree) {
             this.tree = tree;
             this.found = found;
-            this.onlyOwned = onlyOwned;
+            this.wholeTree = wholeTree;
         }
     }
 
-    /** A walk of a space's tree, which, given the writers its writer owns, stops once it has found a writable cap to
-     *  a space of each, as moving the space needs
-     */
-    private CompletableFuture<Walk> walk(AbsoluteCapability space, Snapshot at, Optional<Set<PublicKeyHash>> owned) {
+    private CompletableFuture<Walk> walk(AbsoluteCapability space, Snapshot at) {
         return at.withWriter(space.owner, space.writer, network)
-                .thenCompose(v -> FileWrapper.findNestedWritingSpaces(space, network, new FileWrapper.MovedSubtree(),
-                                found -> owned.isPresent() && hasEach(found, owned.get()), v)
-                        .thenApply(found -> new Walk(v.get(space.writer).props.flatMap(wd -> wd.tree), found, owned.isPresent())));
+                .thenCompose(v -> FileWrapper.findNestedWritingSpaces(space, network, new FileWrapper.MovedSubtree(), v)
+                        .thenApply(found -> new Walk(v.get(space.writer).props.flatMap(wd -> wd.tree), found, true)));
     }
 
     /** Whether a writable cap to a space of each of the given writers has been found */
@@ -1177,28 +1200,33 @@ public class UserContext {
     /** The writing spaces nested in a space, for moving it, which needs one of each writer its writer owns: those
      *  shared from it, if they include them all, as sharing for writing is what makes a nested space, or else a walk
      *  of its tree, e.g. once a write share has been revoked, which leaves the folder a space of its own, owned by the
-     *  same writer, but no longer shared.
+     *  same writer, but no longer shared. An earlier walk does if the tree hasn't changed since.
      */
     private CompletableFuture<Walk> nestedSpaces(AbsoluteCapability space,
                                                  Snapshot at,
                                                  Set<PublicKeyHash> owned,
                                                  Map<PublicKeyHash, FileWrapper.MovedSubtree> shared,
-                                                 boolean onlyOwned) {
+                                                 Optional<Walk> earlier) {
         FileWrapper.MovedSubtree inSpace = shared.getOrDefault(space.writer, new FileWrapper.MovedSubtree());
-        if (! hasEach(inSpace, owned))
-            return walk(space, at, onlyOwned ? Optional.of(owned) : Optional.empty());
-        return at.withWriter(space.owner, space.writer, network)
-                .thenApply(v -> new Walk(v.get(space.writer).props.flatMap(wd -> wd.tree), inSpace, onlyOwned));
+        return at.withWriter(space.owner, space.writer, network).thenCompose(v -> {
+            Optional<Multihash> tree = v.get(space.writer).props.flatMap(wd -> wd.tree);
+            if (hasEach(inSpace, owned))
+                return Futures.of(new Walk(tree, inSpace, false));
+            return earlier.isPresent() && earlier.get().wholeTree && earlier.get().tree.equals(tree) ?
+                    Futures.of(earlier.get()) :
+                    walk(space, v);
+        });
     }
 
-    /** The same in the second step of the move, where a walk is in full, as the move goes on to each space found */
+    /** The same in the second step of the move */
     private CompletableFuture<Walk> nestedSpaces(AbsoluteCapability space,
                                                  Snapshot at,
-                                                 Map<PublicKeyHash, FileWrapper.MovedSubtree> shared) {
+                                                 Map<PublicKeyHash, FileWrapper.MovedSubtree> shared,
+                                                 Optional<Walk> earlier) {
         return at.withWriter(space.owner, space.writer, network)
                 .thenCompose(v -> v.get(space.writer).props.get().directOwnedKeys(space.owner, network.dhtClient, crypto.hasher)
                         .thenCompose(owned -> withoutRetired(space, owned, shared))
-                        .thenCompose(owned -> nestedSpaces(space, v, owned, shared, false)));
+                        .thenCompose(owned -> nestedSpaces(space, v, owned, shared, earlier)));
     }
 
     /** The writers a space's writer owns, less those it took over when their spaces moved to it, which have no space
@@ -1279,6 +1307,8 @@ public class UserContext {
      *  built from, so a concurrent write to it makes the commit fail and the move is tried again, rather than losing
      *  the write. A space that has moved already is left alone.
      *
+     * @param walked the spaces nested in it, and the tree they were found in. If that is the one moved, it becomes
+     *               the tree the move made of it
      * @return the new cap of the space
      */
     private CompletableFuture<WritableAbsoluteCapability> switchSpace(FileWrapper space,
@@ -1355,6 +1385,7 @@ public class UserContext {
                 Optional.of((BufferedNetworkAccess) network) :
                 Optional.empty();
         buffered.ifPresent(BufferedNetworkAccess::disableCommits);
+        AtomicReference<Optional<Multihash>> movedTree = new AtomicReference<>(Optional.empty());
         CompletableFuture<WritableAbsoluteCapability> switched = writeSynchronizer.applyComplexComputation(owner, parent,
                 (s, c) -> s.withWriter(owner, oldCap.writer, network).thenCompose(v0 -> {
                     CommittedWriterData oldVersion = v0.get(oldCap.writer);
@@ -1388,11 +1419,21 @@ public class UserContext {
                                             .thenCompose(v -> retireInPlace(oldSigner, v.get(oldSigner), oldCap, newCap,
                                                     from.map(f -> f.holderSigner.publicKeyHash), alsoLinked, v, c, tid))
                                             // later steps change the other writers, so the lock keeps only its own
-                                            .thenApply(v -> new Pair<>(new Snapshot(parent.publicKeyHash, v.get(parent.publicKeyHash)), newCap));
+                                            .thenApply(v -> {
+                                                movedTree.set(walked.get().tree.equals(oldVersion.props.get().tree) ?
+                                                        v.get(newSigner).props.get().tree :
+                                                        Optional.empty());
+                                                return new Pair<>(new Snapshot(parent.publicKeyHash, v.get(parent.publicKeyHash)), newCap);
+                                            });
                                 }, network.dhtClient));
                     });
                 }))
-                .thenApply(p -> p.right);
+                .thenApply(p -> {
+                    // only once it has landed, as another attempt compares the tree walked with the old writer's
+                    if (movedTree.get().isPresent())
+                        walked.set(new Walk(movedTree.get(), walked.get().found, walked.get().wholeTree));
+                    return p.right;
+                });
         return Futures.<WritableAbsoluteCapability>asyncExceptionally(() -> switched.thenApply(r -> {
                             buffered.ifPresent(BufferedNetworkAccess::enableCommits);
                             return r;
@@ -1428,7 +1469,7 @@ public class UserContext {
                     .map(n -> n.writer)
                     .collect(Collectors.toSet())
                     .containsAll(owned);
-            return (stale ? walk(space, at, last.onlyOwned ? Optional.of(owned) : Optional.empty()).thenApply(w -> {
+            return (stale ? walk(space, at).thenApply(w -> {
                         walked.set(w);
                         return w;
                     }) : Futures.of(last))
