@@ -11,7 +11,7 @@ public interface SqlSupplier {
 
     String createFollowRequestsTableCommand();
 
-    String insertTransactionCommand();
+    String insertTransactionCommand(int rows);
 
     String insertServerIdCommand();
 

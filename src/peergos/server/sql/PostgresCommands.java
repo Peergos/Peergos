@@ -59,8 +59,9 @@ public class PostgresCommands implements SqlSupplier {
     }
 
     @Override
-    public String insertTransactionCommand() {
-        return "INSERT INTO transactions (tid, owner, hash, time) VALUES(?, ?, ?, ?) ON CONFLICT DO NOTHING;";
+    public String insertTransactionCommand(int rows) {
+        return "INSERT INTO transactions (tid, owner, hash, time) VALUES " +
+                SqlSupplier.valuePlaceholders(4, rows) + " ON CONFLICT DO NOTHING;";
     }
 
     @Override
