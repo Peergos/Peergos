@@ -392,6 +392,16 @@ public class UserContext {
                 .exceptionally(Futures::logAndThrow);
     }
 
+    /** The salt the user's password is hashed with, or "" if none is recorded. A password change replaces it, so a
+     *  sign-in kept with another is from an old password. */
+    @JsMethod
+    public static CompletableFuture<String> getLoginSalt(String username, NetworkAccess network) {
+        return getWriterDataCbor(network, username)
+                .thenApply(pair -> WriterData.fromCbor(pair.right).generationAlgorithm
+                        .map(SecretGenerationAlgorithm::getExtraSalt)
+                        .orElse(""));
+    }
+
     /** Our identity's secret: the one the chain names, which is the previous identity part way through replacing it */
     private static SecretSigningKey identitySecret(UserStaticData.EntryPoints entries, PublicKeyHash controller) {
         return entries.previousIdentity
