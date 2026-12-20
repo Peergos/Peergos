@@ -149,9 +149,11 @@ Architecture
 5.0 Encryption
  - Private keys never leave the client node. Two random symmetric keys are generated for every file or directory (explicitly not convergent encryption, which leaks information)
 
-5.1 Post-quantum encryption
+5.1 Post-quantum cryptography
  - Files that haven't been shared with another user are already resistant to quantum computer based attacks. This is because the operations to decrypt them from logging in, to seeing plain-text, include only hashing and symmetric encryption, both of which are currently believed to not be significantly weakened with a quantum computer. 
- - Files that have been shared between users are, currently, vulnerable to a large enough quantum computer if an attacker is able to log the initial follow requests sent between the users (before the user retrieves and deletes them). This will be replaced with a post-quantum asymmetric algorithm as soon as a clear candidate arrives.  
+ - Sharing files between users relies on asymmetric encryption for the initial follow requests. These use a hybrid of X25519 and ML-KEM-1024, so an attacker who logs them now can't decrypt them later with a quantum computer unless ML-KEM is broken too.
+ - Writes are signed with a hybrid of Ed25519 and ML-DSA, so forging a change to a user's data requires breaking both.
+ - A user's identity key uses SLH-DSA, which relies only on the security of a hash function.
 
 6.0 Friend network
  - Anyone can send anyone else a "follow request". This amounts to "following" someone and is a one way protocol. This is stored in the target user's server, but the server cannot see who is sending the friend request (it is cryptographically blinded). 
