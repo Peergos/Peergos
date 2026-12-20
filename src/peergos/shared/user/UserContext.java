@@ -492,6 +492,8 @@ public class UserContext {
             // registered first, so the mirror bat costs no identity signature, which for an SLH-DSA identity is slow
             RequestAuthoriser authoriser = new RequestAuthoriser(username, signer, network, crypto);
             authKey.ifPresent(authoriser::usePrepared);
+            // begun now, so that the key's identity signature overlaps the reads below rather than following them
+            authoriser.homeAcceptsAuthKeys();
             return createOurFileTreeOnly(username, staticData, userData, network)
                     .thenCompose(root -> TofuCoreNode.load(username, root, network, crypto)
                             .thenCompose(tofuCorenode -> {
