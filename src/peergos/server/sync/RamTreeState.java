@@ -13,6 +13,7 @@ class RamTreeState implements SyncState {
     private final Set<String> dirs = new HashSet<>();
     private final Set<String> localDeletes = new HashSet<>();
     private final Set<String> remoteDeletes = new HashSet<>();
+    private final Set<String> unstorable = new HashSet<>();
     private final List<CopyOp> inProgress = new ArrayList<>();
     private final Map<String, Snapshot> versions = new HashMap<>();
     private final AtomicBoolean completedSync = new AtomicBoolean(false);
@@ -45,6 +46,17 @@ class RamTreeState implements SyncState {
     @Override
     public synchronized Snapshot getSnapshot(String basePath) {
         return versions.getOrDefault(basePath, new Snapshot(new HashMap<>()));
+    }
+
+    @Override
+    public synchronized Set<String> getUnstorable() {
+        return new HashSet<>(unstorable);
+    }
+
+    @Override
+    public synchronized void setUnstorable(Set<String> relPaths) {
+        unstorable.clear();
+        unstorable.addAll(relPaths);
     }
 
     @Override
