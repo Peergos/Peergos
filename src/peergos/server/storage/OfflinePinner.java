@@ -430,13 +430,18 @@ public class OfflinePinner {
             orphans.forEach(cache.pinned::delete);
             if (! orphans.isEmpty())
                 LOG.info("Removed " + orphans.size() + " unreferenced offline blocks");
+            // a crash can leave pinned blocks empty or lost: resolved again by the next refresh, which fetches them
+            for (WriterPins p : writers.values())
+                if (! p.blocks.stream().allMatch(cache.pinned::hasBlock))
+                    p.resolvedRoot = Optional.empty();
         } catch (Throwable t) {
             LOG.log(Level.WARNING, "Couldn't sweep offline blocks: " + t.getMessage(), t);
         }
     }
 
     private void load() {
-        if (! Files.exists(stateFile))
+        // empty, as a crash soon after it was written could leave it before writes were synced: no pins
+        if (stateFile.toFile().length() == 0)
             return;
         try {
             CborObject.CborMap m = (CborObject.CborMap) CborObject.fromByteArray(Files.readAllBytes(stateFile));
@@ -456,7 +461,11 @@ public class OfflinePinner {
             state.put("w", new CborObject.CborList(new ArrayList<>(writers.values())));
             state.put("p", new CborObject.CborList(new ArrayList<>(pins.values())));
             Path tmp = stateFile.resolveSibling(STATE_FILENAME + ".tmp");
-            Files.write(tmp, CborObject.CborMap.build(state).toByteArray());
+            // synced before the move, so a crash leaves the old state or the new one, never an empty file
+            try (FileOutputStream fout = new FileOutputStream(tmp.toFile())) {
+                fout.write(CborObject.CborMap.build(state).toByteArray());
+                fout.getFD().sync();
+            }
             Files.move(tmp, stateFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
