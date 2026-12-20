@@ -1,0 +1,218 @@
+package peergos.server.tests;
+
+import org.junit.*;
+import peergos.server.*;
+import peergos.server.storage.*;
+import peergos.shared.*;
+import peergos.shared.crypto.hash.*;
+import peergos.shared.io.ipfs.Cid;
+import peergos.shared.mutable.*;
+import peergos.shared.storage.*;
+import peergos.shared.storage.auth.*;
+import peergos.shared.user.fs.*;
+import peergos.shared.util.*;
+
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.stream.*;
+
+/** The local app acknowledges a page's blocks before the remote server has them, so whatever makes them reachable has to
+ *  wait for them, and fail if they didn't make it. */
+public class LocalAppStorageTests {
+
+    private static final Crypto crypto = Main.initCrypto();
+    private static final PublicKeyHash OWNER = new PublicKeyHash(RAMStorage.hashToCid("owner".getBytes(), true));
+    private static final String TID = "1", OTHER_TID = "2";
+
+    private static class Remote extends DelegatingStorage {
+        final List<CompletableFuture<Boolean>> writes = new CopyOnWriteArrayList<>();
+        final List<String> calls = new CopyOnWriteArrayList<>();
+        final List<CompletableFuture<Boolean>> reads = new CopyOnWriteArrayList<>();
+        volatile boolean hold = false;
+
+        Remote() {
+            super(null);
+        }
+
+        @Override
+        public ContentAddressedStorage directToOrigin() {
+            return this;
+        }
+
+        @Override
+        public CompletableFuture<List<Cid>> putRaw(PublicKeyHash owner, PublicKeyHash writer, List<byte[]> signatures,
+                                                   List<byte[]> blocks, TransactionId tid, ProgressConsumer<Long> progress) {
+            CompletableFuture<Boolean> write = new CompletableFuture<>();
+            writes.add(write);
+            if (! hold)
+                write.complete(true);
+            return write.thenApply(x -> blocks.stream().map(b -> RAMStorage.hashToCid(b, true)).collect(Collectors.toList()));
+        }
+
+        @Override
+        public CompletableFuture<List<Cid>> bulkCommit(PublicKeyHash owner, BulkCommit commit) {
+            calls.add("commit");
+            return Futures.of(Collections.emptyList());
+        }
+
+        @Override
+        public CompletableFuture<Boolean> closeTransaction(PublicKeyHash owner, TransactionId tid) {
+            calls.add("close");
+            return Futures.of(true);
+        }
+
+        @Override
+        public CompletableFuture<List<FragmentWithHash>> downloadFragments(PublicKeyHash owner, List<Cid> hashes, List<BatWithId> bats,
+                                                                           Hasher h, ProgressConsumer<Long> monitor, double factor) {
+            CompletableFuture<Boolean> read = new CompletableFuture<>();
+            reads.add(read);
+            monitor.accept(7L);
+            return read.thenApply(x -> hashes.stream()
+                    .map(c -> new FragmentWithHash(new Fragment(c.toBytes()), Optional.of(c)))
+                    .collect(Collectors.toList()));
+        }
+    }
+
+    private static byte[] block(int seed) {
+        byte[] res = new byte[1024 * 1024];
+        new Random(seed).nextBytes(res);
+        return res;
+    }
+
+    private static CompletableFuture<List<Cid>> put(LocalAppStorage storage, int seed, String tid) {
+        return storage.putRaw(OWNER, OWNER, List.of(new byte[64]), List.of(block(seed)), new TransactionId(tid), x -> {});
+    }
+
+    // each request parses its own instance of the transaction's id
+    private static BulkCommit commit(String tid) {
+        return new BulkCommit(Optional.of(new TransactionId(tid)), Collections.emptyList());
+    }
+
+    /** Quick writes first, so that later ones are acknowledged early */
+    private static LocalAppStorage onFastLink(Remote remote) {
+        LocalAppStorage storage = new LocalAppStorage(remote, crypto.hasher);
+        for (int i = 0; i < 4; i++)
+            put(storage, i, TID).join();
+        remote.writes.clear();
+        remote.hold = true;
+        return storage;
+    }
+
+    @Test
+    public void firstWriteIsNotAcknowledgedEarly() {
+        Remote remote = new Remote();
+        remote.hold = true;
+        CompletableFuture<List<Cid>> put = put(new LocalAppStorage(remote, crypto.hasher), 1, TID);
+        Assert.assertFalse(put.isDone());
+        remote.writes.get(0).complete(true);
+        Assert.assertEquals(List.of(RAMStorage.hashToCid(block(1), true)), put.join());
+    }
+
+    @Test
+    public void commitWaitsForAcknowledgedBlocks() {
+        Remote remote = new Remote();
+        LocalAppStorage storage = onFastLink(remote);
+        Assert.assertEquals(List.of(RAMStorage.hashToCid(block(10), true)), put(storage, 10, TID).join());
+        put(storage, 11, TID).join();
+
+        CompletableFuture<List<Cid>> commit = storage.bulkCommit(OWNER, commit(TID));
+        remote.writes.get(0).complete(true);
+        Assert.assertFalse(commit.isDone());
+        Assert.assertEquals(List.of(), remote.calls);
+        remote.writes.get(1).complete(true);
+        commit.join();
+        Assert.assertEquals(List.of("commit"), remote.calls);
+    }
+
+    @Test
+    public void commitFailsIfAnAcknowledgedBlockDid() {
+        Remote remote = new Remote();
+        LocalAppStorage storage = onFastLink(remote);
+        put(storage, 10, TID).join();
+        remote.writes.get(0).completeExceptionally(new IllegalStateException("Storage quota reached!"));
+        try {
+            storage.bulkCommit(OWNER, commit(TID)).join();
+            Assert.fail("Committed without its blocks!");
+        } catch (CompletionException e) {
+            Assert.assertEquals("Storage quota reached!", peergos.shared.util.Exceptions.getRootCause(e).getMessage());
+        }
+        Assert.assertEquals(List.of(), remote.calls);
+        // another transaction's commit doesn't depend on it
+        storage.bulkCommit(OWNER, commit(OTHER_TID)).join();
+    }
+
+    @Test
+    public void transactionCloseAndPointerUpdatesWait() {
+        Remote remote = new Remote();
+        LocalAppStorage storage = onFastLink(remote);
+        MutablePointers pointers = storage.afterWrites(new MutablePointers() {
+            @Override
+            public CompletableFuture<Boolean> setPointer(PublicKeyHash owner, PublicKeyHash writer, byte[] signed) {
+                remote.calls.add("pointer");
+                return Futures.of(true);
+            }
+
+            @Override
+            public CompletableFuture<Boolean> setPointers(PublicKeyHash owner, List<SignedPointerUpdate> updates) {
+                remote.calls.add("pointers");
+                return Futures.of(true);
+            }
+
+            @Override
+            public CompletableFuture<Optional<byte[]>> getPointer(PublicKeyHash owner, PublicKeyHash writer) {
+                return Futures.of(Optional.empty());
+            }
+
+            @Override
+            public MutablePointers clearCache() {
+                return this;
+            }
+        });
+        put(storage, 10, TID).join();
+        CompletableFuture<Boolean> one = pointers.setPointer(OWNER, OWNER, new byte[0]);
+        CompletableFuture<Boolean> many = pointers.setPointers(OWNER, Collections.emptyList());
+        CompletableFuture<Boolean> close = storage.closeTransaction(OWNER, new TransactionId(TID));
+        Assert.assertEquals(List.of(), remote.calls);
+        remote.writes.get(0).complete(true);
+        one.join();
+        many.join();
+        close.join();
+        Assert.assertEquals(Set.of("pointer", "pointers", "close"), new HashSet<>(remote.calls));
+    }
+
+    @Test
+    public void unwrittenBytesAreBounded() {
+        Remote remote = new Remote();
+        LocalAppStorage storage = onFastLink(remote);
+        List<CompletableFuture<List<Cid>>> puts = IntStream.range(0, 6)
+                .mapToObj(i -> put(storage, 10 + i, TID))
+                .collect(Collectors.toList());
+        // as many as the 4 quick writes before allow
+        Assert.assertEquals(4, puts.stream().filter(CompletableFuture::isDone).count());
+        Assert.assertEquals(6, remote.writes.size());
+    }
+
+    @Test
+    public void chunkReadReportsProgressAndIsFetchedOnce() {
+        Remote remote = new Remote();
+        LocalAppStorage storage = new LocalAppStorage(remote, crypto.hasher);
+        List<Cid> cids = List.of(RAMStorage.hashToCid(block(1), true), RAMStorage.hashToCid(block(2), true));
+        List<BlockMirrorCap> caps = cids.stream().map(c -> new BlockMirrorCap(c, Optional.empty())).collect(Collectors.toList());
+
+        ChunkBlocks partial = storage.readChunkBlocks(OWNER, caps).join();
+        Assert.assertEquals(7, partial.bytesDone);
+        Assert.assertTrue(partial.blocks.isEmpty());
+        CompletableFuture<ChunkBlocks> rest = storage.readChunkBlocks(OWNER, caps);
+        remote.reads.get(0).complete(true);
+        ChunkBlocks done = ChunkBlocks.fromCbor(rest.join().toCbor());
+        Assert.assertEquals(1, remote.reads.size());
+        Assert.assertArrayEquals(cids.get(1).toBytes(), done.blocks.get(1));
+    }
+
+    @Test
+    public void chunkReadsAreAdvertisedOnlyByTheLocalApp() {
+        BlockStoreProperties plain = BlockStoreProperties.empty();
+        Assert.assertFalse(BlockStoreProperties.fromCbor(plain.toCbor()).chunkReads);
+        Assert.assertTrue(BlockStoreProperties.fromCbor(plain.withChunkReads().toCbor()).chunkReads);
+    }
+}

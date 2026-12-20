@@ -38,8 +38,8 @@ public class LazyInputStreamCombiner implements AsyncReader {
     private final Map<Long, Pair<byte[], AbsoluteCapability>> bufferedChunks = new ConcurrentHashMap<>(); // and next chunk pointer
     private final Map<Long, CompletableFuture<Pair<byte[], AbsoluteCapability>>> inProgress = new ConcurrentHashMap<>();
     private final int nBufferedChunks;
-    // how long the last chunk took to arrive: where that is quick, more chunks ahead cost nothing,
-    // and where it is slow, a seek's chunk would wait behind them
+    // how long the last chunk took to arrive, over the number arriving together: where that is quick, more chunks
+    // ahead cost nothing, and where it is slow, a seek's chunk would wait behind them
     private volatile long lastChunkMillis = -1;
     private long globalIndex; // index of beginning of current chunk in file
     private byte[] currentChunk;
@@ -99,25 +99,13 @@ public class LazyInputStreamCombiner implements AsyncReader {
         if (globalIndexCopy + chunkSize > totalLength)
             return;
 
-        long lastBufferedChunkInSequence = globalIndexCopy;
-        for (int i=1; i <= nChunks; i++) {
-            if (! bufferedChunks.containsKey(lastBufferedChunkInSequence + i * chunkSize)) {
-                lastBufferedChunkInSequence = lastBufferedChunkInSequence + (i-1) * chunkSize;
-                break;
-            }
-        }
-        if (lastBufferedChunkInSequence + nChunks * chunkSize >= totalLength)
-            nChunks = (int) ((totalLength - lastBufferedChunkInSequence - 1) / chunkSize);
-        if (nChunks == 0)
+        // always keep the next nChunks on their way, rather than waiting for a batch to drain
+        int count = (int) Math.min(nChunks, (totalLength - globalIndexCopy - 1) / chunkSize);
+        Pair<byte[], AbsoluteCapability> current = bufferedChunks.get(globalIndexCopy);
+        if (count <= 0 || current == null)
             return;
-
-        int finalCount = nChunks;
-        AbsoluteCapability nextChunkCap = bufferedChunks.get(lastBufferedChunkInSequence).right;
-
-        long finalBufferedChunk = lastBufferedChunkInSequence;
-//        LOG.info("Prefetching " + finalCount + " chunks, starting from chunk " + (lastBufferedChunkInSequence / chunkSize + 1));
-        FileProperties.calculateSubsequentMapKeys(streamSecret.get(), nextChunkCap.getMapKey(), nextChunkCap.bat, finalCount - 1, crypto.hasher)
-                .thenAccept(mapKeys -> parallelChunksDownload(finalCount, finalBufferedChunk, mapKeys, nextChunkCap));
+        FileProperties.calculateSubsequentMapKeys(streamSecret.get(), current.right.getMapKey(), current.right.bat, count - 1, crypto.hasher)
+                .thenAccept(mapKeys -> parallelChunksDownload(count, globalIndexCopy, mapKeys, current.right));
     }
 
     private void parallelChunksDownload(int finalCount,
@@ -141,17 +129,25 @@ public class LazyInputStreamCombiner implements AsyncReader {
         Pair<byte[], AbsoluteCapability> existing = bufferedChunks.get(chunkOffset);
         if (existing != null)
             return Futures.of(existing);
-        CompletableFuture<Pair<byte[], AbsoluteCapability>> pending = inProgress.get(chunkOffset);
+        CompletableFuture<Pair<byte[], AbsoluteCapability>> pending = inProgress.putIfAbsent(chunkOffset, new CompletableFuture<>());
         if (pending != null)
             return pending;
-        inProgress.put(chunkOffset, new CompletableFuture<>());
+        // it may have arrived between those two checks
+        Pair<byte[], AbsoluteCapability> arrived = bufferedChunks.get(chunkOffset);
+        if (arrived != null) {
+            CompletableFuture<Pair<byte[], AbsoluteCapability>> ours = inProgress.remove(chunkOffset);
+            if (ours != null)
+                ours.complete(arrived);
+            return Futures.of(arrived);
+        }
+        int arrivingAtStart = inProgress.size();
 
 //        LOG.info("Downloading chunk " + (chunkOffset / chunkSize));
         long start = System.currentTimeMillis();
         return getSubsequentMetadata(cap, 0)
                 .thenCompose(access -> getChunk(access, cap.getMapKey(), cap.bat, len))
                 .thenApply(p -> {
-                    lastChunkMillis = System.currentTimeMillis() - start;
+                    lastChunkMillis = (System.currentTimeMillis() - start) / Math.max(1, Math.max(arrivingAtStart, inProgress.size()));
                     Pair<byte[], AbsoluteCapability> res = new Pair<>(p.left, p.right);
                     bufferedChunks.put(chunkOffset, res);
                     CompletableFuture<Pair<byte[], AbsoluteCapability>> fut = inProgress.remove(chunkOffset);
@@ -301,7 +297,7 @@ public class LazyInputStreamCombiner implements AsyncReader {
         long globalOffset = globalIndex + index;
 
         boolean fastLink = lastChunkMillis >= 0 && lastChunkMillis < 1000;
-        prefetch(Math.min(fastLink ? 5 : 2, nBufferedChunks));
+        prefetch(Math.min(fastLink ? 8 : 2, nBufferedChunks));
 
         if (available >= length) // we are done
             return CompletableFuture.completedFuture(length);

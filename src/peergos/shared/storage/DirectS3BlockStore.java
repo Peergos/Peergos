@@ -24,8 +24,9 @@ import java.util.stream.*;
 public class DirectS3BlockStore implements ContentAddressedStorage {
 
     public static final int MAX_SMALL_BLOCK_SIZE = 100 * 1024;
-    /** A browser allows 6 connections per host, and the uploads are what should be using them. */
-    private static final int CONCURRENT_DIRECT_UPLOADS = 6;
+    /** Enough to fill a fast, distant link, without so many sharing it that each crawls. A browser makes 6 of them at once. */
+    private static final int CONCURRENT_DIRECT_UPLOADS = 24;
+    private final AsyncSemaphore uploads = new AsyncSemaphore(CONCURRENT_DIRECT_UPLOADS);
     private volatile boolean batchAuthSupported = true;
 
     private final boolean directWrites, publicReads, authedReads;
@@ -262,13 +263,11 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
         return Exceptions.isUnimplemented(t);
     }
 
-    /** Put each block to the url it was authorised for, a few at a time so a browser isn't starved of
-     *  connections. One auth call can now cover more blocks than we want to upload at once.
+    /** Put each block to the url it was authorised for, a limited number at a time across every call
      */
     private CompletableFuture<List<Cid>> uploadToUrls(List<PresignedUrl> preAuthed,
                                                       List<byte[]> blocks,
                                                       ProgressConsumer<Long> progressCounter) {
-        AsyncSemaphore concurrency = new AsyncSemaphore(CONCURRENT_DIRECT_UPLOADS);
         List<CompletableFuture<Cid>> futures = new ArrayList<>();
         for (int i = 0; i < blocks.size(); i++) {
             PresignedUrl url = preAuthed.get(i);
@@ -277,7 +276,7 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
             int finalI = i;
             // Allow at least 60s, plus 1ms per 50 bytes (~20KB/s minimum assumed throughput)
             int timeoutMillis = (int) Math.max(60_000, size / 50);
-            CompletableFuture<Cid> work = concurrency.acquire()
+            CompletableFuture<Cid> work = uploads.acquire()
                     .thenCompose(v -> RetryStorage.runWithRetry(7,
                                     () -> direct.put(url.base, blocks.get(finalI), url.fields, timeoutMillis))
                             .thenApply(x -> {
@@ -285,11 +284,11 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
                                 return targetName;
                             }));
             work.exceptionally(t -> {
-                concurrency.release();
+                uploads.release();
                 return null;
             });
             futures.add(work.thenApply(r -> {
-                concurrency.release();
+                uploads.release();
                 return r;
             }));
         }
