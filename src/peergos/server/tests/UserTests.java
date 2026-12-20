@@ -777,9 +777,11 @@ public abstract class UserTests {
         Pair<PublicKeyHash, PublicBoxingKey> keyPairs = userContext.getPublicKeys(username).join().get();
         PublicBoxingKey initialBoxer = keyPairs.right;
         PublicKeyHash initialIdentity = keyPairs.left;
+        String salt = UserContext.getLoginSalt(username, network.clear()).join();
         String newPassword = "newPassword";
         UserContext updated = userContext.changePassword(password, newPassword, UserTests::noMfa).join();
         UserValidity.checkUserValidity(network, username);
+        Assert.assertNotEquals("a password change gives a new salt", salt, UserContext.getLoginSalt(username, network.clear()).join());
 
         Pair<PublicKeyHash, PublicBoxingKey> updatedPairs = updated.getPublicKeys(username).join().get();
         PublicBoxingKey newBoxer = updatedPairs.right;
