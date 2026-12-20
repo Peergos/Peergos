@@ -136,6 +136,8 @@ public class Cid extends Multihash {
     public static Cid decode(String v) {
         if (v.length() < 2)
             throw new IllegalStateException("Cid too short!");
+        if (v.length() > Multihash.MAX_TEXT_LENGTH)
+            throw new IllegalStateException("Cid too long!");
 
         // support legacy format
         if (v.length() == 46 && v.startsWith("Qm"))

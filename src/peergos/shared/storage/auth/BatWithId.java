@@ -29,6 +29,8 @@ public class BatWithId implements Cborable {
     }
 
     public static BatWithId decode(String in) {
+        if (in.length() > Cid.MAX_TEXT_LENGTH)
+            throw new IllegalStateException("Bat too long!");
         return fromCbor(CborObject.fromByteArray(Multibase.decode(in)));
     }
 

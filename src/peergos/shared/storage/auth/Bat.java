@@ -33,6 +33,8 @@ public class Bat implements Cborable {
     }
 
     public static Bat fromString(String encoded) {
+        if (encoded.length() > Cid.MAX_TEXT_LENGTH)
+            throw new IllegalStateException("Bat too long!");
         return new Bat(Multibase.decode(encoded));
     }
 

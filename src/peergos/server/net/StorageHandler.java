@@ -173,6 +173,9 @@ public class StorageHandler implements HttpHandler {
 
                     if (params.containsKey("caps")) {
                         try {
+                            // at most MAX_CHAMP_GETS caps, far shorter than this, so longer isn't decoded
+                            if (last.apply("caps").length() > Multihash.MAX_TEXT_LENGTH)
+                                throw new IllegalStateException("Caps too long!");
                             byte[] capsRaw = Multibase.decode(last.apply("caps"));
                             List<ChunkMirrorCap> caps = ((CborObject.CborList) CborObject.fromByteArray(capsRaw)).map(ChunkMirrorCap::fromCbor);
                             if (caps.size() > MAX_CHAMP_GETS)
