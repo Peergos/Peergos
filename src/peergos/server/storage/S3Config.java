@@ -78,6 +78,10 @@ public class S3Config {
         return Optional.of(build(a, Optional.empty()).s3UploaderUrl());
     }
 
+    static boolean isBackblaze(String regionEndpoint) {
+        return regionEndpoint.equals("backblazeb2.com") || regionEndpoint.endsWith(".backblazeb2.com");
+    }
+
     public static boolean useS3(Args a) {
         return a.hasArg("s3.bucket");
     }
@@ -95,7 +99,9 @@ public class S3Config {
         String regionEndpoint = a.getArg(prefix.orElse("") + "s3.region.endpoint", bucket + ".amazonaws.com");
         boolean glacier = a.getBoolean(prefix.orElse("") + "use-glacier", false);
         Optional<String> storageClass = glacier ? Optional.of("GLACIER") : Optional.empty();
-        boolean bothHostStyles = a.getBoolean(prefix.orElse("") + "s3.both-host-styles", false);
+        // on by default only where we know path style requests work
+        String bothArg = prefix.orElse("") + "s3.both-host-styles";
+        boolean bothHostStyles = a.hasArg(bothArg) ? a.getBoolean(bothArg) : isBackblaze(regionEndpoint);
         return new S3Config(path, bucket, region, accessKey, secretKey, regionEndpoint, storageClass, bothHostStyles);
     }
 
@@ -107,7 +113,12 @@ public class S3Config {
         if (! useS3(a))
             return Collections.emptyList();
         Optional<String> publicReads = getPublicReadUrl(a);
-        List<String> res = new ArrayList<>(S3Config.build(a,  Optional.empty()).signingHosts());
+        S3Config config = S3Config.build(a,  Optional.empty());
+        List<String> res = new ArrayList<>();
+        res.add(config.getHost());
+        // the path style host is shared by every bucket there, so only this one's path, or the page could write to any of them
+        if (config.bothHostStyles)
+            res.add(config.pathStyleHost() + "/" + config.pathStyleFolder());
         publicReads.ifPresent(url -> res.add(url.replaceFirst("^https?://", "")));
         return res;
     }

@@ -31,10 +31,29 @@ public class S3HostStylesTests {
     }
 
     @Test
-    public void bothHostsAreInTheContentSecurityPolicy() {
-        Args a = Args.parse(new String[] {"-s3.bucket", "bucket", "-s3.region", "r", "-s3.region.endpoint", "s3.r.example.com",
-                "-s3.both-host-styles", "true"});
-        Assert.assertEquals(List.of("bucket.s3.r.example.com", "s3.r.example.com"), S3Config.getBlockstoreDomains(a));
+    public void theSharedHostIsInTheContentSecurityPolicyOnlyForThisBucket() {
+        String[] base = {"-s3.bucket", "bucket", "-s3.region", "r", "-s3.region.endpoint", "s3.r.example.com"};
+        Assert.assertEquals(List.of("bucket.s3.r.example.com"), S3Config.getBlockstoreDomains(Args.parse(base)));
+
+        Args both = Args.parse(base).with("s3.both-host-styles", "true");
+        Assert.assertEquals(List.of("bucket.s3.r.example.com", "s3.r.example.com/bucket/"), S3Config.getBlockstoreDomains(both));
+
+        Args withPath = both.with("s3.path", "blocks");
+        Assert.assertEquals(List.of("bucket.s3.r.example.com", "s3.r.example.com/bucket/blocks/"), S3Config.getBlockstoreDomains(withPath));
+    }
+
+    @Test
+    public void onByDefaultOnlyForBackblaze() {
+        String[] backblaze = {"-s3.bucket", "bucket", "-s3.region", "us-east-005", "-s3.region.endpoint", "s3.us-east-005.backblazeb2.com"};
+        Assert.assertTrue(S3Config.build(Args.parse(backblaze), Optional.empty()).bothHostStyles);
+        Assert.assertFalse(S3Config.build(Args.parse(backblaze).with("s3.both-host-styles", "false"), Optional.empty()).bothHostStyles);
+
+        String[] other = {"-s3.bucket", "bucket", "-s3.region", "r", "-s3.region.endpoint", "s3.r.amazonaws.com"};
+        Assert.assertFalse(S3Config.build(Args.parse(other), Optional.empty()).bothHostStyles);
+        Assert.assertTrue(S3Config.build(Args.parse(other).with("s3.both-host-styles", "true"), Optional.empty()).bothHostStyles);
+
+        String[] lookalike = {"-s3.bucket", "bucket", "-s3.region", "r", "-s3.region.endpoint", "s3.notbackblazeb2.com"};
+        Assert.assertFalse(S3Config.build(Args.parse(lookalike), Optional.empty()).bothHostStyles);
     }
 
     @Test
