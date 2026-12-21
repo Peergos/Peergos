@@ -128,6 +128,7 @@ public class MoveAcrossWritingSpacesTests {
 
         move(owner, f, t, "f");
         Path moved = t.resolve("f");
+        Assert.assertNotEquals(writer(owner, t), writer(owner, moved));
         owner.getByPath(moved).join().get().rename("renamed", owner.getByPath(t).join().get(), moved, owner).join();
 
         UserContext fresh = signIn(owner.username);
