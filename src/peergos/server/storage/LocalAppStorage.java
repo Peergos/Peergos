@@ -26,8 +26,8 @@ public class LocalAppStorage extends DelegatingStorage {
     private final Hasher hasher;
     private final Map<PublicKeyHash, Map<String, Set<CompletableFuture<?>>>> unconfirmed = new HashMap<>();
     /** How much may be acknowledged but not written. It grows while writes are quick, so on a slow link what a commit
-     *  has to wait for stays well inside its timeout. */
-    private long window = 0;
+     *  has to wait for stays well inside its timeout. It starts where that holds down to about 1 Mbit/s. */
+    private long window = 8 * 1024 * 1024;
     private long unwritten = 0;
     private final Map<List<Cid>, ChunkRead> reads = new ConcurrentHashMap<>();
 

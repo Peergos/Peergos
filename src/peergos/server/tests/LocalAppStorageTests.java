@@ -99,13 +99,17 @@ public class LocalAppStorageTests {
     }
 
     @Test
-    public void firstWriteIsNotAcknowledgedEarly() {
+    public void onlyTheStartingWindowIsAcknowledgedBeforeAnyWriteFinishes() {
         Remote remote = new Remote();
         remote.hold = true;
-        CompletableFuture<List<Cid>> put = put(new LocalAppStorage(remote, crypto.hasher), 1, TID);
-        Assert.assertFalse(put.isDone());
-        remote.writes.get(0).complete(true);
-        Assert.assertEquals(List.of(RAMStorage.hashToCid(block(1), true)), put.join());
+        LocalAppStorage storage = new LocalAppStorage(remote, crypto.hasher);
+        List<CompletableFuture<List<Cid>>> puts = IntStream.range(0, 9)
+                .mapToObj(i -> put(storage, i, TID))
+                .collect(Collectors.toList());
+        Assert.assertEquals(8, puts.stream().filter(CompletableFuture::isDone).count());
+        Assert.assertFalse(puts.get(8).isDone());
+        remote.writes.get(8).complete(true);
+        Assert.assertEquals(List.of(RAMStorage.hashToCid(block(8), true)), puts.get(8).join());
     }
 
     @Test
@@ -184,12 +188,12 @@ public class LocalAppStorageTests {
     public void unwrittenBytesAreBounded() {
         Remote remote = new Remote();
         LocalAppStorage storage = onFastLink(remote);
-        List<CompletableFuture<List<Cid>>> puts = IntStream.range(0, 6)
+        List<CompletableFuture<List<Cid>>> puts = IntStream.range(0, 14)
                 .mapToObj(i -> put(storage, 10 + i, TID))
                 .collect(Collectors.toList());
-        // as many as the 4 quick writes before allow
-        Assert.assertEquals(4, puts.stream().filter(CompletableFuture::isDone).count());
-        Assert.assertEquals(6, remote.writes.size());
+        // as many as the starting window and the 4 quick writes before allow
+        Assert.assertEquals(12, puts.stream().filter(CompletableFuture::isDone).count());
+        Assert.assertEquals(14, remote.writes.size());
     }
 
     @Test

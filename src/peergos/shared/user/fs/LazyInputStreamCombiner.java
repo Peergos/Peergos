@@ -37,6 +37,8 @@ public class LazyInputStreamCombiner implements AsyncReader {
 
     private final Map<Long, Pair<byte[], AbsoluteCapability>> bufferedChunks = new ConcurrentHashMap<>(); // and next chunk pointer
     private final Map<Long, CompletableFuture<Pair<byte[], AbsoluteCapability>>> inProgress = new ConcurrentHashMap<>();
+    /** Metadata of the chunks just past those being fetched, so each can start on its data as soon as it is reached */
+    private final Map<Long, CompletableFuture<Optional<CryptreeNode>>> metadataAhead = new ConcurrentHashMap<>();
     private final int nBufferedChunks;
     // how long the last chunk took to arrive, over the number arriving together: where that is quick, more chunks
     // ahead cost nothing, and where it is slow, a seek's chunk would wait behind them
@@ -104,8 +106,20 @@ public class LazyInputStreamCombiner implements AsyncReader {
         Pair<byte[], AbsoluteCapability> current = bufferedChunks.get(globalIndexCopy);
         if (count <= 0 || current == null)
             return;
-        FileProperties.calculateSubsequentMapKeys(streamSecret.get(), current.right.getMapKey(), current.right.bat, count - 1, crypto.hasher)
-                .thenAccept(mapKeys -> parallelChunksDownload(count, globalIndexCopy, mapKeys, current.right));
+        int ahead = (int) Math.min(2L * count, (totalLength - globalIndexCopy - 1) / chunkSize);
+        metadataAhead.keySet().removeIf(offset -> offset <= globalIndexCopy || offset > globalIndexCopy + (long) ahead * chunkSize);
+        FileProperties.calculateSubsequentMapKeys(streamSecret.get(), current.right.getMapKey(), current.right.bat, ahead - 1, crypto.hasher)
+                .thenAccept(mapKeys -> {
+                    parallelChunksDownload(count, globalIndexCopy, mapKeys, current.right);
+                    for (int i = count + 1; i <= ahead; i++) {
+                        long chunkOffset = globalIndexCopy + (long) i * chunkSize;
+                        if (inProgress.containsKey(chunkOffset) || bufferedChunks.containsKey(chunkOffset))
+                            continue;
+                        Pair<byte[], Optional<Bat>> mapKey = mapKeys.get(i - 1);
+                        metadataAhead.computeIfAbsent(chunkOffset,
+                                o -> network.getMetadata(version, current.right.withMapKey(mapKey.left, mapKey.right)));
+                    }
+                });
     }
 
     private void parallelChunksDownload(int finalCount,
@@ -144,7 +158,12 @@ public class LazyInputStreamCombiner implements AsyncReader {
 
 //        LOG.info("Downloading chunk " + (chunkOffset / chunkSize));
         long start = System.currentTimeMillis();
-        return getSubsequentMetadata(cap, 0)
+        CompletableFuture<Optional<CryptreeNode>> ahead = metadataAhead.remove(chunkOffset);
+        CompletableFuture<CryptreeNode> metadata = ahead == null ?
+                getSubsequentMetadata(cap, 0) :
+                Futures.asyncExceptionally(() -> ahead, t -> Futures.of(Optional.<CryptreeNode>empty()))
+                        .thenCompose(found -> metadataOf(found, cap));
+        return metadata
                 .thenCompose(access -> getChunk(access, cap.getMapKey(), cap.bat, len))
                 .thenApply(p -> {
                     lastChunkMillis = (System.currentTimeMillis() - start) / Math.max(1, Math.max(arrivingAtStart, inProgress.size()));
@@ -161,6 +180,12 @@ public class LazyInputStreamCombiner implements AsyncReader {
                         fut.completeExceptionally(t);
                     throw new RuntimeException(t);
                 });
+    }
+
+    private CompletableFuture<CryptreeNode> metadataOf(Optional<CryptreeNode> found, AbsoluteCapability cap) {
+        if (found.isPresent())
+            return Futures.of(found.get());
+        return getSubsequentMetadata(cap, 0);
     }
 
     private CompletableFuture<Pair<byte[], AbsoluteCapability>> getChunk(CryptreeNode access, byte[] chunkLocation, Optional<Bat> bat, int truncateTo) {
