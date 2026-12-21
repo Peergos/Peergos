@@ -353,7 +353,8 @@ public class NetworkAccess {
         BatCave batCave = new HttpBatCave(apiPoster, p2pPoster);
         RetryMutablePointers retryMutable = new RetryMutablePointers(httpMutable);
         return buildBuffered(p2pDht, batCave, core, account, retryMutable, mutableCacheTime, httpSocial,
-                new HttpInstanceAdmin(apiPoster), httpUsage, serverMessager, hasher, usernames, isJavascript);
+                new HttpInstanceAdmin(apiPoster), httpUsage, serverMessager, hasher, usernames, isJavascript,
+                localDht instanceof ChunkReadStorage);
     }
 
     public static NetworkAccess buildBuffered(ContentAddressedStorage dht,
@@ -369,6 +370,24 @@ public class NetworkAccess {
                                                Hasher hasher,
                                                List<String> usernames,
                                                boolean isJavascript) {
+        return buildBuffered(dht, batCave, coreNode, account, mutable, mutableCacheTime, social, instanceAdmin, usage,
+                serverMessager, hasher, usernames, isJavascript, false);
+    }
+
+    public static NetworkAccess buildBuffered(ContentAddressedStorage dht,
+                                              BatCave batCave,
+                                              CoreNode coreNode,
+                                              Account account,
+                                              MutablePointers mutable,
+                                              int mutableCacheTime,
+                                              SocialNetwork social,
+                                              InstanceAdmin instanceAdmin,
+                                              SpaceUsage usage,
+                                              ServerMessager serverMessager,
+                                              Hasher hasher,
+                                              List<String> usernames,
+                                              boolean isJavascript,
+                                              boolean toLocalApp) {
         BufferedStorage blockBuffer = new BufferedStorage(dht, hasher);
         MutablePointers unbufferedMutable = mutableCacheTime > 0 ? new CachingPointers(mutable, mutableCacheTime) : mutable;
         BufferedPointers mutableBuffer = new BufferedPointers(unbufferedMutable);
@@ -376,7 +395,7 @@ public class NetworkAccess {
         MutableTree tree = new MutableTreeImpl(mutableBuffer, blockBuffer, hasher, synchronizer);
 
         int bufferSize = 20 * 1024 * 1024;
-        return new BufferedNetworkAccess(blockBuffer, mutableBuffer, bufferSize, coreNode, account,
+        return new BufferedNetworkAccess(blockBuffer, mutableBuffer, bufferSize, toLocalApp ? 2 * bufferSize : bufferSize, coreNode, account,
                 social, unbufferedMutable, batCave, Optional.empty(), tree, synchronizer, instanceAdmin, usage, serverMessager, hasher, usernames, isJavascript);
     }
 

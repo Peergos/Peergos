@@ -37,6 +37,9 @@ public class BufferedNetworkAccess extends NetworkAccess {
     private final BufferedPointers pointerBuffer;
     private final BulkCommitter bulkCommitter;
     private final int bufferSize;
+    /** How much may be buffered while a commit is running, before writes wait for it. Only the local app writes
+     *  blocks while a commit waits for them, so only there is it worth having more than the next commit's worth. */
+    private final int maxBufferedSize;
     /** Commits run one at a time, in order. A full buffer commits in the background while the next one fills, and
      *  if that fails, the next commit fails with its error, as the writes after it built on it. */
     private CompletableFuture<Boolean> lastCommit = Futures.of(true);
@@ -60,6 +63,28 @@ public class BufferedNetworkAccess extends NetworkAccess {
                                  Hasher hasher,
                                  List<String> usernames,
                                  boolean isJavascript) {
+        this(blockBuffer, mutableBuffer, bufferSize, bufferSize, coreNode, account, social, unbufferedMutable, batCave,
+                batCache, tree, synchronizer, instanceAdmin, spaceUsage, serverMessager, hasher, usernames, isJavascript);
+    }
+
+    public BufferedNetworkAccess(BufferedStorage blockBuffer,
+                                 BufferedPointers mutableBuffer,
+                                 int bufferSize,
+                                 int maxBufferedSize,
+                                 CoreNode coreNode,
+                                 Account account,
+                                 SocialNetwork social,
+                                 MutablePointers unbufferedMutable,
+                                 BatCave batCave,
+                                 Optional<EncryptedBatCache> batCache,
+                                 MutableTree tree,
+                                 WriteSynchronizer synchronizer,
+                                 InstanceAdmin instanceAdmin,
+                                 SpaceUsage spaceUsage,
+                                 ServerMessager serverMessager,
+                                 Hasher hasher,
+                                 List<String> usernames,
+                                 boolean isJavascript) {
         super(coreNode, account, social, blockBuffer, batCave, batCache, unbufferedMutable, tree, synchronizer, instanceAdmin, spaceUsage,
                 serverMessager, hasher, usernames, isJavascript);
         this.blockBuffer = blockBuffer;
@@ -67,6 +92,7 @@ public class BufferedNetworkAccess extends NetworkAccess {
         this.bulkCommitter = new ServerBulkCommitter(blockBuffer.target(),
                 new LegacyBulkCommitter(blockBuffer.target(), unbufferedMutable, hasher), hasher);
         this.bufferSize = bufferSize;
+        this.maxBufferedSize = Math.max(bufferSize, maxBufferedSize);
         synchronizer.setCommitterBuilder(this::buildCommitter);
         synchronizer.setFlusher((o, writers, v, w) -> commit(o, w, writers).thenApply(b -> v));
         synchronizer.setDiscardBuffered(this::discard);
@@ -117,7 +143,7 @@ public class BufferedNetworkAccess extends NetworkAccess {
         BufferedStorage blockBuffer = this.blockBuffer.clone();
         WriteSynchronizer synchronizer = new WriteSynchronizer(base.mutable, blockBuffer, hasher);
         MutableTree tree = new MutableTreeImpl(base.mutable, blockBuffer, hasher, synchronizer);
-        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, base.coreNode, base.account, base.social,
+        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, maxBufferedSize, base.coreNode, base.account, base.social,
                 base.mutable, base.batCave, base.batCache, tree, synchronizer, base.instanceAdmin, base.spaceUsage, base.serverMessager, hasher, usernames, isJavascript());
     }
 
@@ -132,7 +158,7 @@ public class BufferedNetworkAccess extends NetworkAccess {
         BufferedStorage blockBuffer = this.blockBuffer.withStorage(modifiedStorage);
         WriteSynchronizer synchronizer = new WriteSynchronizer(super.mutable, blockBuffer, hasher);
         MutableTree tree = new MutableTreeImpl(mutable, blockBuffer, hasher, synchronizer);
-        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, coreNode, account, social,
+        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, maxBufferedSize, coreNode, account, social,
                 mutable, batCave, batCache, tree, synchronizer, instanceAdmin, spaceUsage, serverMessager, hasher, usernames, isJavascript());
     }
 
@@ -142,24 +168,24 @@ public class BufferedNetworkAccess extends NetworkAccess {
         BufferedPointers pointerBuffer = new BufferedPointers(newMutable);
         WriteSynchronizer synchronizer = new WriteSynchronizer(newMutable, blockBuffer, hasher);
         MutableTree tree = new MutableTreeImpl(newMutable, blockBuffer, hasher, synchronizer);
-        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, coreNode, account, social,
+        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, maxBufferedSize, coreNode, account, social,
                 newMutable, batCave, batCache, tree, synchronizer, instanceAdmin, spaceUsage, serverMessager, hasher, usernames, isJavascript());
     }
 
     @Override
     public NetworkAccess withBatOfflineCache(Optional<EncryptedBatCache> batCache) {
-        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, coreNode, account, social,
+        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, maxBufferedSize, coreNode, account, social,
                 mutable, batCave, batCache, tree, synchronizer, instanceAdmin, spaceUsage, serverMessager, hasher, usernames, isJavascript());
     }
 
     @Override
     public NetworkAccess withAccountCache(Function<Account, Account> wrapper) {
-        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, coreNode, wrapper.apply(account), social,
+        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, maxBufferedSize, coreNode, wrapper.apply(account), social,
                 mutable, batCave, batCache, tree, synchronizer, instanceAdmin, spaceUsage, serverMessager, hasher, usernames, isJavascript());
     }
 
     public NetworkAccess withCorenode(CoreNode newCore) {
-        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, newCore, account, social,
+        return new BufferedNetworkAccess(blockBuffer, pointerBuffer, bufferSize, maxBufferedSize, newCore, account, social,
                 mutable, batCave, batCache, tree, synchronizer, instanceAdmin, spaceUsage, serverMessager, hasher, usernames, isJavascript());
     }
 
@@ -193,9 +219,15 @@ public class BufferedNetworkAccess extends NetworkAccess {
             return Futures.of(true);
         if (createsWriterAndNearsOneCall(writers))
             return commit(owner, commitWatcher, writers);
-        if (isFull())
+        if (isFull() && ! bufferAheadOfCommit())
             return commitInBackground(owner, commitWatcher, writers);
         return Futures.of(true);
+    }
+
+    /** Whether to keep filling the buffer rather than wait for the commit that is running. The next commit then takes
+     *  all of it, so a commit still starts once the buffer is full, as an interrupted upload keeps what it commits. */
+    private synchronized boolean bufferAheadOfCommit() {
+        return ! lastCommit.isDone() && bufferedSize() < maxBufferedSize;
     }
 
     /** Completes once this commit has started, after any earlier ones have finished */
