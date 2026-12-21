@@ -140,6 +140,11 @@ public class JavaPoster implements HttpPoster {
                 new TooManyRequestsException(msg);
     }
 
+    /** What the JDK reports for a request on a kept-alive connection the server closed. It resends a GET itself. */
+    private static boolean closedBeforeAnswering(IOException e) {
+        return "HTTP/1.1 header parser received no bytes".equals(e.getMessage());
+    }
+
     public static void handleError(String url, CompletableFuture<byte[]> res, HttpResponse<InputStream> response, Exception e) {
         if (response != null) {
             HttpHeaders responseHeaders = response.headers();
@@ -183,7 +188,14 @@ public class JavaPoster implements HttpPoster {
                 HttpRequest request = requestBuilder.build();
                 http2Streams.acquire();
                 try {
-                    response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                    try {
+                        response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                    } catch (IOException e) {
+                        if (! closedBeforeAnswering(e))
+                            throw e;
+                        // the pooled connection had been closed by the server, which never saw the request
+                        response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                    }
                 } finally {
                     http2Streams.release();
                 }
