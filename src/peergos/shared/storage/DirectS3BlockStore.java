@@ -27,9 +27,10 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
     /** Enough to fill a fast, distant link, without so many sharing it that each crawls */
     private static final int CONCURRENT_DIRECT_UPLOADS = 24;
     private final AsyncSemaphore uploads = new AsyncSemaphore(CONCURRENT_DIRECT_UPLOADS);
-    /** Where the poster can't run them all, as in a browser, no more per host than it can: the rest would wait in the
-     *  browser in its order, not ours, so the blocks an earlier commit waits for could queue behind later ones. */
-    private final Map<String, AsyncSemaphore> uploadsByHost = new HashMap<>();
+    /** Where the poster can't run them all, as in a browser, no more requests per host than it can: the rest would
+     *  wait in the browser in its order, not ours, so the blocks an earlier commit or chunk needs could queue behind
+     *  later ones. Uploads and downloads share them, as they share the browser's connections. */
+    private final Map<String, AsyncSemaphore> requestsByHost = new HashMap<>();
     private volatile boolean batchAuthSupported = true;
 
     private final boolean directWrites, publicReads, authedReads;
@@ -304,7 +305,16 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
 
     private synchronized AsyncSemaphore hostLimit(String url) {
         String host = url.replaceFirst("^[a-z]+://", "").replaceFirst("/.*", "");
-        return uploadsByHost.computeIfAbsent(host, h -> new AsyncSemaphore(Math.min(CONCURRENT_DIRECT_UPLOADS, direct.maxConnectionsPerHost())));
+        return requestsByHost.computeIfAbsent(host, h -> new AsyncSemaphore(Math.min(CONCURRENT_DIRECT_UPLOADS, direct.maxConnectionsPerHost())));
+    }
+
+    private CompletableFuture<byte[]> limitedGet(String url, Map<String, String> fields) {
+        if (direct.maxConnectionsPerHost() >= CONCURRENT_DIRECT_UPLOADS)
+            return direct.get(url, fields);
+        AsyncSemaphore host = hostLimit(url);
+        return host.acquire()
+                .thenCompose(v -> direct.get(url, fields))
+                .whenComplete((r, t) -> host.release());
     }
 
     private CompletableFuture<List<Cid>> bulkPutRaw(PublicKeyHash owner,
@@ -357,7 +367,7 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
                     .thenCompose(preAuthedGets ->
                             Futures.combineAllInOrder(IntStream.range(0, preAuthedGets.size())
                                     .parallel()
-                                    .mapToObj(i -> direct.get(preAuthedGets.get(i).base, preAuthedGets.get(i).fields)
+                                    .mapToObj(i -> limitedGet(preAuthedGets.get(i).base, preAuthedGets.get(i).fields)
                                             .thenApply(b -> {
                                                 monitor.accept((long) b.length);
                                                 Pair<Integer, Cid> hashAndIndex = nonIdentity.get(i);
@@ -432,7 +442,7 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
         if (authedReads && hash.isRaw()) {
             CompletableFuture<Optional<byte[]>> res = new CompletableFuture<>();
             fallback.authReads(owner, Arrays.asList(new BlockMirrorCap(hash, bat)))
-                    .thenCompose(preAuthedGet -> direct.get(preAuthedGet.get(0).base, preAuthedGet.get(0).fields))
+                    .thenCompose(preAuthedGet -> limitedGet(preAuthedGet.get(0).base, preAuthedGet.get(0).fields))
                     .thenApply(Optional::of)
                     .thenApply(opt -> opt.filter(b -> b.length > 0))
                     .thenAccept(res::complete)

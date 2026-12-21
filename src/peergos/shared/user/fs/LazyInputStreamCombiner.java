@@ -296,7 +296,8 @@ public class LazyInputStreamCombiner implements AsyncReader {
         }
         long globalOffset = globalIndex + index;
 
-        boolean fastLink = lastChunkMillis >= 0 && lastChunkMillis < 1000;
+        // fast until a chunk shows otherwise, as most of a download's start was spent finding out
+        boolean fastLink = lastChunkMillis < 1000;
         prefetch(Math.min(fastLink ? 8 : 2, nBufferedChunks));
 
         if (available >= length) // we are done
