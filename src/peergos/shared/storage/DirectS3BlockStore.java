@@ -24,9 +24,12 @@ import java.util.stream.*;
 public class DirectS3BlockStore implements ContentAddressedStorage {
 
     public static final int MAX_SMALL_BLOCK_SIZE = 100 * 1024;
-    /** Enough to fill a fast, distant link, without so many sharing it that each crawls. A browser makes 6 of them at once. */
+    /** Enough to fill a fast, distant link, without so many sharing it that each crawls */
     private static final int CONCURRENT_DIRECT_UPLOADS = 24;
     private final AsyncSemaphore uploads = new AsyncSemaphore(CONCURRENT_DIRECT_UPLOADS);
+    /** Where the poster can't run them all, as in a browser, no more per host than it can: the rest would wait in the
+     *  browser in its order, not ours, so the blocks an earlier commit waits for could queue behind later ones. */
+    private final Map<String, AsyncSemaphore> uploadsByHost = new HashMap<>();
     private volatile boolean batchAuthSupported = true;
 
     private final boolean directWrites, publicReads, authedReads;
@@ -276,7 +279,9 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
             int finalI = i;
             // Allow at least 60s, plus 1ms per 50 bytes (~20KB/s minimum assumed throughput)
             int timeoutMillis = (int) Math.max(60_000, size / 50);
-            CompletableFuture<Cid> work = uploads.acquire()
+            AsyncSemaphore host = hostLimit(url.base);
+            CompletableFuture<Cid> work = host.acquire()
+                    .thenCompose(v -> uploads.acquire())
                     .thenCompose(v -> RetryStorage.runWithRetry(7,
                                     () -> direct.put(url.base, blocks.get(finalI), url.fields, timeoutMillis))
                             .thenApply(x -> {
@@ -285,14 +290,21 @@ public class DirectS3BlockStore implements ContentAddressedStorage {
                             }));
             work.exceptionally(t -> {
                 uploads.release();
+                host.release();
                 return null;
             });
             futures.add(work.thenApply(r -> {
                 uploads.release();
+                host.release();
                 return r;
             }));
         }
         return Futures.combineAllInOrder(futures);
+    }
+
+    private synchronized AsyncSemaphore hostLimit(String url) {
+        String host = url.replaceFirst("^[a-z]+://", "").replaceFirst("/.*", "");
+        return uploadsByHost.computeIfAbsent(host, h -> new AsyncSemaphore(Math.min(CONCURRENT_DIRECT_UPLOADS, direct.maxConnectionsPerHost())));
     }
 
     private CompletableFuture<List<Cid>> bulkPutRaw(PublicKeyHash owner,

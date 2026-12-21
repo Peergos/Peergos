@@ -42,6 +42,12 @@ public class JavaScriptPoster implements HttpPoster {
     }
     
     @Override
+    public int maxConnectionsPerHost() {
+        // what browsers allow over http/1.1, which is all S3 hosts like Backblaze offer
+        return 6;
+    }
+
+    @Override
     public CompletableFuture<byte[]> put(String url, byte[] payload, Map<String, String> headers) {
         String[] headersArray = new String[headers.size() * 2];
         int index = 0;
