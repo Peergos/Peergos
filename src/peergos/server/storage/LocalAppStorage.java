@@ -18,7 +18,7 @@ import java.util.stream.*;
  *  Nothing can name a block before it is stored: a commit, pointer update or transaction close waits for the blocks
  *  acknowledged before it, and fails if any of them did. */
 public class LocalAppStorage extends DelegatingStorage {
-    private static final long MAX_UNWRITTEN_BYTES = 32 * 1024 * 1024;
+    private static final long MAX_UNWRITTEN_BYTES = 48 * 1024 * 1024;
     private static final long SLOW_WRITE_MILLIS = 10_000;
     private static final long PROGRESS_INTERVAL_MILLIS = 1_000;
 
