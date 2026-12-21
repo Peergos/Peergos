@@ -196,6 +196,35 @@ public class LocalAppStorageTests {
         Assert.assertEquals(14, remote.writes.size());
     }
 
+    /** The starting window's worth of writes, held, with any taking over 100ms counted as slow */
+    private static LocalAppStorage fullWindow(Remote remote) {
+        remote.hold = true;
+        LocalAppStorage storage = new LocalAppStorage(remote, crypto.hasher, 100);
+        for (int i = 0; i < 8; i++)
+            Assert.assertTrue(put(storage, i, TID).isDone());
+        return storage;
+    }
+
+    @Test
+    public void oneSlowWriteKeepsTheWindow() throws Exception {
+        Remote remote = new Remote();
+        LocalAppStorage storage = fullWindow(remote);
+        Thread.sleep(150);
+        remote.writes.get(0).complete(true);
+        Assert.assertTrue(put(storage, 10, TID).isDone());
+    }
+
+    @Test
+    public void slowWritesInARowShrinkTheWindow() throws Exception {
+        Remote remote = new Remote();
+        LocalAppStorage storage = fullWindow(remote);
+        Thread.sleep(150);
+        remote.writes.get(0).complete(true);
+        remote.writes.get(1).complete(true);
+        // half the window, with 6 of the first 8 still unwritten
+        Assert.assertFalse(put(storage, 10, TID).isDone());
+    }
+
     @Test
     public void chunkReadReportsProgressAndIsFetchedOnce() {
         Remote remote = new Remote();

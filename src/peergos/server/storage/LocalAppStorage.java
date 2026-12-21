@@ -19,7 +19,7 @@ import java.util.stream.*;
  *  acknowledged before it, and fails if any of them did. */
 public class LocalAppStorage extends DelegatingStorage {
     private static final long MAX_UNWRITTEN_BYTES = 32 * 1024 * 1024;
-    private static final long FAST_WRITE_MILLIS = 5_000, SLOW_WRITE_MILLIS = 10_000;
+    private static final long SLOW_WRITE_MILLIS = 10_000;
     private static final long PROGRESS_INTERVAL_MILLIS = 1_000;
 
     private final ContentAddressedStorage target;
@@ -36,10 +36,19 @@ public class LocalAppStorage extends DelegatingStorage {
         final CompletableFuture<List<byte[]>> blocks = new CompletableFuture<>();
     }
 
+    private final long slowWriteMillis;
+    /** One slow write among many quick ones is usually a single slow request, not a slow link */
+    private boolean lastWriteSlow = false;
+
     public LocalAppStorage(ContentAddressedStorage target, Hasher hasher) {
+        this(target, hasher, SLOW_WRITE_MILLIS);
+    }
+
+    public LocalAppStorage(ContentAddressedStorage target, Hasher hasher, long slowWriteMillis) {
         super(target);
         this.target = target;
         this.hasher = hasher;
+        this.slowWriteMillis = slowWriteMillis;
     }
 
     @Override
@@ -139,10 +148,12 @@ public class LocalAppStorage extends DelegatingStorage {
 
     private synchronized void finished(long size, boolean succeeded, long millis) {
         unwritten -= size;
-        if (! succeeded || millis > SLOW_WRITE_MILLIS)
+        boolean slow = millis > slowWriteMillis;
+        if (! succeeded || (slow && lastWriteSlow))
             window /= 2;
-        else if (millis < FAST_WRITE_MILLIS)
+        else if (millis < slowWriteMillis / 2)
             window = Math.min(MAX_UNWRITTEN_BYTES, window + size);
+        lastWriteSlow = slow;
     }
 
     private synchronized void confirm(PublicKeyHash owner, String tid, Collection<CompletableFuture<?>> writes) {
