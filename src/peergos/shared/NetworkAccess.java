@@ -395,7 +395,7 @@ public class NetworkAccess {
         MutableTree tree = new MutableTreeImpl(mutableBuffer, blockBuffer, hasher, synchronizer);
 
         int bufferSize = 20 * 1024 * 1024;
-        return new BufferedNetworkAccess(blockBuffer, mutableBuffer, bufferSize, toLocalApp ? 3 * bufferSize : bufferSize, coreNode, account,
+        return new BufferedNetworkAccess(blockBuffer, mutableBuffer, bufferSize, toLocalApp, coreNode, account,
                 social, unbufferedMutable, batCave, Optional.empty(), tree, synchronizer, instanceAdmin, usage, serverMessager, hasher, usernames, isJavascript);
     }
 

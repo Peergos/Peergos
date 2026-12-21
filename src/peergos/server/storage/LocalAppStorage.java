@@ -1,6 +1,8 @@
 package peergos.server.storage;
 
 import peergos.shared.crypto.hash.*;
+import peergos.shared.io.ipfs.Multihash;
+import peergos.shared.user.fs.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.mutable.*;
 import peergos.shared.storage.*;
@@ -16,7 +18,8 @@ import java.util.stream.*;
  *  to a distant server: a large block is acknowledged once we have it, and a chunk is read in a single request.
  *
  *  Nothing can name a block before it is stored: a commit, pointer update or transaction close waits for the blocks
- *  acknowledged before it, and fails if any of them did. */
+ *  acknowledged before it, and fails if any of them did. The page drops a block once we've acknowledged it, so until
+ *  it is written we serve it. */
 public class LocalAppStorage extends DelegatingStorage {
     private static final long MAX_UNWRITTEN_BYTES = 48 * 1024 * 1024;
     private static final long SLOW_WRITE_MILLIS = 10_000;
@@ -30,6 +33,7 @@ public class LocalAppStorage extends DelegatingStorage {
     private long window = 8 * 1024 * 1024;
     private long unwritten = 0;
     private final Map<List<Cid>, ChunkRead> reads = new ConcurrentHashMap<>();
+    private final Map<Cid, byte[]> acknowledgedUnwritten = new ConcurrentHashMap<>();
 
     private static class ChunkRead {
         final AtomicLong bytesDone = new AtomicLong();
@@ -69,12 +73,15 @@ public class LocalAppStorage extends DelegatingStorage {
         List<BatWithId> bats = caps.stream().flatMap(c -> c.bat.stream()).collect(Collectors.toList());
         if (! bats.isEmpty() && bats.size() != hashes.size())
             return Futures.errored(new IllegalStateException("Either all or none of a chunk's blocks need a bat!"));
+        List<byte[]> unwritten = hashes.stream().map(acknowledgedUnwritten::get).collect(Collectors.toList());
+        if (unwritten.stream().allMatch(Objects::nonNull))
+            return Futures.of(new ChunkBlocks(unwritten.stream().mapToLong(b -> b.length).sum(), unwritten));
         ChunkRead fresh = new ChunkRead();
         ChunkRead existing = reads.putIfAbsent(hashes, fresh);
         ChunkRead read = existing == null ? fresh : existing;
         if (existing == null)
             Futures.asyncExceptionally(
-                    () -> target.downloadFragments(owner, hashes, bats, hasher, read.bytesDone::addAndGet, 1.0),
+                    () -> downloadFragments(owner, hashes, bats, read.bytesDone::addAndGet),
                     Futures::errored)
                     .whenComplete((fragments, t) -> {
                         // a later request for these finds them in the block cache
@@ -88,6 +95,39 @@ public class LocalAppStorage extends DelegatingStorage {
                 .thenApply(blocks -> new ChunkBlocks(blocks.stream().mapToLong(b -> b.length).sum(), blocks))
                 .completeOnTimeout(null, PROGRESS_INTERVAL_MILLIS, TimeUnit.MILLISECONDS)
                 .thenApply(done -> done != null ? done : new ChunkBlocks(read.bytesDone.get(), Collections.emptyList()));
+    }
+
+    /** A chunk some of whose blocks we have yet to write, which can't be read from anywhere else */
+    private CompletableFuture<List<FragmentWithHash>> downloadFragments(PublicKeyHash owner,
+                                                                        List<Cid> hashes,
+                                                                        List<BatWithId> bats,
+                                                                        ProgressConsumer<Long> monitor) {
+        if (hashes.stream().noneMatch(acknowledgedUnwritten::containsKey))
+            return target.downloadFragments(owner, hashes, bats, hasher, monitor, 1.0);
+        return Futures.combineAllInOrder(IntStream.range(0, hashes.size())
+                .mapToObj(i -> getRaw(owner, hashes.get(i), bats.isEmpty() ? Optional.empty() : Optional.of(bats.get(i)))
+                        .thenApply(b -> {
+                            byte[] block = b.orElseThrow(() -> new IllegalStateException("Block not found: " + hashes.get(i)));
+                            monitor.accept((long) block.length);
+                            return new FragmentWithHash(new Fragment(block), Optional.of(hashes.get(i)));
+                        }))
+                .collect(Collectors.toList()));
+    }
+
+    @Override
+    public CompletableFuture<Optional<byte[]>> getRaw(PublicKeyHash owner, Cid hash, Optional<BatWithId> bat) {
+        byte[] unwritten = acknowledgedUnwritten.get(hash);
+        if (unwritten != null)
+            return Futures.of(Optional.of(unwritten));
+        return target.getRaw(owner, hash, bat);
+    }
+
+    @Override
+    public CompletableFuture<Optional<Integer>> getSize(PublicKeyHash owner, Multihash block) {
+        byte[] unwritten = block instanceof Cid ? acknowledgedUnwritten.get((Cid) block) : null;
+        if (unwritten != null)
+            return Futures.of(Optional.of(unwritten.length));
+        return target.getSize(owner, block);
     }
 
     @Override
@@ -143,7 +183,14 @@ public class LocalAppStorage extends DelegatingStorage {
             return written;
         return Futures.combineAllInOrder(blocks.stream()
                 .map(b -> hasher.hash(b, true))
-                .collect(Collectors.toList()));
+                .collect(Collectors.toList()))
+                .thenApply(cids -> {
+                    for (int i = 0; i < cids.size(); i++)
+                        acknowledgedUnwritten.put(cids.get(i), blocks.get(i));
+                    // the write may have finished first, and the disk cache has it then
+                    written.whenComplete((x, t) -> cids.forEach(acknowledgedUnwritten::remove));
+                    return cids;
+                });
     }
 
     private synchronized void finished(long size, boolean succeeded, long millis) {

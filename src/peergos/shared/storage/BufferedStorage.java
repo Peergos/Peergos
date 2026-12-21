@@ -32,6 +32,8 @@ public class BufferedStorage extends DelegatingStorage {
     private static final int MAX_COMMITTED_BLOCK_SIZE = 16 * 1024;
     private static final long MAX_COMMITTED_BYTES = 32 * 1024 * 1024;
     private int bufferedBytes = 0;
+    private long inFlightBytes = 0;
+    private final List<Pair<Long, CompletableFuture<Boolean>>> roomWaiters = new ArrayList<>();
     /** The transaction each owner's large blocks are written ahead under, while they're still buffered, so an upload
      *  keeps sending while it encrypts rather than in bursts at each commit. The next commit takes it over. */
     private final Map<PublicKeyHash, CompletableFuture<TransactionId>> writeAheadTransactions = new HashMap<>();
@@ -443,6 +445,7 @@ public class BufferedStorage extends DelegatingStorage {
                     .collect(Collectors.toList());
             unreachable.forEach(this::remove);
         }
+        wakeWaiters();
     }
 
     /** A commit for these writers has finished, landed or not, so stop holding the blocks it took. */
@@ -457,16 +460,55 @@ public class BufferedStorage extends DelegatingStorage {
         }
     }
 
-    public void commitFinished(Set<PublicKeyHash> writers, boolean landed) {
+    public void commitFinished(Set<Cid> claimed, boolean landed) {
         synchronized (storage) {
-            inFlight.entrySet().removeIf(e -> {
-                if (! writers.contains(e.getValue().writer))
+            for (Cid cid : claimed) {
+                OpLog.BlockWrite block = inFlight.remove(cid);
+                if (block == null)
+                    continue;
+                inFlightBytes -= block.block.length;
+                if (landed && ! cid.isRaw() && block.block.length <= MAX_COMMITTED_BLOCK_SIZE)
+                    keepCommitted(cid, block.block);
+            }
+        }
+        wakeWaiters();
+    }
+
+    /** The local app's server has these and serves them until it has written them, so we needn't hold them */
+    private void release(List<Cid> acknowledged) {
+        synchronized (storage) {
+            for (Cid cid : acknowledged) {
+                OpLog.BlockWrite block = inFlight.remove(cid);
+                if (block != null)
+                    inFlightBytes -= block.block.length;
+            }
+        }
+        wakeWaiters();
+    }
+
+    /** Completes once we hold less than max bytes, or nothing a commit will let go of */
+    public CompletableFuture<Boolean> roomFor(long max) {
+        synchronized (storage) {
+            if (bufferedBytes + inFlightBytes < max || inFlightBytes == 0)
+                return Futures.of(true);
+            CompletableFuture<Boolean> room = new CompletableFuture<>();
+            roomWaiters.add(new Pair<>(max, room));
+            return room;
+        }
+    }
+
+    private void wakeWaiters() {
+        List<CompletableFuture<Boolean>> ready = new ArrayList<>();
+        synchronized (storage) {
+            roomWaiters.removeIf(w -> {
+                if (bufferedBytes + inFlightBytes >= w.left && inFlightBytes > 0)
                     return false;
-                if (landed && ! e.getKey().isRaw() && e.getValue().block.length <= MAX_COMMITTED_BLOCK_SIZE)
-                    keepCommitted(e.getKey(), e.getValue().block);
+                ready.add(w.right);
                 return true;
             });
         }
+        // outside the lock, as what waits goes on to write
+        ready.forEach(f -> f.complete(true));
     }
 
     public void gc(List<Cid> roots) {
@@ -482,6 +524,7 @@ public class BufferedStorage extends DelegatingStorage {
                     .collect(Collectors.toList());
             unreachable.forEach(this::remove);
         }
+        wakeWaiters();
     }
 
     /** Remove a buffered block. Must be called whilst holding the storage monitor.
@@ -517,16 +560,6 @@ public class BufferedStorage extends DelegatingStorage {
         }
     }
 
-    /** Whether any buffered block is too large to travel inline, and so must be written under a
-     *  transaction that keeps it alive until the commit naming it lands.
-     */
-    public boolean needsTransaction() {
-        synchronized (storage) {
-            return storage.values().stream()
-                    .anyMatch(b -> b.isRaw && b.block.length >= DirectS3BlockStore.MAX_SMALL_BLOCK_SIZE);
-        }
-    }
-
     /** Assign each buffered block to the first of these roots that reaches it.
      *
      *  Which writer wrote a block is not a reliable guide to which root reaches it - the same block can
@@ -548,22 +581,24 @@ public class BufferedStorage extends DelegatingStorage {
         }
     }
 
-    /** Take the given buffered blocks and partition them into a commit for one writer.
-     *
-     *  Large raw blocks are written first, direct to S3 where that is available, so only their
-     *  hashes travel in the commit itself. Everything else travels inline.
-     */
-    public CompletableFuture<WriterCommit> buildWriterCommit(PublicKeyHash owner,
-                                                             PublicKeyHash writer,
-                                                             Optional<SignedPointerUpdate> pointer,
-                                                             SigningPrivateKeyAndPublicHash signer,
-                                                             Optional<TransactionId> tid,
-                                                             Set<Cid> blocks) {
-        List<byte[]> cborBlocks = new ArrayList<>();
-        List<byte[]> rawBlocks = new ArrayList<>();
-        List<OpLog.BlockWrite> inlineRaw = new ArrayList<>();
-        List<Pair<Cid, OpLog.BlockWrite>> large = new ArrayList<>();
-        Map<Cid, WriteAhead> aheadOf = new HashMap<>();
+    /** Blocks taken out of the buffer for one writer's commit */
+    public static final class Claim {
+        private final List<byte[]> cborBlocks = new ArrayList<>();
+        private final List<byte[]> rawBlocks = new ArrayList<>();
+        private final List<OpLog.BlockWrite> inlineRaw = new ArrayList<>();
+        private List<Pair<Cid, OpLog.BlockWrite>> large = new ArrayList<>();
+        private final Map<Cid, WriteAhead> aheadOf = new HashMap<>();
+
+        /** Whether it has blocks too large to travel inline, which must be written under a transaction that keeps
+         *  them alive until the commit naming them lands */
+        public boolean hasLarge() {
+            return ! large.isEmpty();
+        }
+    }
+
+    /** Take the given buffered blocks for a commit, adding them to claimed. Later commits can't take them then. */
+    public Claim claim(Set<Cid> blocks, Set<Cid> claimed) {
+        Claim c = new Claim();
         synchronized (storage) {
             List<Cid> toRemove = new ArrayList<>();
             for (Map.Entry<Cid, OpLog.BlockWrite> e : storage.entrySet()) {
@@ -572,28 +607,52 @@ public class BufferedStorage extends DelegatingStorage {
                     continue;
                 toRemove.add(e.getKey());
                 if (! block.isRaw)
-                    cborBlocks.add(block.block);
+                    c.cborBlocks.add(block.block);
                 else if (block.block.length < DirectS3BlockStore.MAX_SMALL_BLOCK_SIZE) {
-                    rawBlocks.add(block.block);
-                    inlineRaw.add(block);
+                    c.rawBlocks.add(block.block);
+                    c.inlineRaw.add(block);
                 } else
-                    large.add(new Pair<>(e.getKey(), block));
+                    c.large.add(new Pair<>(e.getKey(), block));
             }
-            for (Pair<Cid, OpLog.BlockWrite> p : large) {
+            for (Pair<Cid, OpLog.BlockWrite> p : c.large) {
                 WriteAhead w = writtenAhead.get(p.left);
                 if (w != null)
-                    aheadOf.put(p.left, w);
+                    c.aheadOf.put(p.left, w);
             }
-            for (Cid claimed : toRemove) {
-                OpLog.BlockWrite block = storage.get(claimed);
-                remove(claimed);
-                inFlight.put(claimed, block);
+            for (Cid taken : toRemove) {
+                OpLog.BlockWrite block = storage.get(taken);
+                remove(taken);
+                inFlight.put(taken, block);
+                inFlightBytes += block.block.length;
+                claimed.add(taken);
             }
         }
+        return c;
+    }
+
+    /** Build one writer's commit from what it claimed.
+     *
+     *  Large raw blocks are written first, direct to S3 where that is available, so only their
+     *  hashes travel in the commit itself. Everything else travels inline.
+     *
+     * @param release whether to let go of a large block once it's written, as the local app's server serves it
+     */
+    public CompletableFuture<WriterCommit> buildWriterCommit(PublicKeyHash owner,
+                                                             PublicKeyHash writer,
+                                                             Optional<SignedPointerUpdate> pointer,
+                                                             SigningPrivateKeyAndPublicHash signer,
+                                                             Optional<TransactionId> tid,
+                                                             Claim claim,
+                                                             boolean release) {
+        List<Pair<Cid, OpLog.BlockWrite>> large = claim.large;
+        // a commit can wait a while to be sent, and mustn't hold on to what it has let go of
+        claim.large = Collections.emptyList();
         List<Pair<Cid, OpLog.BlockWrite>> toWrite = new ArrayList<>();
         List<CompletableFuture<List<Cid>>> ahead = new ArrayList<>();
         for (Pair<Cid, OpLog.BlockWrite> p : large) {
-            WriteAhead w = aheadOf.get(p.left);
+            WriteAhead w = claim.aheadOf.get(p.left);
+            Optional<ProgressConsumer<Long>> monitor = p.right.progressMonitor;
+            long size = p.right.block.length;
             // only under the transaction this commit closes: anything else could be gone by the time it lands
             // A write ahead that failed fails the commit, as writing it again would get past a quota: a refusal
             // gives the next write some slack. Only one that never had a transaction is written again.
@@ -604,18 +663,24 @@ public class BufferedStorage extends DelegatingStorage {
                                 w.tid.thenCompose(t -> ! t.equals(tid.get()) ?
                                         preWrite(owner, writer, signer, List.of(p), tid) :
                                         w.written.thenApply(c -> {
-                                            p.right.progressMonitor.ifPresent(m -> m.accept((long) p.right.block.length));
+                                            monitor.ifPresent(m -> m.accept(size));
                                             return List.of(c);
                                         }))));
             else
                 toWrite.add(p);
         }
         ahead.add(preWrite(owner, writer, signer, toWrite, tid));
-        return Futures.combineAllInOrder(ahead)
+        List<CompletableFuture<List<Cid>>> written = ahead.stream()
+                .map(f -> ! release ? f : f.thenApply(cids -> {
+                    release(cids);
+                    return cids;
+                }))
+                .collect(Collectors.toList());
+        return Futures.combineAllInOrder(written)
                 .thenApply(groups -> groups.stream().flatMap(List::stream).collect(Collectors.toList()))
                 .thenApply(preWritten -> {
-                    inlineRaw.forEach(b -> b.progressMonitor.ifPresent(m -> m.accept((long) b.block.length)));
-                    return new WriterCommit(writer, cborBlocks, rawBlocks, preWritten, pointer, Optional.empty());
+                    claim.inlineRaw.forEach(b -> b.progressMonitor.ifPresent(m -> m.accept((long) b.block.length)));
+                    return new WriterCommit(writer, claim.cborBlocks, claim.rawBlocks, preWritten, pointer, Optional.empty());
                 });
     }
 
@@ -667,10 +732,12 @@ public class BufferedStorage extends DelegatingStorage {
         synchronized (storage) {
             storage.clear();
             inFlight.clear();
+            inFlightBytes = 0;
             committed.clear();
             committedBytes = 0;
             bufferedBytes = 0;
         }
+        wakeWaiters();
     }
 
     public int size() {

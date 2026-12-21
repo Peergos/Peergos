@@ -113,6 +113,21 @@ public class LocalAppStorageTests {
     }
 
     @Test
+    public void anAcknowledgedBlockIsServedUntilWritten() {
+        Remote remote = new Remote();
+        LocalAppStorage storage = onFastLink(remote);
+        Cid cid = put(storage, 10, TID).join().get(0);
+        Assert.assertArrayEquals(block(10), storage.getRaw(OWNER, cid, Optional.empty()).join().get());
+        ChunkBlocks chunk = storage.readChunkBlocks(OWNER, List.of(new BlockMirrorCap(cid, Optional.empty()))).join();
+        Assert.assertArrayEquals(block(10), chunk.blocks.get(0));
+        Assert.assertTrue("nothing asked of the remote", remote.reads.isEmpty());
+
+        remote.writes.get(0).complete(true);
+        storage.readChunkBlocks(OWNER, List.of(new BlockMirrorCap(cid, Optional.empty())));
+        Assert.assertEquals("read from the remote once written", 1, remote.reads.size());
+    }
+
+    @Test
     public void commitWaitsForAcknowledgedBlocks() {
         Remote remote = new Remote();
         LocalAppStorage storage = onFastLink(remote);
