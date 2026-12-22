@@ -106,8 +106,10 @@ class RamTreeState implements SyncState {
     }
 
     @Override
-    public synchronized Map<String, FileState> allFiles() {
-        return new HashMap<>(filesByPath);
+    public synchronized Map<String, FileSummary> summaries() {
+        Map<String, FileSummary> res = new HashMap<>();
+        filesByPath.forEach((p, f) -> res.put(p, FileSummary.of(f)));
+        return res;
     }
 
     @Override

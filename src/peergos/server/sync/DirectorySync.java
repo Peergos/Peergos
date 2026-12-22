@@ -726,8 +726,8 @@ public class DirectorySync {
             long t4 = System.currentTimeMillis();
             LOG.accept("Found " + remoteState.filesCount() + " remote files in " + (t4-t3)/1_000 + "s");
 
-            Map<String, FileState> localFiles = localState.allFiles();
-            Map<String, FileState> syncedFiles = syncedVersions.allFiles();
+            Map<String, FileSummary> localFiles = localState.summaries();
+            Map<String, FileSummary> syncedFiles = syncedVersions.summaries();
             Set<String> syncedLocalDeletes = syncedVersions.getLocalDeletes();
             Set<String> syncedRemoteDeletes = syncedVersions.getRemoteDeletes();
             if (! remoteChange && syncedVersions.hasCompletedSync() &&
@@ -741,11 +741,11 @@ public class DirectorySync {
             boolean clashed = resolveFileFolderClashes(localFS, localState, remoteFS, remoteState, unstorable, syncedVersions, syncLocalDeletes, syncRemoteDeletes, LOG);
             clashed |= resolveFileFolderClashes(remoteFS, remoteState, localFS, localState, Set.of(), syncedVersions, syncRemoteDeletes, syncLocalDeletes, LOG);
             if (clashed) {
-                localFiles = localState.allFiles();
-                syncedFiles = syncedVersions.allFiles();
+                localFiles = localState.summaries();
+                syncedFiles = syncedVersions.summaries();
             }
             // with nothing changed in Drive, its state is the synced one
-            Map<String, FileState> remoteFiles = remoteState == syncedVersions ? syncedFiles : remoteState.allFiles();
+            Map<String, FileSummary> remoteFiles = remoteState == syncedVersions ? syncedFiles : remoteState.summaries();
 
             TreeSet<String> allPaths = new TreeSet<>(localFiles.keySet());
             allPaths.addAll(remoteFiles.keySet());
@@ -757,24 +757,31 @@ public class DirectorySync {
 
             // remove identical paths
             for (String path : allPaths) {
-                FileState local = localFiles.get(path);
-                FileState remote = remoteFiles.get(path);
-                FileState synced = syncedFiles.get(path);
+                FileSummary local = localFiles.get(path);
+                FileSummary remote = remoteFiles.get(path);
+                FileSummary synced = syncedFiles.get(path);
                 if (Objects.equals(local, remote)) {
                     // an interrupted copy that a later sync finished can leave an older version recorded
                     if (! Objects.equals(synced, local))
-                        syncedVersions.add(local);
+                        syncedVersions.add(localState.byPath(path));
                     // already synced
                     if (! syncLocalDeletes && syncedLocalDeletes.contains(path))
                         syncedVersions.removeLocalDelete(path);
                     if (! syncRemoteDeletes && syncedRemoteDeletes.contains(path))
                         syncedVersions.removeRemoteDelete(path);
-                } else if (synced != null && remote != null && local != null &&
-                        remote.hashTree.rootHash.equals(local.hashTree.rootHash) &&
-                        (synced.equalsIgnoreModtime(local) || synced.equalsIgnoreModtime(remote))) {
-                    // already synced; the recorded time follows the local file, as a local mismatch costs a full hash
-                    if (synced.modificationTime != local.modificationTime)
-                        syncedVersions.add(synced.withModtime(local.modificationTime));
+                    continue;
+                }
+                FileState fullSynced = null, fullLocal = null;
+                boolean alreadySynced = synced != null && remote != null && local != null && remote.rootHash.equals(local.rootHash);
+                if (alreadySynced) {
+                    fullSynced = syncedVersions.byPath(path);
+                    fullLocal = localState.byPath(path);
+                    alreadySynced = fullSynced.equalsIgnoreModtime(fullLocal) || fullSynced.equalsIgnoreModtime(remoteState.byPath(path));
+                }
+                if (alreadySynced) {
+                    // the recorded time follows the local file, as a local mismatch costs a full hash
+                    if (fullSynced.modificationTime != fullLocal.modificationTime)
+                        syncedVersions.add(fullSynced.withModtime(fullLocal.modificationTime));
                     if (! syncLocalDeletes && syncedLocalDeletes.contains(path))
                         syncedVersions.removeLocalDelete(path);
                     if (! syncRemoteDeletes && syncedRemoteDeletes.contains(path))
@@ -1685,9 +1692,9 @@ public class DirectorySync {
     /** Whether a full pass would change nothing, Drive being unchanged since the last one. This device must hold
      *  what that pass left, less only the files whose deletes here weren't synced, which it would just record again.
      *  Every file either side holds is then a synced one, so none can be taken for a move. */
-    static boolean unchangedSinceLastPass(Map<String, FileState> localFiles,
+    static boolean unchangedSinceLastPass(Map<String, FileSummary> localFiles,
                                           Set<String> localDirs,
-                                          Map<String, FileState> syncedFiles,
+                                          Map<String, FileSummary> syncedFiles,
                                           Set<String> syncedDirs,
                                           Set<String> localDeletes,
                                           Set<String> remoteDeletes,
@@ -1696,7 +1703,7 @@ public class DirectorySync {
         // a file and a folder at one path is a clash to resolve
         if (! Collections.disjoint(syncedFiles.keySet(), syncedDirs))
             return false;
-        for (Map.Entry<String, FileState> e : localFiles.entrySet())
+        for (Map.Entry<String, FileSummary> e : localFiles.entrySet())
             if (! e.getValue().equals(syncedFiles.get(e.getKey())) || localDeletes.contains(e.getKey()))
                 return false;
         if (localFiles.size() < syncedFiles.size())
@@ -1911,15 +1918,15 @@ public class DirectorySync {
         AtomicLong downloadedSize = new AtomicLong(0);
         Set<String> presentFiles = ConcurrentHashMap.newKeySet();
         Set<String> presentDirs = ConcurrentHashMap.newKeySet();
-        Map<String, FileState> syncedFiles = synced.allFiles();
+        Map<String, FileSummary> syncedFiles = synced.summaries();
         // res often starts as a copy of synced, so most entries are already there
-        Map<String, FileState> resFiles = res.allFiles();
+        Map<String, FileSummary> resFiles = res.summaries();
         Set<String> resDirs = new HashSet<>(res.getDirs());
         Set<String> resDeletes = res.getLocalDeletes();
         resDeletes.addAll(res.getRemoteDeletes());
         // adding a file ends any delete of it, so one with a delete still has to be added
         Consumer<FileState> add = f -> {
-            if (! f.equals(resFiles.get(f.relPath)) || resDeletes.contains(f.relPath))
+            if (! FileSummary.of(f).equals(resFiles.get(f.relPath)) || resDeletes.contains(f.relPath))
                 res.add(f);
         };
 
@@ -1930,19 +1937,23 @@ public class DirectorySync {
                 throw new RuntimeException("Sync cancelled while scanning " + props.relPath);
             String relPath = props.relPath;
             presentFiles.add(relPath);
-            FileState atSync = syncedFiles.get(relPath);
+            FileSummary syncedSummary = syncedFiles.get(relPath);
             // a Peergos file carries its hash, which catches an edit within the same second at the same size, and
             // loses it when it is written
-            boolean sameHashIfKnown = atSync == null || props.meta
+            boolean sameHashIfKnown = syncedSummary == null || props.meta
                     .map(m -> m.getFileProperties().treeHash
-                            .map(h -> h.rootHash.equals(atSync.hashTree.rootHash))
+                            .map(h -> h.rootHash.equals(syncedSummary.rootHash))
                             .orElse(false))
                     .orElse(true);
-            if (atSync != null && atSync.modificationTime == props.modifiedTime && atSync.size == props.size && sameHashIfKnown) {
-                add.accept(atSync);
+            if (syncedSummary != null && syncedSummary.modificationTime == props.modifiedTime &&
+                    syncedSummary.size == props.size && sameHashIfKnown) {
+                // most are already in res, so the full state is rarely needed
+                if (! syncedSummary.equals(resFiles.get(relPath)) || resDeletes.contains(relPath))
+                    res.add(synced.byPath(relPath));
                 if (props.meta.isPresent())
                     version.update(props.meta.get().version);
             } else {
+                FileState atSync = syncedSummary == null ? null : synced.byPath(relPath);
                 int chunkSize = chunkSizeFor(props.meta, atSync);
                 HashTree hashTree = fs.hashFile(PathUtil.getUntrimmed(props.relPath), props.meta, relPath, synced, props.size, chunkSize);
                 if (props.meta.isPresent()) {

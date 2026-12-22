@@ -18,8 +18,9 @@ public interface SyncState extends Closeable {
 
     Set<String> allFilePaths();
 
-    /** Every file, by path, read at once: a pass over every path is far slower one lookup at a time */
-    Map<String, FileState> allFiles();
+    /** Every file, by path, read at once, as a pass over every path is far slower one lookup at a time. Without hash
+     *  trees, which would be most of the memory, and too much on a phone. */
+    Map<String, FileSummary> summaries();
 
     /** Records a file both sides now hold, which ends any delete of it from either that hasn't been synced */
     void add(FileState fs);

@@ -42,7 +42,7 @@ public class JdbcTreeState implements SyncState {
     private static final String GET_SNAPSHOT = "SELECT snapshot FROM snapshots WHERE path = ?;";
     private static final String COUNT_FILES = "SELECT COUNT(*) FROM syncstate;";
     private static final String ALL_FILE_PATHS = "SELECT path FROM syncstate;";
-    private static final String ALL_FILES = "SELECT path, modtime, size, hashtree, chunksize FROM syncstate;";
+    private static final String ALL_SUMMARIES = "SELECT path, modtime, size, roothash FROM syncstate;";
     private static final String GET_BY_HASH = "SELECT path, modtime, size, hashtree, chunksize FROM syncstate WHERE roothash = ?;";
     private static final String GET_DIRS = "SELECT path FROM syncdirs;";
     private static final String HAS_DIR = "SELECT path FROM syncdirs WHERE path=?;";
@@ -330,13 +330,13 @@ public class JdbcTreeState implements SyncState {
     }
 
     @Override
-    public Map<String, FileState> allFiles() {
+    public Map<String, FileSummary> summaries() {
         try (Connection conn = getConnection();
-             PreparedStatement select = conn.prepareStatement(ALL_FILES)) {
+             PreparedStatement select = conn.prepareStatement(ALL_SUMMARIES)) {
             ResultSet rs = select.executeQuery();
-            Map<String, FileState> res = new HashMap<>();
+            Map<String, FileSummary> res = new HashMap<>();
             while (rs.next())
-                res.put(rs.getString(1), new FileState(rs.getString(1), rs.getLong(2), rs.getLong(3), HashTree.fromCbor(CborObject.fromByteArray(rs.getBytes(4))), rs.getInt(5)));
+                res.put(rs.getString(1), new FileSummary(rs.getLong(2), rs.getLong(3), RootHash.fromCbor(CborObject.fromByteArray(rs.getBytes(4)))));
             return res;
         } catch (SQLException sqe) {
             throw new IllegalStateException(sqe);
