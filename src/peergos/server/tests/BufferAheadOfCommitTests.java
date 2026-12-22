@@ -2,6 +2,7 @@ package peergos.server.tests;
 
 import org.junit.*;
 import peergos.server.*;
+import peergos.server.storage.*;
 import peergos.server.util.*;
 import peergos.shared.*;
 import peergos.shared.crypto.*;
@@ -77,8 +78,11 @@ public class BufferAheadOfCommitTests {
     }
 
     private static BufferedNetworkAccess network(ContentAddressedStorage storage, boolean toLocalApp) {
+        return network(storage, service.mutable, toLocalApp);
+    }
+
+    private static BufferedNetworkAccess network(ContentAddressedStorage storage, MutablePointers unbufferedMutable, boolean toLocalApp) {
         BufferedStorage blockBuffer = new BufferedStorage(storage, crypto.hasher);
-        MutablePointers unbufferedMutable = service.mutable;
         BufferedPointers mutableBuffer = new BufferedPointers(unbufferedMutable);
         WriteSynchronizer synchronizer = new WriteSynchronizer(mutableBuffer, blockBuffer, crypto.hasher);
         MutableTree tree = new MutableTreeImpl(mutableBuffer, blockBuffer, crypto.hasher, synchronizer);
@@ -159,5 +163,82 @@ public class BufferAheadOfCommitTests {
             Assert.fail("The upload should fail with its commit");
         } catch (CompletionException expected) {}
         Assert.assertEquals("none queued behind it was sent", held.commitsBefore + 1, held.storage.commits.get());
+    }
+
+    /** A server without the bulk commit endpoint, one of whose block writes fails once armed */
+    private static class LegacyServer extends DelegatingStorage {
+        private final ContentAddressedStorage target;
+        final AtomicInteger failAfter = new AtomicInteger(Integer.MAX_VALUE);
+
+        LegacyServer(ContentAddressedStorage target) {
+            super(target);
+            this.target = target;
+        }
+
+        @Override
+        public ContentAddressedStorage directToOrigin() {
+            return this;
+        }
+
+        @Override
+        public CompletableFuture<List<Cid>> bulkCommit(PublicKeyHash owner, BulkCommit commit) {
+            return Futures.errored(new IllegalStateException("Cannot bulk commit"));
+        }
+
+        @Override
+        public CompletableFuture<List<Cid>> putRaw(PublicKeyHash owner,
+                                                   PublicKeyHash writer,
+                                                   List<byte[]> signatures,
+                                                   List<byte[]> blocks,
+                                                   TransactionId tid,
+                                                   ProgressConsumer<Long> progress) {
+            if (failAfter.getAndDecrement() == 0)
+                return Futures.errored(new RateLimitException());
+            return target.putRaw(owner, writer, signatures, blocks, tid, progress);
+        }
+    }
+
+    /** The page's view of the local app's server, which it reaches only through it */
+    private static class Page extends DelegatingStorage {
+        Page(ContentAddressedStorage target) {
+            super(target);
+        }
+
+        @Override
+        public ContentAddressedStorage directToOrigin() {
+            return this;
+        }
+    }
+
+    @Test
+    public void anUploadFailsIfABlockTheLocalAppAcknowledgedIsNeverStored() {
+        LegacyServer server = new LegacyServer(service.storage);
+        LocalAppStorage localApp = new LocalAppStorage(server, crypto.hasher);
+        BufferedNetworkAccess network = network(new Page(new RetryStorage(localApp, 3)),
+                new RetryMutablePointers(localApp.afterWrites(service.mutable)), true);
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(PeergosNetworkUtils.generateUsername(random), "notagoodone", network, crypto);
+        byte[] data = new byte[30 * 1024 * 1024];
+        random.nextBytes(data);
+
+        server.failAfter.set(3);
+        try {
+            context.getUserRoot().join()
+                    .uploadOrReplaceFile("file", AsyncReader.build(data), data.length, network, crypto, () -> false, x -> {})
+                    .join();
+            Assert.fail("Reported an upload missing a block");
+        } catch (CompletionException expected) {}
+        Assert.assertTrue(server.failAfter.get() < 0);
+
+        // nothing is left failing the owner's later writes
+        server.failAfter.set(Integer.MAX_VALUE);
+        BufferedNetworkAccess again = network(new Page(new RetryStorage(localApp, 3)),
+                new RetryMutablePointers(localApp.afterWrites(service.mutable)), true);
+        UserContext fresh = PeergosNetworkUtils.ensureSignedUp(context.username, "notagoodone", again, crypto);
+        fresh.getUserRoot().join()
+                .uploadOrReplaceFile("small", AsyncReader.build(new byte[1000]), 1000, fresh.network, crypto, () -> false, x -> {})
+                .join();
+        Optional<FileWrapper> file = fresh.getByPath(PathUtil.get(fresh.username, "file")).join();
+        if (file.isPresent())
+            PeergosNetworkUtils.checkFileContents(data, file.get(), fresh);
     }
 }

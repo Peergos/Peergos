@@ -17,17 +17,21 @@ import java.util.stream.*;
 /** What the local app's server serves its page. The page only has 6 connections, so none is held for the round trips
  *  to a distant server: a large block is acknowledged once we have it, and a chunk is read in a single request.
  *
- *  Nothing can name a block before it is stored: a commit, pointer update or transaction close waits for the blocks
- *  acknowledged before it, and fails if any of them did. The page drops a block once we've acknowledged it, so until
- *  it is written we serve it. */
+ *  Nothing can name a block before it is stored: a commit or pointer update waits for the blocks acknowledged before
+ *  it, and fails if any of them did. The failure sticks until the transaction is closed, because the page retries a
+ *  commit or pointer update that fails, and closes the transaction once it gives up. The page drops a block once we've acknowledged it, so
+ *  until it is written we serve it. */
 public class LocalAppStorage extends DelegatingStorage {
     private static final long MAX_UNWRITTEN_BYTES = 48 * 1024 * 1024;
     private static final long SLOW_WRITE_MILLIS = 10_000;
     private static final long PROGRESS_INTERVAL_MILLIS = 1_000;
+    /** For a transaction nobody closes, e.g. its page went away, so its owner's pointer updates don't fail forever */
+    private static final long FAILURE_MEMORY_MILLIS = 60 * 60 * 1000;
 
     private final ContentAddressedStorage target;
     private final Hasher hasher;
     private final Map<PublicKeyHash, Map<String, Set<CompletableFuture<?>>>> unconfirmed = new HashMap<>();
+    private final Map<CompletableFuture<?>, Long> failedAt = new HashMap<>();
     /** How much may be acknowledged but not written. It grows while writes are quick, so on a slow link what a commit
      *  has to wait for stays well inside its timeout. It starts where that holds down to about 1 Mbit/s. */
     private long window = 8 * 1024 * 1024;
@@ -171,9 +175,13 @@ public class LocalAppStorage extends DelegatingStorage {
         long start = System.nanoTime();
         Futures.asyncExceptionally(write, Futures::errored).whenComplete((cids, t) -> {
             finished(size, t == null, (System.nanoTime() - start) / 1_000_000);
-            if (t != null) // stays unconfirmed, to fail whatever waits for it
-                written.completeExceptionally(t);
-            else {
+            if (t != null) {
+                if (early)
+                    synchronized (this) { // stays unconfirmed, to fail whatever waits for it
+                        failedAt.put(written, System.currentTimeMillis());
+                    }
+                written.completeExceptionally(early ? notRetriable(t) : t);
+            } else {
                 written.complete(cids);
                 if (early)
                     confirm(owner, tid.id, Collections.singleton(written));
@@ -208,27 +216,60 @@ public class LocalAppStorage extends DelegatingStorage {
         if (forOwner == null || ! forOwner.containsKey(tid))
             return;
         forOwner.get(tid).removeAll(writes);
+        writes.forEach(failedAt::remove);
         if (forOwner.get(tid).isEmpty())
             forOwner.remove(tid);
         if (forOwner.isEmpty())
             unconfirmed.remove(owner);
     }
 
-    /** Completes once everything acknowledged under this transaction is written. A failure is reported once. */
-    private CompletableFuture<Boolean> allWritten(PublicKeyHash owner, String tid) {
+    /** A 429 would have the page retry what can't succeed */
+    private static Throwable notRetriable(Throwable t) {
+        Throwable cause = Exceptions.getRootCause(t);
+        if (cause instanceof RateLimitException || cause instanceof MajorRateLimitException)
+            return new IllegalStateException("Couldn't store an acknowledged block: " + cause.getMessage());
+        return t;
+    }
+
+    private synchronized void forgetExpiredFailures(PublicKeyHash owner) {
+        long cutoff = System.currentTimeMillis() - FAILURE_MEMORY_MILLIS;
+        Map<String, Set<CompletableFuture<?>>> forOwner = unconfirmed.getOrDefault(owner, Collections.emptyMap());
+        for (String tid : new ArrayList<>(forOwner.keySet()))
+            confirm(owner, tid, forOwner.get(tid).stream()
+                    .filter(w -> failedAt.getOrDefault(w, Long.MAX_VALUE) < cutoff)
+                    .collect(Collectors.toList()));
+    }
+
+    /** Forgets this transaction's writes, failed ones too, once they are done */
+    private CompletableFuture<Boolean> forget(PublicKeyHash owner, String tid) {
         List<CompletableFuture<?>> writes;
         synchronized (this) {
             writes = new ArrayList<>(unconfirmed.getOrDefault(owner, Collections.emptyMap())
                     .getOrDefault(tid, Collections.emptySet()));
         }
         return CompletableFuture.allOf(writes.toArray(new CompletableFuture[0]))
-                .whenComplete((x, t) -> confirm(owner, tid, writes))
+                .handle((x, t) -> {
+                    confirm(owner, tid, writes);
+                    return true;
+                });
+    }
+
+    /** Completes once everything acknowledged under this transaction is written, and fails while any of it failed */
+    private CompletableFuture<Boolean> allWritten(PublicKeyHash owner, String tid) {
+        List<CompletableFuture<?>> writes;
+        synchronized (this) {
+            forgetExpiredFailures(owner);
+            writes = new ArrayList<>(unconfirmed.getOrDefault(owner, Collections.emptyMap())
+                    .getOrDefault(tid, Collections.emptySet()));
+        }
+        return CompletableFuture.allOf(writes.toArray(new CompletableFuture[0]))
                 .thenApply(x -> true);
     }
 
     private CompletableFuture<Boolean> allWritten(PublicKeyHash owner) {
         List<String> tids;
         synchronized (this) {
+            forgetExpiredFailures(owner);
             tids = new ArrayList<>(unconfirmed.getOrDefault(owner, Collections.emptyMap()).keySet());
         }
         return Futures.combineAll(tids.stream().map(t -> allWritten(owner, t)).collect(Collectors.toList()))
@@ -243,7 +284,8 @@ public class LocalAppStorage extends DelegatingStorage {
 
     @Override
     public CompletableFuture<Boolean> closeTransaction(PublicKeyHash owner, TransactionId tid) {
-        return allWritten(owner, tid.id).thenCompose(x -> target.closeTransaction(owner, tid));
+        // the page closes a transaction whose commit failed, which ends what that commit could retry
+        return forget(owner, tid.id).thenCompose(x -> target.closeTransaction(owner, tid));
     }
 
     /** These pointers, with an update waiting until the owner's acknowledged blocks are written */

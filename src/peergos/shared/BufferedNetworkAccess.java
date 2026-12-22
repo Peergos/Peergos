@@ -21,6 +21,7 @@ import peergos.shared.util.*;
 
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 import java.util.function.*;
 import java.util.stream.*;
 
@@ -403,7 +404,7 @@ public class BufferedNetworkAccess extends NetworkAccess {
                     .add(write);
 
         Set<Cid> claimed = new HashSet<>();
-        List<Supplier<CompletableFuture<Boolean>>> sends = byOwner.entrySet().stream()
+        List<OwnerCommit> sends = byOwner.entrySet().stream()
                 .map(e -> commitOwner(e.getKey(), e.getValue(), writers, claimed))
                 .collect(Collectors.toList());
         CompletableFuture<Boolean> res = new CompletableFuture<>();
@@ -411,13 +412,14 @@ public class BufferedNetworkAccess extends NetworkAccess {
                     Throwable earlier = backgroundFailure();
                     if (earlier != null) // this builds on what failed
                         return Futures.<Boolean>errored(earlier);
-                    return Futures.reduceAll(sends, true, (done, send) -> send.get().thenApply(b -> done && b), (a, b) -> a && b);
+                    return Futures.reduceAll(sends, true, (done, send) -> send.send().thenApply(b -> done && b), (a, b) -> a && b);
                 })
                 .thenApply(x -> {
                     finishCommit(sealed, toCommit, claimed, x, inBackground);
                     return commitWatcher.get();
                 }).thenApply(res::complete)
                 .exceptionally(t -> {
+                    sends.forEach(OwnerCommit::abandon);
                     finishCommit(sealed, toCommit, claimed, false, inBackground);
                     res.completeExceptionally(t);
                     return true;
@@ -437,11 +439,41 @@ public class BufferedNetworkAccess extends NetworkAccess {
             blockBuffer.gc(pointerBuffer.getRoots(), committed);
     }
 
+    private static final class OwnerCommit {
+        private final Supplier<CompletableFuture<Boolean>> send, after;
+        private final Runnable close;
+        private final AtomicBoolean done = new AtomicBoolean();
+
+        OwnerCommit(Supplier<CompletableFuture<Boolean>> send, Supplier<CompletableFuture<Boolean>> after, Runnable close) {
+            this.send = send;
+            this.after = after;
+            this.close = close;
+        }
+
+        CompletableFuture<Boolean> send() {
+            return Futures.asyncExceptionally(send, t -> {
+                        abandon();
+                        return Futures.errored(t);
+                    })
+                    .thenCompose(ok -> {
+                        done.set(true);
+                        return after.get();
+                    });
+        }
+
+        /** Closes the transaction of a commit that failed or was never sent. That ends what the local app's
+         *  server would fail a retry with, should a block it acknowledged have failed to write. */
+        void abandon() {
+            if (done.compareAndSet(false, true))
+                close.run();
+        }
+    }
+
     /** Takes this owner's blocks and starts building its commit, returning what sends it */
-    private Supplier<CompletableFuture<Boolean>> commitOwner(PublicKeyHash owner,
-                                                             List<Pair<BufferedPointers.WriterUpdate, Optional<CommittedWriterData>>> writes,
-                                                             Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> writers,
-                                                             Set<Cid> claimed) {
+    private OwnerCommit commitOwner(PublicKeyHash owner,
+                                    List<Pair<BufferedPointers.WriterUpdate, Optional<CommittedWriterData>>> writes,
+                                    Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> writers,
+                                    Set<Cid> claimed) {
         // Every commit's blocks are written before the pointer that names them, so they all need a
         // transaction to hold them across that window. The server opens one for the blocks travelling
         // inside the call, so the only thing we have to open one for here is the blocks we write ahead
@@ -457,12 +489,15 @@ public class BufferedNetworkAccess extends NetworkAccess {
                 Futures.asyncExceptionally(() -> writtenAheadUnder.get().thenApply(Optional::of), t -> fresh.get()) :
                 fresh.get();
         CompletableFuture<BulkCommit> built = tid.thenCompose(t -> buildCommit(owner, writes, writers, t, claims));
-        return () -> built.thenCompose(bulk -> send(owner, bulk, writes, writers, true, claimed))
-                .thenCompose(ok -> Futures.reduceAll(writes.stream(), true,
+        Runnable close = () -> tid.thenAccept(t -> t.ifPresent(id -> blockBuffer.target().closeTransaction(owner, id)
+                .exceptionally(e -> false)));
+        return new OwnerCommit(() -> built.thenCompose(bulk -> send(owner, bulk, writes, writers, true, claimed)),
+                () -> Futures.reduceAll(writes.stream(), true,
                         (a, u) -> u.right
                                 .map(cwd -> synchronizer.updateWriterState(owner, u.left.writer, new Snapshot(u.left.writer, cwd)))
                                 .orElse(Futures.of(true)),
-                        (x, y) -> x && y));
+                        (x, y) -> x && y),
+                close);
     }
 
     /** Take the buffered blocks each write's new root reaches */

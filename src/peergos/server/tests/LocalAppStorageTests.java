@@ -160,11 +160,8 @@ public class LocalAppStorageTests {
         storage.bulkCommit(OWNER, commit(OTHER_TID)).join();
     }
 
-    @Test
-    public void transactionCloseAndPointerUpdatesWait() {
-        Remote remote = new Remote();
-        LocalAppStorage storage = onFastLink(remote);
-        MutablePointers pointers = storage.afterWrites(new MutablePointers() {
+    private static MutablePointers pointers(LocalAppStorage storage, Remote remote) {
+        return storage.afterWrites(new MutablePointers() {
             @Override
             public CompletableFuture<Boolean> setPointer(PublicKeyHash owner, PublicKeyHash writer, byte[] signed) {
                 remote.calls.add("pointer");
@@ -187,6 +184,52 @@ public class LocalAppStorageTests {
                 return this;
             }
         });
+    }
+
+    private static Throwable failure(CompletableFuture<?> f) {
+        try {
+            f.join();
+        } catch (CompletionException e) {
+            return peergos.shared.util.Exceptions.getRootCause(e);
+        }
+        throw new AssertionError("Didn't fail");
+    }
+
+    @Test
+    public void aFailedAcknowledgedBlockFailsEveryRetryUntilItsTransactionCloses() {
+        Remote remote = new Remote();
+        LocalAppStorage storage = onFastLink(remote);
+        MutablePointers pointers = pointers(storage, remote);
+        put(storage, 10, TID).join();
+        remote.writes.get(0).completeExceptionally(new IllegalStateException("Storage quota reached!"));
+        for (int attempt = 0; attempt < 3; attempt++) {
+            failure(storage.bulkCommit(OWNER, commit(TID)));
+            failure(pointers.setPointers(OWNER, Collections.emptyList()));
+            failure(pointers.setPointer(OWNER, OWNER, new byte[0]));
+        }
+        Assert.assertEquals(List.of(), remote.calls);
+
+        storage.closeTransaction(OWNER, new TransactionId(TID)).join();
+        pointers.setPointers(OWNER, Collections.emptyList()).join();
+        Assert.assertEquals(List.of("close", "pointers"), remote.calls);
+    }
+
+    @Test
+    public void aRateLimitedAcknowledgedBlockIsNotReportedAsRateLimited() {
+        Remote remote = new Remote();
+        LocalAppStorage storage = onFastLink(remote);
+        put(storage, 10, TID).join();
+        remote.writes.get(0).completeExceptionally(new RateLimitException());
+        Throwable t = failure(storage.bulkCommit(OWNER, commit(TID)));
+        Assert.assertFalse(t instanceof RateLimitException);
+        Assert.assertFalse(failure(storage.bulkCommit(OWNER, commit(TID))) instanceof RateLimitException);
+    }
+
+    @Test
+    public void transactionCloseAndPointerUpdatesWait() {
+        Remote remote = new Remote();
+        LocalAppStorage storage = onFastLink(remote);
+        MutablePointers pointers = pointers(storage, remote);
         put(storage, 10, TID).join();
         CompletableFuture<Boolean> one = pointers.setPointer(OWNER, OWNER, new byte[0]);
         CompletableFuture<Boolean> many = pointers.setPointers(OWNER, Collections.emptyList());
