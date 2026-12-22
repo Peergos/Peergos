@@ -5,6 +5,7 @@ import peergos.shared.user.fs.RootHash;
 
 import java.io.Closeable;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public interface SyncState extends Closeable {
@@ -16,6 +17,9 @@ public interface SyncState extends Closeable {
     long filesCount();
 
     Set<String> allFilePaths();
+
+    /** Every file, by path, read at once: a pass over every path is far slower one lookup at a time */
+    Map<String, FileState> allFiles();
 
     /** Records a file both sides now hold, which ends any delete of it from either that hasn't been synced */
     void add(FileState fs);
@@ -45,6 +49,8 @@ public interface SyncState extends Closeable {
     void removeLocalDelete(String path);
 
     boolean hasLocalDelete(String p);
+
+    Set<String> getLocalDeletes();
 
     void addRemoteDelete(String path);
 

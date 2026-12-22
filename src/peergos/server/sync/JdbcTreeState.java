@@ -42,6 +42,7 @@ public class JdbcTreeState implements SyncState {
     private static final String GET_SNAPSHOT = "SELECT snapshot FROM snapshots WHERE path = ?;";
     private static final String COUNT_FILES = "SELECT COUNT(*) FROM syncstate;";
     private static final String ALL_FILE_PATHS = "SELECT path FROM syncstate;";
+    private static final String ALL_FILES = "SELECT path, modtime, size, hashtree, chunksize FROM syncstate;";
     private static final String GET_BY_HASH = "SELECT path, modtime, size, hashtree, chunksize FROM syncstate WHERE roothash = ?;";
     private static final String GET_DIRS = "SELECT path FROM syncdirs;";
     private static final String HAS_DIR = "SELECT path FROM syncdirs WHERE path=?;";
@@ -49,6 +50,7 @@ public class JdbcTreeState implements SyncState {
     private static final String HAS_LOCAL_DELETE = "SELECT path FROM synclocaldeletes WHERE path=?;";
     private static final String HAS_REMOTE_DELETE = "SELECT path FROM syncremotedeletes WHERE path=?;";
     private static final String GET_REMOTE_DELETES = "SELECT path FROM syncremotedeletes;";
+    private static final String GET_LOCAL_DELETES = "SELECT path FROM synclocaldeletes;";
     private static final String GET_UNSTORABLE = "SELECT path FROM syncunstorable;";
     private static final String INSERT_COPY_OP = "INSERT INTO copyops2 (islocal, source, target, start, end, sourcestate, targetstate, props) VALUES(?, ?, ?, ?, ?, ?, ?, ?);";
     private static final String REMOVE_COPY_OP = "DELETE FROM copyops2 WHERE source=? AND target=? AND start=? AND end=?";
@@ -328,9 +330,32 @@ public class JdbcTreeState implements SyncState {
     }
 
     @Override
-    public Set<String> getRemoteDeletes() {
+    public Map<String, FileState> allFiles() {
         try (Connection conn = getConnection();
-             PreparedStatement select = conn.prepareStatement(GET_REMOTE_DELETES)) {
+             PreparedStatement select = conn.prepareStatement(ALL_FILES)) {
+            ResultSet rs = select.executeQuery();
+            Map<String, FileState> res = new HashMap<>();
+            while (rs.next())
+                res.put(rs.getString(1), new FileState(rs.getString(1), rs.getLong(2), rs.getLong(3), HashTree.fromCbor(CborObject.fromByteArray(rs.getBytes(4))), rs.getInt(5)));
+            return res;
+        } catch (SQLException sqe) {
+            throw new IllegalStateException(sqe);
+        }
+    }
+
+    @Override
+    public Set<String> getLocalDeletes() {
+        return pathsFrom(GET_LOCAL_DELETES);
+    }
+
+    @Override
+    public Set<String> getRemoteDeletes() {
+        return pathsFrom(GET_REMOTE_DELETES);
+    }
+
+    private Set<String> pathsFrom(String query) {
+        try (Connection conn = getConnection();
+             PreparedStatement select = conn.prepareStatement(query)) {
             ResultSet rs = select.executeQuery();
             Set<String> res = new HashSet<>();
             while (rs.next())
