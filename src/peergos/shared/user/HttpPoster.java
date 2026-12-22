@@ -21,6 +21,11 @@ public interface HttpPoster {
 
     CompletableFuture<byte[]> put(String url, byte[] payload, Map<String, String> headers);
 
+    /** How many requests to one host this poster runs at once, beyond which they queue in no order we control */
+    default int maxConnectionsPerHost() {
+        return Integer.MAX_VALUE;
+    }
+
     /** Send puts to the origin of this page through it, where that saves a CORS preflight each */
     default void useS3Uploader(String pageUrl) {}
 

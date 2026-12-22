@@ -7,6 +7,8 @@ import java.util.*;
 public class S3Config {
     public final String path, bucket, region, accessKey, secretKey, regionEndpoint;
     public final Optional<String> storageClass;
+    /** Sign urls for both the bucket's own host and the path style one, so a browser can make twice the connections */
+    public final boolean bothHostStyles;
 
     /**
      *
@@ -18,6 +20,11 @@ public class S3Config {
      * @param regionEndpoint The location of the S3 endpoint e.g. us-east-1.linodeobjects.com
      */
     public S3Config(String path, String bucket, String region, String accessKey, String secretKey, String regionEndpoint, Optional<String> storageClass) {
+        this(path, bucket, region, accessKey, secretKey, regionEndpoint, storageClass, false);
+    }
+
+    public S3Config(String path, String bucket, String region, String accessKey, String secretKey, String regionEndpoint,
+                    Optional<String> storageClass, boolean bothHostStyles) {
         this.path = path;
         this.bucket = bucket;
         this.region = region;
@@ -25,6 +32,25 @@ public class S3Config {
         this.secretKey = secretKey;
         this.regionEndpoint = regionEndpoint;
         this.storageClass = storageClass;
+        this.bothHostStyles = bothHostStyles;
+    }
+
+    /** The host that names the bucket in the path instead */
+    public String pathStyleHost() {
+        return regionEndpoint;
+    }
+
+    public String pathStyleFolder() {
+        return useHttps() ? bucket + "/" + folder() : folder();
+    }
+
+    /** The hosts urls are signed for, each with the folder blocks are under there */
+    public List<String> signingHosts() {
+        return bothHostStyles ? List.of(getHost(), pathStyleHost()) : List.of(getHost());
+    }
+
+    public List<String> signingFolders() {
+        return bothHostStyles ? List.of(folder(), pathStyleFolder()) : List.of(folder());
     }
 
     public String getHost() {
@@ -52,6 +78,10 @@ public class S3Config {
         return Optional.of(build(a, Optional.empty()).s3UploaderUrl());
     }
 
+    static boolean isBackblaze(String regionEndpoint) {
+        return regionEndpoint.equals("backblazeb2.com") || regionEndpoint.endsWith(".backblazeb2.com");
+    }
+
     public static boolean useS3(Args a) {
         return a.hasArg("s3.bucket");
     }
@@ -69,7 +99,10 @@ public class S3Config {
         String regionEndpoint = a.getArg(prefix.orElse("") + "s3.region.endpoint", bucket + ".amazonaws.com");
         boolean glacier = a.getBoolean(prefix.orElse("") + "use-glacier", false);
         Optional<String> storageClass = glacier ? Optional.of("GLACIER") : Optional.empty();
-        return new S3Config(path, bucket, region, accessKey, secretKey, regionEndpoint, storageClass);
+        // on by default only where we know path style requests work
+        String bothArg = prefix.orElse("") + "s3.both-host-styles";
+        boolean bothHostStyles = a.hasArg(bothArg) ? a.getBoolean(bothArg) : isBackblaze(regionEndpoint);
+        return new S3Config(path, bucket, region, accessKey, secretKey, regionEndpoint, storageClass, bothHostStyles);
     }
 
     public static Optional<String> getPublicReadUrl(Args a) {
@@ -80,9 +113,13 @@ public class S3Config {
         if (! useS3(a))
             return Collections.emptyList();
         Optional<String> publicReads = getPublicReadUrl(a);
-        String authedHost = S3Config.build(a,  Optional.empty()).getHost();
-        if (publicReads.isPresent())
-            return Arrays.asList(authedHost, publicReads.get().replaceFirst("^https?://", ""));
-        return Arrays.asList(authedHost);
+        S3Config config = S3Config.build(a,  Optional.empty());
+        List<String> res = new ArrayList<>();
+        res.add(config.getHost());
+        // the path style host is shared by every bucket there, so only this one's path, or the page could write to any of them
+        if (config.bothHostStyles)
+            res.add(config.pathStyleHost() + "/" + config.pathStyleFolder());
+        publicReads.ifPresent(url -> res.add(url.replaceFirst("^https?://", "")));
+        return res;
     }
 }

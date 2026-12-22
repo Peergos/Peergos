@@ -137,6 +137,7 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
     private final List<Cid> ids;
     private final List<Multihash> peerIds;
     private final String region, bucket, folder, host;
+    private final List<String> signingHosts, signingFolders;
     private final boolean useHttps;
     private final String accessKeyId, secretKey;
     private final Optional<String> storageClass;
@@ -236,6 +237,8 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
         this.host = config.getHost();
         this.useHttps = config.useHttps();
         this.folder = config.folder();
+        this.signingHosts = config.signingHosts();
+        this.signingFolders = config.signingFolders();
         this.storageClass = config.storageClass;
         this.noReads = storageClass.isPresent() && storageClass.get().equals("GLACIER");
         this.accessKeyId = config.accessKey;
@@ -701,6 +704,12 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
         }
     }
 
+    /** Which of the hosts to sign a block's url for: by its hash, so a block is always fetched from the same one */
+    private int signingHost(Cid block) {
+        byte[] hash = block.getHash();
+        return (hash[hash.length - 1] & 0xff) % signingHosts.size();
+    }
+
     @Override
     public CompletableFuture<List<PresignedUrl>> authReads(PublicKeyHash owner, List<BlockMirrorCap> blocks) {
         if (noReads)
@@ -747,7 +756,8 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
             String s3Key = hashToKey(partitionComplete || allMeta.containsKey(block.hash) ?
                     owner :
                     null, block.hash);
-            res.add(S3Request.preSignGet(folder + s3Key, Optional.of(600), Optional.empty(), S3AdminRequests.asAwsDate(ZonedDateTime.now()), host, region, storageClass, accessKeyId, secretKey, useHttps, hasher).join());
+            int h = signingHost(block.hash);
+            res.add(S3Request.preSignGet(signingFolders.get(h) + s3Key, Optional.of(600), Optional.empty(), S3AdminRequests.asAwsDate(ZonedDateTime.now()), signingHosts.get(h), region, storageClass, accessKeyId, secretKey, useHttps, hasher).join());
         }
         long byteCount = 0;
         long reqCount = 0;
@@ -847,8 +857,9 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
             String contentSha256 = ArrayOps.bytesToHex(props.left.getHash());
             Map<String, String> extraHeaders = new LinkedHashMap<>();
             extraHeaders.put("Content-Type", "application/octet-stream");
-            res.add(S3Request.preSignPut(folder + s3Key, props.right.size, contentSha256, storageClass, false,
-                    S3AdminRequests.asAwsDate(ZonedDateTime.now()), host, extraHeaders, region, accessKeyId, secretKey, useHttps, hasher).join());
+            int h = signingHost(props.left);
+            res.add(S3Request.preSignPut(signingFolders.get(h) + s3Key, props.right.size, contentSha256, storageClass, false,
+                    S3AdminRequests.asAwsDate(ZonedDateTime.now()), signingHosts.get(h), extraHeaders, region, accessKeyId, secretKey, useHttps, hasher).join());
             blockPutAuths.inc();
             if (isRaw)
                 blockMetadata.put(owner, props.left, null, props.right);

@@ -10,6 +10,24 @@ public class BlockStoreProperties implements Cborable {
     public final Optional<String> baseAuthedUrl;
     /** A presigned url for a page in the bucket that a browser can write blocks through without CORS preflights */
     public final Optional<String> s3Uploader;
+    /** Whether a whole chunk's blocks can be read in one request, as from the local app's server */
+    public final boolean chunkReads;
+
+    public BlockStoreProperties(boolean directWrites,
+                                boolean publicReads,
+                                boolean authedReads,
+                                Optional<String> basePublicReadUrl,
+                                Optional<String> baseAuthedUrl,
+                                Optional<String> s3Uploader,
+                                boolean chunkReads) {
+        this.directWrites = directWrites;
+        this.publicReads = publicReads;
+        this.authedReads = authedReads;
+        this.basePublicReadUrl = basePublicReadUrl;
+        this.baseAuthedUrl = baseAuthedUrl;
+        this.s3Uploader = s3Uploader;
+        this.chunkReads = chunkReads;
+    }
 
     public BlockStoreProperties(boolean directWrites,
                                 boolean publicReads,
@@ -17,12 +35,7 @@ public class BlockStoreProperties implements Cborable {
                                 Optional<String> basePublicReadUrl,
                                 Optional<String> baseAuthedUrl,
                                 Optional<String> s3Uploader) {
-        this.directWrites = directWrites;
-        this.publicReads = publicReads;
-        this.authedReads = authedReads;
-        this.basePublicReadUrl = basePublicReadUrl;
-        this.baseAuthedUrl = baseAuthedUrl;
-        this.s3Uploader = s3Uploader;
+        this(directWrites, publicReads, authedReads, basePublicReadUrl, baseAuthedUrl, s3Uploader, false);
     }
 
     public BlockStoreProperties(boolean directWrites,
@@ -34,7 +47,11 @@ public class BlockStoreProperties implements Cborable {
     }
 
     public BlockStoreProperties withS3Uploader(String url) {
-        return new BlockStoreProperties(directWrites, publicReads, authedReads, basePublicReadUrl, baseAuthedUrl, Optional.of(url));
+        return new BlockStoreProperties(directWrites, publicReads, authedReads, basePublicReadUrl, baseAuthedUrl, Optional.of(url), chunkReads);
+    }
+
+    public BlockStoreProperties withChunkReads() {
+        return new BlockStoreProperties(directWrites, publicReads, authedReads, basePublicReadUrl, baseAuthedUrl, s3Uploader, true);
     }
 
     public boolean useDirectBlockStore() {
@@ -54,6 +71,8 @@ public class BlockStoreProperties implements Cborable {
         basePublicReadUrl.ifPresent(base -> props.put("b", new CborObject.CborString(base)));
         baseAuthedUrl.ifPresent(base -> props.put("ba", new CborObject.CborString(base)));
         s3Uploader.ifPresent(url -> props.put("u", new CborObject.CborString(url)));
+        if (chunkReads)
+            props.put("cr", new CborObject.CborBoolean(true));
         return CborObject.CborMap.build(props);
     }
 
@@ -65,6 +84,6 @@ public class BlockStoreProperties implements Cborable {
         boolean directWrites = map.getBoolean("w");
         boolean publicReads = map.getBoolean("pr");
         boolean authedReads = map.getBoolean("ar");
-        return new BlockStoreProperties(directWrites, publicReads, authedReads, basePublic, baseAuthed, s3Uploader);
+        return new BlockStoreProperties(directWrites, publicReads, authedReads, basePublic, baseAuthed, s3Uploader, map.getBoolean("cr", false));
     }
 }

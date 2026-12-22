@@ -345,6 +345,12 @@ public class StorageHandler implements HttpHandler {
                             block.orElse(new byte[0]), block.map(x -> hash));
                     break;
                 }
+                case CHUNK_GET: {
+                    List<BlockMirrorCap> caps = ((CborObject.CborList) CborObject.fromByteArray(Serialize.readFully(
+                            httpExchange.getRequestBody(), HttpUtil.MAX_CONTROL_BODY_SIZE))).map(BlockMirrorCap::fromCbor);
+                    replyBytes(httpExchange, dht.readChunkBlocks(ownerHash.get(), caps).join().serialize(), Optional.empty());
+                    break;
+                }
                 case BLOCK_STAT: {
                     AggregatedMetrics.STORAGE_BLOCK_STAT.inc();
                     Multihash block = Cid.decode(args.get(0));

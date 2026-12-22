@@ -799,8 +799,9 @@ public class Main extends Builder {
                             MountConfig.fromJson((Map<String, Object>) JSONParser.parse(Files.readString(jsonMountConfig))) :
                             MountConfig.disabled();
                     MountProperties mountProps = new MountProperties(mountConfig, peergosDir, getAppServerUrl(a));
-                    UserService server = new UserService(withoutS3, offlineBats, crypto, offlineCorenode, offlineAccounts,
-                            httpSocial, pointerCache, admin, httpUsage, serverMessager, null, Optional.of(sync),
+                    LocalAppStorage pageStorage = new LocalAppStorage(withoutS3, hasher);
+                    UserService server = new UserService(pageStorage, offlineBats, crypto, offlineCorenode, offlineAccounts,
+                            httpSocial, pageStorage.afterWrites(pointerCache), admin, httpUsage, serverMessager, null, Optional.of(sync),
                             Optional.of(new UserService.LocalAppProperties(peergosDir, getAppServerUrl(a))),
                             Optional.of(new MountConfigHandler(mountProps)), Optional.of(offlinePinner));
 

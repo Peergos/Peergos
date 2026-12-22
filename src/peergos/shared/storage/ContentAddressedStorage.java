@@ -338,6 +338,11 @@ public interface ContentAddressedStorage {
         return NetworkAccess.downloadFragments(owner, hashes, bats, this, h, monitor, spaceIncreaseFactor);
     }
 
+    /** Start or rejoin reading a chunk's blocks, returning them all if they arrive soon, and otherwise how many bytes have */
+    default CompletableFuture<ChunkBlocks> readChunkBlocks(PublicKeyHash owner, List<BlockMirrorCap> caps) {
+        return Futures.errored(new IllegalStateException("Unimplemented call!"));
+    }
+
     default CompletableFuture<PublicKeyHash> putSigningKey(byte[] signature,
                                                            PublicKeyHash owner,
                                                            PublicSigningKey newKey,
@@ -441,6 +446,7 @@ public interface ContentAddressedStorage {
         public static final String BLOCK_PUT_BULK_V2 = "block/put/bulk/v2";
         public static final String BULK_COMMIT = "bulk/commit";
         public static final String BLOCK_GET = "block/get";
+        public static final String CHUNK_GET = "chunk/get";
         public static final String BLOCK_RM = "block/rm";
         public static final String BLOCK_RM_BULK = "block/rm/bulk";
         public static final String BLOOM_ADD = "bloom/add";
@@ -518,6 +524,12 @@ public interface ContentAddressedStorage {
                 return Futures.of(BlockStoreProperties.empty());
             return poster.get(apiPrefix + BLOCKSTORE_PROPERTIES)
                     .thenApply(raw -> BlockStoreProperties.fromCbor(CborObject.fromByteArray(raw)));
+        }
+
+        @Override
+        public CompletableFuture<ChunkBlocks> readChunkBlocks(PublicKeyHash owner, List<BlockMirrorCap> caps) {
+            return poster.postUnzip(apiPrefix + CHUNK_GET + "?owner=" + encode(owner.toString()), new CborObject.CborList(caps).serialize(), 60_000)
+                    .thenApply(raw -> ChunkBlocks.fromCbor(CborObject.fromByteArray(raw)));
         }
 
         @Override

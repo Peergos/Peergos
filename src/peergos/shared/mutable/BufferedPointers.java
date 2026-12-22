@@ -100,6 +100,15 @@ public class BufferedPointers implements MutablePointers {
         }
     }
 
+    /** These writers' updates that no commit has taken yet */
+    public List<WriterUpdate> getUnsealedUpdates(Set<PublicKeyHash> forWriters) {
+        synchronized (writerUpdates) {
+            return writerUpdates.stream()
+                    .filter(u -> forWriters.contains(u.writer) && ! isSealed(u))
+                    .collect(Collectors.toList());
+        }
+    }
+
     public Set<PublicKeyHash> getWriters() {
         synchronized (writerUpdates) {
             return writerUpdates.stream()

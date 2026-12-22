@@ -39,8 +39,15 @@ public class LegacyBulkCommitter implements BulkCommitter {
         if (commit.tid.isPresent() && ! commit.hasPointerUpdate())
             return applyWithin(owner, commit, context, commit.tid.get());
         return (commit.tid.isPresent() ? Futures.of(commit.tid.get()) : target.startTransaction(owner))
-                .thenCompose(tid -> applyWithin(owner, commit, context, tid)
+                .thenCompose(tid -> Futures.asyncExceptionally(() -> applyWithin(owner, commit, context, tid),
+                                t -> closeAfterFailure(owner, tid, t))
                         .thenCompose(res -> target.closeTransaction(owner, tid).thenApply(x -> res)));
+    }
+
+    private CompletableFuture<List<Cid>> closeAfterFailure(PublicKeyHash owner, TransactionId tid, Throwable failure) {
+        CompletableFuture<List<Cid>> res = new CompletableFuture<>();
+        target.closeTransaction(owner, tid).whenComplete((x, e) -> res.completeExceptionally(failure));
+        return res;
     }
 
     private CompletableFuture<List<Cid>> applyWithin(PublicKeyHash owner,
