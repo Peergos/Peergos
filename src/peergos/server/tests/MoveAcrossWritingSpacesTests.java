@@ -115,6 +115,28 @@ public class MoveAcrossWritingSpacesTests {
     }
 
     @Test
+    public void folderThatHadAWritableLinkCanBeRenamedAfterAMove() {
+        UserContext owner = signIn("mm" + suffix());
+        Path home = PathUtil.get(owner.username);
+        mkdir(owner, home, "f");
+        mkdir(owner, home, "t");
+        Path f = home.resolve("f"), t = home.resolve("t");
+        byte[] data = upload(owner, f, "a.txt", 1024);
+        LinkProperties link = owner.createSecretLink(f.toString(), true, Optional.empty(), Optional.empty(), "", false).join();
+        owner.deleteSecretLink(link.label, f, true).join();
+        Assert.assertNotEquals(writer(owner, home), writer(owner, f));
+
+        move(owner, f, t, "f");
+        Path moved = t.resolve("f");
+        Assert.assertNotEquals(writer(owner, t), writer(owner, moved));
+        owner.getByPath(moved).join().get().rename("renamed", owner.getByPath(t).join().get(), moved, owner).join();
+
+        UserContext fresh = signIn(owner.username);
+        Assert.assertTrue(fresh.getByPath(moved).join().isEmpty());
+        Assert.assertArrayEquals(data, read(fresh, t.resolve("renamed/a.txt")));
+    }
+
+    @Test
     public void writingSpaceNestedInTheMovedFolderKeepsItsShareAndOutlivesTheOldOne() {
         UserContext owner = signIn("mn" + suffix());
         UserContext friend = signIn("mf" + suffix());
