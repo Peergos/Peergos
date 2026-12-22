@@ -101,6 +101,18 @@ class RamTreeState implements SyncState {
     }
 
     @Override
+    public synchronized Set<String> getLocalDeletes() {
+        return new HashSet<>(localDeletes);
+    }
+
+    @Override
+    public synchronized Map<String, FileSummary> summaries() {
+        Map<String, FileSummary> res = new HashMap<>();
+        filesByPath.forEach((p, f) -> res.put(p, FileSummary.of(f)));
+        return res;
+    }
+
+    @Override
     public void addRemoteDelete(String path) {
         remoteDeletes.add(path);
     }
