@@ -23,7 +23,7 @@ public class WriterChunkSizeTests {
     private static UserService service;
     private static final Crypto crypto = Main.initCrypto();
     private static boolean hybridBefore;
-    private final Random random = new Random(7);
+    private static final Random random = new Random();
 
     @BeforeClass
     public static void init() {
