@@ -137,24 +137,33 @@ public class HostedIdentityRouting implements IdentityRouting {
             String username = hostedUser(identity);
             if (! core.getPublicKeyHash(username).join().equals(Optional.of(identity)))
                 throw new IllegalStateException("Not the current identity key of " + username);
-            Optional<IdentityInception> held = log(identity)
-                    .flatMap(IdentityLog::inception)
-                    .map(v -> v.record);
-            if (held.isPresent()) {
-                if (held.get().equals(inception))
-                    return Futures.of(true);
-                throw new IllegalStateException("This identity has already committed to a different recovery key");
+            // stored before the inception is taken, so a crash cannot leave it committed without them; the lock keeps
+            // a concurrent commit of a different recovery key from storing them too
+            synchronized (r.admissions) {
+                Optional<IdentityInception> held = log(identity)
+                        .flatMap(IdentityLog::inception)
+                        .map(v -> v.record);
+                if (held.isPresent()) {
+                    if (sameCommitment(held.get(), inception))
+                        return Futures.of(true);
+                    throw new IllegalStateException("This identity has already committed to a different recovery key");
+                }
+                JdbcRoutingStore store = r.replica.store();
+                store.putRecoveryKey(recoveryId(identity), inception.next, wrapped.serialize());
+                store.addRecoveryCopy(recoveryId(identity), System.currentTimeMillis(), copy.serialize());
+                Outcome res = r.admissions.submit(inception);
+                if (res != Outcome.Added && res != Outcome.Duplicate)
+                    throw new IllegalStateException("The inception was not taken: " + res);
             }
-            JdbcRoutingStore store = r.replica.store();
-            store.putRecoveryKey(recoveryId(identity), inception.next, wrapped.serialize());
-            store.addRecoveryCopy(recoveryId(identity), System.currentTimeMillis(), copy.serialize());
-            Outcome res = r.admissions.submit(inception);
-            if (res != Outcome.Added && res != Outcome.Duplicate)
-                throw new IllegalStateException("The inception was not taken: " + res);
             return Futures.of(true);
         } catch (Exception e) {
             return Futures.errored(e);
         }
+    }
+
+    /** Signatures are randomised, so a client's retry is a different record committing to the same keys. */
+    private static boolean sameCommitment(IdentityInception a, IdentityInception b) {
+        return a.identity.equals(b.identity) && Arrays.equals(a.next, b.next);
     }
 
     @Override
@@ -180,7 +189,7 @@ public class HostedIdentityRouting implements IdentityRouting {
                 throw new IllegalStateException(legacy.username + " is not hosted on this server");
             Optional<IdentityInception> held = log.inception().map(v -> v.record);
             if (held.isPresent()) {
-                if (held.get().identity.equals(inception.identity))
+                if (sameCommitment(held.get(), inception))
                     return Futures.of(Optional.empty());
                 throw new IllegalStateException("This identity has already migrated");
             }
@@ -189,13 +198,21 @@ public class HostedIdentityRouting implements IdentityRouting {
             LoginResponse login = account.getEntryData(legacy.username, migration.loginKey, migration.mfa, Optional.empty()).join();
             if (login.resp.isB())
                 return Futures.of(Optional.of(login.resp.b()));
-            JdbcRoutingStore store = r.replica.store();
-            byte[] id = ((PublicKeyHash) s.id).serialize();
-            store.putRecoveryKey(id, inception.next, migration.wrapped.serialize());
-            store.addRecoveryCopy(id, System.currentTimeMillis(), migration.copy.serialize());
-            Outcome res = r.admissions.submit(inception);
-            if (res != Outcome.Added && res != Outcome.Duplicate)
-                throw new IllegalStateException("The migration was not taken: " + res);
+            synchronized (r.admissions) {
+                Optional<IdentityInception> now = r.replica.identity(s).flatMap(IdentityLog::inception).map(v -> v.record);
+                if (now.isPresent()) {
+                    if (sameCommitment(now.get(), inception))
+                        return Futures.of(Optional.empty());
+                    throw new IllegalStateException("This identity has already migrated");
+                }
+                JdbcRoutingStore store = r.replica.store();
+                byte[] id = ((PublicKeyHash) s.id).serialize();
+                store.putRecoveryKey(id, inception.next, migration.wrapped.serialize());
+                store.addRecoveryCopy(id, System.currentTimeMillis(), migration.copy.serialize());
+                Outcome res = r.admissions.submit(inception);
+                if (res != Outcome.Added && res != Outcome.Duplicate)
+                    throw new IllegalStateException("The migration was not taken: " + res);
+            }
             return Futures.of(Optional.empty());
         } catch (Exception e) {
             return Futures.errored(e);
