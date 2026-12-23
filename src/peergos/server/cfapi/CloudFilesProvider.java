@@ -342,7 +342,7 @@ public class CloudFilesProvider {
             // inside the same chunk hit the local NTFS stream instead of firing more
             // FETCH_DATA callbacks. Turns a sequential read of an N-chunk file from
             // O(N²) chunk fetches into O(N).
-            int peergosChunk = firstFetchFw.getFileProperties().chunkSize;
+            int peergosChunk = firstFetchFw.getFileProperties().dataChunkSize();
             long chunkBoundary = ((requiredOffset / peergosChunk) + 1) * (long) peergosChunk;
             long end = Math.min(Math.max(requiredOffset + requiredLength, chunkBoundary), fileSize);
             java.util.concurrent.atomic.AtomicLong afterDelivLastReported =
@@ -849,7 +849,7 @@ public class CloudFilesProvider {
             }
 
             // case C or D: remote moved since our last sync. Need to hash local to tell apart.
-            peergos.shared.user.fs.HashTree localHash = hashLocalFile(localPath, localSize, chunkSizeOf(existingOpt));
+            peergos.shared.user.fs.HashTree localHash = hashLocalFile(localPath, localSize, chunkSizeOf(existingOpt, parentOpt));
             if (localHash != null && remoteHash != null
                     && localHash.rootHash.equals(remoteHash)) {
                 // case C: local already matches remote, just record state.
@@ -883,7 +883,7 @@ public class CloudFilesProvider {
                                     Optional<FileWrapper> existingOpt,
                                     Optional<FileWrapper> parentOpt) throws Exception {
         setInSyncState(localPath, CfApi.CF_IN_SYNC_STATE_NOT_IN_SYNC);
-        HashTree localHash = hashLocalFile(localPath, localSize, chunkSizeOf(existingOpt));
+        HashTree localHash = hashLocalFile(localPath, localSize, chunkSizeOf(existingOpt, parentOpt));
         LocalDateTime localModified = LocalDateTime.ofInstant(
                 Files.getLastModifiedTime(localPath).toInstant(),
                 java.time.ZoneOffset.UTC);
@@ -1385,7 +1385,7 @@ public class CloudFilesProvider {
         } else {
             // Both diverged. Same conflict flow as the close handler.
             try {
-                peergos.shared.user.fs.HashTree localHash = hashLocalFile(localPath, localSize, chunkSizeOf(Optional.of(remote)));
+                peergos.shared.user.fs.HashTree localHash = hashLocalFile(localPath, localSize, chunkSizeOf(Optional.of(remote), Optional.empty()));
                 if (localHash != null && localHash.rootHash.equals(
                         remote.getFileProperties().treeHash.map(b -> b.rootHash).orElse(null))) {
                     recordSyncedVersion(relPath, remote);   // already match — just update state
@@ -1451,7 +1451,7 @@ public class CloudFilesProvider {
                         Optional<FileWrapper> remoteOpt = context.getByPath(peergosPath).join();
                         if (remoteOpt.isEmpty() || remoteOpt.get().isDirectory()) return java.nio.file.FileVisitResult.CONTINUE;
                         if (remoteOpt.get().getSize() != size) return java.nio.file.FileVisitResult.CONTINUE;
-                        HashTree localHash = hashLocalFile(file, size, chunkSizeOf(remoteOpt));
+                        HashTree localHash = hashLocalFile(file, size, chunkSizeOf(remoteOpt, Optional.empty()));
                         if (localHash == null) return java.nio.file.FileVisitResult.CONTINUE;
                         peergos.shared.user.fs.RootHash remoteRoot = remoteOpt.get().getFileProperties()
                                 .treeHash.map(b -> b.rootHash).orElse(null);
@@ -1665,11 +1665,13 @@ public class CloudFilesProvider {
     }
 
     /** Stream-hash a local file using a FileAsyncReader (no full-file load). */
-    /** The scheme to hash a local file with: the remote file's if there is one, else a new file's. */
-    private static int chunkSizeOf(Optional<FileWrapper> remote) {
+    /** The scheme to hash a local file with: the remote file's if there is one, else that of a new file in parent. */
+    private static int chunkSizeOf(Optional<FileWrapper> remote, Optional<FileWrapper> parent) {
         return remote.filter(f -> ! f.isDirectory())
-                .map(f -> f.getFileProperties().chunkSize)
-                .orElseGet(FileProperties::chunkSizeForNewFiles);
+                .map(f -> f.getFileProperties().dataChunkSize())
+                .orElseGet(() -> parent.filter(FileWrapper::isWritable)
+                        .map(FileWrapper::chunkSizeForNewChild)
+                        .orElseGet(FileProperties::chunkSizeForNewFiles));
     }
 
     private peergos.shared.user.fs.HashTree hashLocalFile(Path localPath, long size, int chunkSize) {
@@ -1764,7 +1766,7 @@ public class CloudFilesProvider {
                 // shadowed. Hashes match → record so the watcher / pull tick
                 // honours it as a known-clean entry. Hashes diverge → fall
                 // through to the existing upload path.
-                HashTree localHash = hashLocalFile(localPath, localSize, chunkSizeOf(existing));
+                HashTree localHash = hashLocalFile(localPath, localSize, chunkSizeOf(existing, Optional.empty()));
                 peergos.shared.user.fs.RootHash remoteRoot = existing.get().getFileProperties()
                         .treeHash.map(b -> b.rootHash).orElse(null);
                 if (localHash != null && remoteRoot != null
@@ -1812,7 +1814,7 @@ public class CloudFilesProvider {
             }
 
             FileWrapper uploaded;
-            int chunkSize = chunkSizeOf(existing);
+            int chunkSize = chunkSizeOf(existing, parentOpt);
             HashTree localHash = hashLocalFile(localPath, localSize, chunkSize);
             // Persist a CopyOp BEFORE we touch the network. If the mount is closed (or
             // the JVM dies) mid-upload, the entry stays in syncState's in-progress copy
@@ -1960,7 +1962,7 @@ public class CloudFilesProvider {
                 sizes.put(p, size);
                 mtimes.put(p, LocalDateTime.ofInstant(
                         java.time.Instant.ofEpochMilli(mtimeMs), java.time.ZoneOffset.UTC));
-                HashTree h = hashLocalFile(p, size, synced != null ? synced.chunkSize : FileProperties.chunkSizeForNewFiles());
+                HashTree h = hashLocalFile(p, size, synced != null ? synced.chunkSize : parent.chunkSizeForNewChild());
                 if (h != null) hashes.put(p, h);
                 toUpload.add(p);
             }
@@ -2641,16 +2643,16 @@ public class CloudFilesProvider {
                     branch.rootHash,
                     branch.level1.map(List::of).orElse(Collections.emptyList()),
                     Collections.emptyList(),
-                    Collections.emptyList());
+                    Collections.emptyList(), props.chunkSize);
         } else if (localPath != null && Files.exists(localPath)) {
-            tree = hashLocalFile(localPath, props.size, props.chunkSize);
+            tree = hashLocalFile(localPath, props.size, props.dataChunkSize());
             if (tree == null) return;
         } else {
             return;
         }
         long modTime = props.modified == null ? 0L
                 : props.modified.toInstant(java.time.ZoneOffset.UTC).toEpochMilli() / 1000 * 1000;
-        syncState.add(new FileState(relPath, modTime, props.size, tree, props.chunkSize));
+        syncState.add(new FileState(relPath, modTime, props.size, tree, props.dataChunkSize()));
 
         // Expand the persisted Snapshot to include this file's writer. The Tier-1 pull check
         // (Snapshot.equals) only catches remote changes for writers in the persisted set, so

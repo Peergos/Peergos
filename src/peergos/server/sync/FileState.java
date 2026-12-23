@@ -40,7 +40,7 @@ public class FileState implements Cborable {
         this.relPath = relPath;
         this.modificationTime = modificationTime;
         this.size = size;
-        this.hashTree = hashTree;
+        this.hashTree = hashTree != null && hashTree.chunkSize == 0 ? hashTree.withChunkSize(chunkSize) : hashTree;
         this.chunkSize = chunkSize;
     }
 

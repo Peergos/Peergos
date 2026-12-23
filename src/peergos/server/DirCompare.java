@@ -215,7 +215,7 @@ public class DirCompare {
                     continue;
                 }
                 Node n = insert(tree, childRel, false, props.size);
-                n.chunkSize = props.chunkSize;
+                n.chunkSize = props.dataChunkSize();
                 if (props.treeHash.isPresent())
                     n.fileHash = props.treeHash.get().rootHash.hash;
                 else

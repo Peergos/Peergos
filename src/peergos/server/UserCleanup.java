@@ -252,7 +252,7 @@ public class UserCleanup {
                 Optional<Bat> firstBat = cap.bat;
                 SigningPrivateKeyAndPublicHash childSigner = child.signingPair();
                 visitor.apply(childSigner, cap, path + "/" + child.getName(), Optional.of(child));
-                int childChunkSize = child.getFileProperties().chunkSize;
+                int childChunkSize = child.getFileProperties().dataChunkSize();
                 for (int i=0; i < child.getSize() / childChunkSize; i++) {
                     byte[] streamSecret = child.getFileProperties().streamSecret.get();
                     Pair<byte[], Optional<Bat>> chunk = FileProperties.calculateMapKey(streamSecret, firstChunk,

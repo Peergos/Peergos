@@ -93,7 +93,7 @@ public class FileUploadTransaction implements Transaction {
     }
 
     public CompletableFuture<Snapshot> clear(Snapshot version, Committer committer, NetworkAccess network, Hasher h) {
-        int chunkSize = isLegacy() ? Chunk.LEGACY_SIZE : props.chunkSize;
+        int chunkSize = isLegacy() ? Chunk.LEGACY_SIZE : props.dataChunkSize();
         return Futures.reduceAll(LongStream.range(0, (size + chunkSize - 1)/chunkSize).boxed(),
                         new Pair<>(version, firstChunk),
                         (p, i) -> clear(p.left, committer, network, p.right)

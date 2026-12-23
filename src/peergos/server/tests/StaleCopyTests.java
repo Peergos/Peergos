@@ -273,7 +273,7 @@ public class StaleCopyTests {
     }
 
     private static HashTree hash(byte[] data) {
-        return HashTree.build(AsyncReader.build(data), 0, data.length, Chunk.LEGACY_SIZE, crypto.hasher).join();
+        return HashTree.build(AsyncReader.build(data), 0, data.length, FileProperties.chunkSizeForNewFiles(), crypto.hasher).join();
     }
 
     private byte[] uploadWithHash(UserContext user, Path dir, String name, int size) {

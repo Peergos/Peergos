@@ -161,14 +161,14 @@ public class OverwriteAtomicityTests {
         byte[] original = new byte[7000];
         random.nextBytes(original);
         user.getByPath(dir).join().get().uploadFileWithHash("file", AsyncReader.build(original), original.length,
-                Optional.of(HashTree.build(AsyncReader.build(original), 0, original.length, Chunk.LEGACY_SIZE, crypto.hasher).join()),
+                Optional.of(HashTree.build(AsyncReader.build(original), 0, original.length, FileProperties.chunkSizeForNewFiles(), crypto.hasher).join()),
                 Optional.empty(), Optional.empty(), user.network, crypto, x -> {}).join();
 
         AtomicInteger commits = new AtomicInteger();
         UserContext failing = PeergosNetworkUtils.ensureSignedUp(username, "password", network(failingAfterFirstCommit(commits)), crypto);
         byte[] replacement = new byte[9000];
         random.nextBytes(replacement);
-        HashTree hash = HashTree.build(AsyncReader.build(replacement), 0, replacement.length, Chunk.LEGACY_SIZE, crypto.hasher).join();
+        HashTree hash = HashTree.build(AsyncReader.build(replacement), 0, replacement.length, FileProperties.chunkSizeForNewFiles(), crypto.hasher).join();
         java.time.LocalDateTime when = java.time.LocalDateTime.of(2021, 2, 3, 4, 5, 6);
         commits.set(0);
         failing.getByPath(dir.resolve("file")).join().get()

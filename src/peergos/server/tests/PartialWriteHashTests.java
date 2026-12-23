@@ -188,6 +188,37 @@ public class PartialWriteHashTests {
         assertHolds("the original", user, "a", original);
     }
 
+    private static void reput(UserContext user, String name, byte[] data) {
+        FileWrapper.FileUploadProperties file = new FileWrapper.FileUploadProperties(name, () -> AsyncReader.build(data),
+                0, data.length, Optional.empty(), Optional.of(treeOf(data)), false, true, x -> {});
+        user.getUserRoot().join().uploadSubtree(Stream.of(new FileWrapper.FolderUploadProperties(List.of("dir"), List.of(file))),
+                user.mirrorBatId(), user.network, crypto, user.getTransactionService(),
+                x -> Futures.of(true), x -> Futures.of(true), () -> true).join();
+    }
+
+    @Test
+    public void rePutSkipsAnUnchangedFileOfTheOtherChunkSize() {
+        UserContext user = user();
+        // under 4 MiB the chunk layout is the same at both sizes, so relabelling leaves the file readable
+        byte[] data = upload(user, "a", random(3 * 1024 * 1024));
+        int other = CHUNK == Chunk.LEGACY_SIZE ? Chunk.DEFAULT_SIZE : Chunk.LEGACY_SIZE;
+        HashTree otherTree = HashTree.build(AsyncReader.build(data), 0, data.length, other, crypto.hasher).join();
+        Assert.assertNotEquals(otherTree.rootHash, treeOf(data).rootHash);
+        FileWrapper a = get(user, "a");
+        a.setProperties(a.getFileProperties().withChunkSize(other).withHash(Optional.of(otherTree.branch(0))),
+                crypto.hasher, user.network, Optional.of(user.getByPath(PathUtil.get(user.username, "dir")).join().get())).join();
+        MaybeMultihash before = get(user, "a").getPointer().fileAccess.committedHash();
+
+        reput(user, "a", data);
+        Assert.assertEquals(before, get(user, "a").getPointer().fileAccess.committedHash());
+
+        byte[] changed = data.clone();
+        changed[1000] ^= 1;
+        reput(user, "a", changed);
+        Assert.assertNotEquals(before, get(user, "a").getPointer().fileAccess.committedHash());
+        Assert.assertArrayEquals(changed, read(user, "a"));
+    }
+
     @Test
     public void anEditOfALaterChunkReachesEverySyncClient() throws Exception {
         UserContext user = user();
@@ -250,6 +281,19 @@ public class PartialWriteHashTests {
                     .appendFileJS("a", AsyncReader.build(tail), 0, tail.length, user.network, crypto, x -> {}).join();
             contents = with(contents, contents.length, tail);
             assertHolds("an append of " + length, user, "a", contents);
+        }
+    }
+
+    @Test
+    public void anAppendToExactlyOneChunkStoresTheNewContentsHash() {
+        UserContext user = user();
+        byte[] contents = upload(user, "a", random(CHUNK / 2));
+        for (int length : new int[]{CHUNK / 2, 1000}) {
+            byte[] tail = random(length);
+            user.getByPath(PathUtil.get(user.username, "dir")).join().get()
+                    .appendFileJS("a", AsyncReader.build(tail), 0, tail.length, user.network, crypto, x -> {}).join();
+            contents = with(contents, contents.length, tail);
+            assertHolds("an append to " + contents.length, user, "a", contents);
         }
     }
 
@@ -504,11 +548,7 @@ public class PartialWriteHashTests {
 
             get(user, name).truncate(size, user.network, crypto).join();
 
-            // BLAKE3 hashes a file's only chunk as the whole file, so a cut to one chunk leaves that to the next whole write
-            if (Chunk.usesBlake3(CHUNK) && size == CHUNK)
-                assertHoldsWithNoOldHash(user, name, Arrays.copyOf(original, size));
-            else
-                assertHolds("to " + size + " bytes", user, name, Arrays.copyOf(original, size));
+            assertHolds("to " + size + " bytes", user, name, Arrays.copyOf(original, size));
         }
     }
 

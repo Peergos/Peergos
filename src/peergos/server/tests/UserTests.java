@@ -451,7 +451,7 @@ public abstract class UserTests {
         String password = "password";
         UserContext context = PeergosNetworkUtils.ensureSignedUp(username, password, network, crypto);
         byte[] contents = new byte[0];
-        HashTreeBuilder hash = new HashTreeBuilder(0, Chunk.LEGACY_SIZE);
+        HashTreeBuilder hash = new HashTreeBuilder(0, FileProperties.chunkSizeForNewFiles());
         hash.setChunk(0, contents, context.crypto.hasher).join();
         HashTree h = hash.complete(context.crypto.hasher).join();
         String filename = "afile.bin";

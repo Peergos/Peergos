@@ -459,7 +459,7 @@ public class RamUserTests extends UserTests {
 
         byte[] content = new byte[256 * 1024];
         new Random(7).nextBytes(content);
-        HashTree expected = HashTree.build(AsyncReader.build(content), 0, content.length, Chunk.LEGACY_SIZE, crypto.hasher).join();
+        HashTree expected = HashTree.build(AsyncReader.build(content), 0, content.length, FileProperties.chunkSizeForNewFiles(), crypto.hasher).join();
 
         ResumeUploadProps props = ResumeUploadProps.random(crypto);
         String filename = "resumable.bin";

@@ -21,12 +21,29 @@ public class HashTree implements Cborable {
     public final List<ChunkHashList> level1;
     public final List<ChunkHashList> level2;
     public final List<ChunkHashList> level3;
+    /** The chunk size this was built at, or 0 if unknown. Not part of the cbor, and not of equality: the root
+     *  already differs between the schemes. */
+    public final int chunkSize;
 
     public HashTree(RootHash rootHash, List<ChunkHashList> level1, List<ChunkHashList> level2, List<ChunkHashList> level3) {
+        this(rootHash, level1, level2, level3, 0);
+    }
+
+    public HashTree(RootHash rootHash, List<ChunkHashList> level1, List<ChunkHashList> level2, List<ChunkHashList> level3, int chunkSize) {
         this.rootHash = rootHash;
         this.level1 = level1;
         this.level2 = level2;
         this.level3 = level3;
+        this.chunkSize = chunkSize;
+    }
+
+    public HashTree withChunkSize(int chunkSize) {
+        return new HashTree(rootHash, level1, level2, level3, chunkSize);
+    }
+
+    /** Whether this may be the hash of a file of the given chunk size: it is unless it is known to be of another */
+    public boolean fits(int chunkSize) {
+        return this.chunkSize == 0 || this.chunkSize == chunkSize;
     }
 
     @Override
@@ -214,6 +231,12 @@ public class HashTree implements Cborable {
                                                     Hasher hasher) {
         if (chunkHashes.isEmpty())
             throw new IllegalStateException("A file cannot have no chunk hashes.");
+        return buildUntagged(chunkHashes, chunkSize, hasher).thenApply(t -> t.withChunkSize(chunkSize));
+    }
+
+    private static CompletableFuture<HashTree> buildUntagged(List<byte[]> chunkHashes,
+                                                             int chunkSize,
+                                                             Hasher hasher) {
         if (Chunk.usesBlake3(chunkSize))
             return Futures.of(buildBlake3(chunkHashes));
         List<ChunkHashList> level1 = buildLevel(chunkHashes);

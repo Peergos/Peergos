@@ -289,7 +289,7 @@ public class WebdavFileSystem implements IWebdavStore {
         }
         byte[] contents = new byte[0];
         try {
-            HashTreeBuilder hash = new HashTreeBuilder(0, FileProperties.chunkSizeForNewFiles());
+            HashTreeBuilder hash = new HashTreeBuilder(0, parentFolder.get().chunkSizeForNewChild());
             hash.setChunk(0, contents, context.crypto.hasher).join();
             HashTree h = hash.complete(context.crypto.hasher).join();
             parentFolder.get().uploadFileWithHash(path.getFileName().toString(), new AsyncReader.ArrayBacked(contents),
