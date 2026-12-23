@@ -1004,6 +1004,11 @@ public class FileWrapper {
             throw new IllegalStateException("Folder not writable!");
         if (! isDirectory())
             throw new IllegalStateException("Cannot upload a file into a file!");
+        int chunkSize = chunkSizeForNewChild();
+        // a resumed upload's chunks were cut at the size its hash was built at
+        if (props.isPresent() && hash.isPresent() && ! hash.get().fits(chunkSize))
+            return Futures.errored(new IllegalStateException("Upload of " + filename + " was hashed at chunk size "
+                    + hash.get().chunkSize + ", but a new file here gets " + chunkSize));
 
         return network.synchronizer.applyComplexUpdate(owner(), signingPair(), (current, committer) ->
                         (props.isPresent() ?
@@ -1015,7 +1020,7 @@ public class FileWrapper {
                                                 .thenCompose(repaired -> resumeUpload(new FileUploadTransaction(System.currentTimeMillis(),
                                                 filename, filename, new FileProperties(filename,
                                                 false, false, mimeType, length, modificationTime.orElseGet(() -> LocalDateTime.now(ZoneOffset.UTC)),
-                                                modificationTime.orElseGet(() -> LocalDateTime.now(ZoneOffset.UTC)), false, thumbnail, props.map(p -> p.streamSecret), hash.map(t -> t.branch(0)), FileProperties.chunkSizeForNewFiles()),
+                                                modificationTime.orElseGet(() -> LocalDateTime.now(ZoneOffset.UTC)), false, thumbnail, props.map(p -> p.streamSecret), hash.map(t -> t.branch(0)), chunkSize),
                                                 hash,
                                                 signingPair(), new Location(owner(), writer(), props.get().firstChunkMapKey),
                                                 props.map(p -> p.firstChunkBat), length, props.get().baseKey, props.get().dataKey,
@@ -1633,13 +1638,15 @@ public class FileWrapper {
             network.enableCommits();
             List<FileUploadTransaction> toClose = new ArrayList<>();
             LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+            int chunkSize = parent.chunkSizeForNewChild();
+            Optional<HashTree> hash = f.hash.filter(h -> h.fits(chunkSize));
             return calculateMimeType(fileData, f.length, f.filename).thenCompose(mimeType -> {
                 FileProperties props = new FileProperties(f.filename,
                         false, false, mimeType, f.length,
-                        now, now, false, Optional.empty(), Optional.of(crypto.random.randomBytes(32)), f.hash.map(t -> t.branch(0)),
-                        FileProperties.chunkSizeForNewFiles());
+                        now, now, false, Optional.empty(), Optional.of(crypto.random.randomBytes(32)), hash.map(t -> t.branch(0)),
+                        chunkSize);
                 return Transaction.buildFileUploadTransaction(toParent + "/" + f.filename, f.length,
-                        props, f.hash, props.streamSecret.get(), SymmetricKey.random(), SymmetricKey.random(),
+                        props, hash, props.streamSecret.get(), SymmetricKey.random(), SymmetricKey.random(),
                         SymmetricKey.random(), parent.signingPair(), new Location(parent.owner(), parent.writer(),
                                 crypto.random.randomBytes(32)), Optional.of(Bat.random(crypto.random)), crypto.hasher);
             }).thenCompose(txn -> transactions.open(flushedVersion, c, txn)
@@ -2268,8 +2275,8 @@ public class FileWrapper {
                 );
     }
 
-    /** Whether the data equals the existing file's, rehashing at the existing file's chunk size if it differs from
-     *  the size the given hash was built at, as callers build it for a new file. Leaves the data at its start. */
+    /** Whether the data equals the existing file's, rehashing at the existing file's chunk size if the given hash
+     *  is of another, or of an unknown one, which callers build at the size of a new file. Leaves the data at its start. */
     private static CompletableFuture<Boolean> sameContent(FileProperties existing,
                                                           Optional<HashTree> hash,
                                                           AsyncReader data,
@@ -2281,7 +2288,8 @@ public class FileWrapper {
         RootHash existingRoot = existing.treeHash.get().rootHash;
         if (existingRoot.equals(hash.get().rootHash))
             return Futures.of(true);
-        if (existing.chunkSize == FileProperties.chunkSizeForNewFiles() || ! existing.hasSupportedChunkSize()
+        int hashedAt = hash.get().chunkSize != 0 ? hash.get().chunkSize : FileProperties.chunkSizeForNewFiles();
+        if (existing.chunkSize == hashedAt || ! existing.hasSupportedChunkSize()
                 || startIndex != 0 || endIndex != existing.size)
             return Futures.of(false);
         return data.reset()
@@ -2328,6 +2336,9 @@ public class FileWrapper {
         Location parentLocation = getLocation();
         Optional<Bat> parentBat = writableFilePointer().bat;
         LocalDateTime timestamp = modificationTime.orElseGet(() -> LocalDateTime.now(ZoneOffset.UTC));
+        int chunkSize = chunkSizeForNewChild();
+        // one built at another size is dropped, and the upload hashes what it writes instead
+        Optional<HashTree> fitting = hash.filter(h -> h.fits(chunkSize));
         return fileData.reset()
                 .thenCompose(reset -> calculateMimeType(reset, endIndex, filename)).thenCompose(mimeType -> fileData.reset()
                 .thenCompose(resetReader -> {
@@ -2336,12 +2347,12 @@ public class FileWrapper {
                             Optional.of(crypto.random.randomBytes(32));
                     FileProperties fileProps = new FileProperties(filename,
                             false, false, mimeType, endIndex,
-                            timestamp, timestamp, isHidden, existingThumbnail, actualStreamSecret, hash.map(t -> t.branch(0)),
-                            FileProperties.chunkSizeForNewFiles());
+                            timestamp, timestamp, isHidden, existingThumbnail, actualStreamSecret, fitting.map(t -> t.branch(0)),
+                            chunkSize);
 
                     FileUploader chunks = new FileUploader(filename, resetReader,
                             startIndex, endIndex, fileKey, dataKey, parentLocation, parentBat,
-                            dirParentKey, monitor, fileProps, hash, firstChunkMapKey, firstBat, isCancelled);
+                            dirParentKey, monitor, fileProps, fitting, firstChunkMapKey, firstBat, isCancelled);
 
                     SigningPrivateKeyAndPublicHash signer = signingPair();
                     WritableAbsoluteCapability fileWriteCap = new
@@ -2911,6 +2922,12 @@ public class FileWrapper {
         return (WritableAbsoluteCapability) pointer.capability;
     }
 
+    /** The chunk size a file created in this directory gets */
+    @JsMethod
+    public int chunkSizeForNewChild() {
+        return FileProperties.chunkSizeForNewFiles(signingPair().secret.type());
+    }
+
     public SigningPrivateKeyAndPublicHash signingPair() {
         if (! isWritable())
             throw new IllegalStateException("File is not writable!");
@@ -3251,7 +3268,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
             return Futures.of(hash.map(t -> new HashTree(t.rootHash, t
                     .level1.stream().collect(Collectors.toList()),
                     t.level2.stream().collect(Collectors.toList()),
-                    t.level3.stream().collect(Collectors.toList()))));
+                    t.level3.stream().collect(Collectors.toList()), chunkSize)));
         long nBranches = (size + 1024L * chunkSize - 1) / (1024L * chunkSize);
         return Futures.combineAllInOrder(LongStream.range(0, nBranches).mapToObj(b -> {
             WritableAbsoluteCapability cap = writableFilePointer();
@@ -3262,8 +3279,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                         .thenApply(meta -> meta.get().getProperties(chunkCap.rBaseKey).treeHash.get());
             });
         }).collect(Collectors.toList()))
-                .thenApply(HashTree::fromBranches)
-                .thenApply(Optional::of);
+                .thenApply(branches -> Optional.of(HashTree.fromBranches(branches).withChunkSize(chunkSize)));
     }
 
     private CompletableFuture<Snapshot> copyTo(FileWrapper target,

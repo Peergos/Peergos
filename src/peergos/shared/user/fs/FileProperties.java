@@ -1,5 +1,7 @@
 package peergos.shared.user.fs;
 
+import peergos.shared.crypto.asymmetric.PublicSigningKey;
+
 import jsinterop.annotations.*;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.hash.*;
@@ -290,13 +292,22 @@ public class FileProperties implements Cborable {
      * leaves room to allow more later.
      */
     /**
-     * The chunk size a file created right now gets. The single place that decides, so that a
-     * write path can never pick a size for a file that already exists: everything else takes the
-     * size from the file's own properties.
+     * The chunk size a file created right now gets, in a writing space no client before v1.35 can
+     * reach. The single place that decides, so that a write path can never pick a size for a file
+     * that already exists: everything else takes the size from the file's own properties.
      */
     @JsMethod
     public static int chunkSizeForNewFiles() {
         return Chunk.LEGACY_SIZE;
+    }
+
+    /**
+     * The chunk size a file created right now gets in a writing space with a writer of this type.
+     * Clients before v1.35 read every file at the legacy size, silently wrongly for any other, and
+     * an Ed25519 writer's space is the only kind they can reach: they can't parse any other key.
+     */
+    public static int chunkSizeForNewFiles(PublicSigningKey.Type writer) {
+        return writer == PublicSigningKey.Type.Ed25519 ? Chunk.LEGACY_SIZE : chunkSizeForNewFiles();
     }
 
     /** 0 for a size that can't be held in an int, which keeps it unsupported. */

@@ -108,6 +108,19 @@ public class PeergosSyncFS implements SyncFilesystem {
     }
 
     @Override
+    public int chunkSizeForNewFile(String relativePath) {
+        // a folder made for it is in its nearest existing ancestor's writing space
+        for (Path dir = root.resolve(relativePath).getParent(); dir != null; dir = dir.getParent()) {
+            Optional<FileWrapper> f = context.getByPath(dir).join();
+            if (f.isPresent())
+                return f.get().isDirectory() && f.get().isWritable() ?
+                        f.get().chunkSizeForNewChild() :
+                        FileProperties.chunkSizeForNewFiles();
+        }
+        return FileProperties.chunkSizeForNewFiles();
+    }
+
+    @Override
     public void delete(Path p) {
         Optional<FileWrapper> parentOpt = context.getByPath(root.resolve(p)).join();
         if (parentOpt.isEmpty())
@@ -606,7 +619,7 @@ public class PeergosSyncFS implements SyncFilesystem {
                 return new HashTree(branch.rootHash, branch.level1.map(List::of)
                         .orElseThrow(() -> new IllegalStateException("Invalid hash branch")),
                         Collections.emptyList(),
-                        Collections.emptyList());
+                        Collections.emptyList(), fileChunkSize);
             Optional<HashTree> stored = storedHash(f);
             if (stored.isPresent())
                 return stored.get();

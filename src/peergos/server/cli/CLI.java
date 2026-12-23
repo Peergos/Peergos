@@ -615,6 +615,7 @@ public class CLI implements Runnable {
                                                                         Path localDir,
                                                                         boolean skipExisting,
                                                                         AtomicLong fileCount,
+                                                                        int chunkSize,
                                                                         Hasher hasher,
                                                                         ProgressCreator progressCreator) {
         try {
@@ -624,7 +625,7 @@ public class CLI implements Runnable {
                         long fileSize = p.toFile().length();
                         LocalDateTime modified = LocalDateTime.ofInstant(Instant.ofEpochSecond(p.toFile().lastModified() / 1000, 0), ZoneOffset.UTC);
                         return new FileWrapper.FileUploadProperties(p.getFileName().toString(), () -> reader(p.toFile()),
-                                (int) (fileSize >> 32), (int) fileSize, Optional.of(modified), Optional.of(ScryptJava.hashFile(p, hasher, FileProperties.chunkSizeForNewFiles())), skipExisting, true,
+                                (int) (fileSize >> 32), (int) fileSize, Optional.of(modified), Optional.of(ScryptJava.hashFile(p, hasher, chunkSize)), skipExisting, true,
                                 progressCreator.create(remoteRelativeDir, p.getFileName().toString(), Math.max(4096, fileSize)));
                     })
                     .collect(Collectors.toList());
@@ -633,7 +634,7 @@ public class CLI implements Runnable {
             return Stream.concat(Stream.of(dir),
                     Files.list(localDir)
                             .filter(p -> p.toFile().isDirectory())
-                            .flatMap(p -> parseLocalFolder(remoteRelativeDir.resolve(p.getFileName()), localDir.resolve(p.getFileName()), skipExisting, fileCount, hasher, progressCreator)));
+                            .flatMap(p -> parseLocalFolder(remoteRelativeDir.resolve(p.getFileName()), localDir.resolve(p.getFileName()), skipExisting, fileCount, chunkSize, hasher, progressCreator)));
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
@@ -651,8 +652,13 @@ public class CLI implements Runnable {
                 return putDirInArchive(intoArchive.get(), localPath, skipExisting, writerForProgress);
             AtomicLong fileCount = new AtomicLong(0);
             AtomicLong doneFiles = new AtomicLong(0);
+            // a file landing in a folder of another writing space is hashed again as it is uploaded
+            int chunkSize = cliContext.userContext.getByPath(remotePath).join()
+                    .filter(d -> d.isDirectory() && d.isWritable())
+                    .map(FileWrapper::chunkSizeForNewChild)
+                    .orElseGet(FileProperties::chunkSizeForNewFiles);
             peergosFileSystem.writeSubtree(remotePath, parseLocalFolder(localPath.getFileName(), localPath, skipExisting, fileCount,
-                    cliContext.userContext.crypto.hasher, (path, name, size) -> {
+                    chunkSize, cliContext.userContext.crypto.hasher, (path, name, size) -> {
                         ProgressBar pb = new ProgressBar(doneFiles, fileCount, path, name);
                         return bytesWritten -> pb.update(writerForProgress, bytesWritten, size);
                     }), f -> Futures.of(true));

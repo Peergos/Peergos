@@ -189,6 +189,11 @@ public interface SyncFilesystem {
      */
     HashTree hashFile(Path p, Optional<FileWrapper> meta, String relativePath, SyncState syncedState, long size, int chunkSize);
 
+    /** The chunk size a file put at relativePath would get, if there is none there */
+    default int chunkSizeForNewFile(String relativePath) {
+        return FileProperties.chunkSizeForNewFiles();
+    }
+
     /**
      *
      * @param file

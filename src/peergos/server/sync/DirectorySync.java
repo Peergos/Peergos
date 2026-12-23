@@ -624,7 +624,7 @@ public class DirectorySync {
                         }
                         try {
                             LOG.accept("REMOTE: Uploading " + file.relPath + " " + progress);
-                            int chunkSize = FileProperties.chunkSizeForNewFiles();
+                            int chunkSize = remoteFS.chunkSizeForNewFile(file.relPath);
                             HashTree hashTree = localFS.hashFile(p, Optional.empty(), file.relPath, syncedVersions, file.size, chunkSize);
                             CopyOp op = new CopyOp(false, localFS.resolve(file.relPath),
                                     remoteFS.resolve(file.relPath), new FileState(file.relPath, file.modifiedTime, file.size, hashTree, chunkSize), null,
@@ -674,7 +674,7 @@ public class DirectorySync {
             // the remote scan reports itself, so the local one has to as well: hashing a
             // large folder takes minutes, and silence there looks like a hang
             LOG.accept("Checking files on this device");
-            buildDirState(localFS, localState, syncedVersions, isCancelled);
+            buildDirState(localFS, localState, syncedVersions, chunkSizesForNewFiles(remoteFS), isCancelled);
             long t2 = System.currentTimeMillis();
             LOG.accept("Found " + localState.filesCount() + " local files in " + (t2-t1)/1_000 + "s");
 
@@ -824,7 +824,7 @@ public class DirectorySync {
                 FileState local = localState.byPath(relativePath);
                 FileState remote = remoteState.byPath(relativePath);
                 // a file under a path the other side still has a file at waits for that to be moved or deleted
-                boolean isSmallRemoteCopy = synced == null && remote == null && local.size < FileProperties.chunkSizeForNewFiles() &&
+                boolean isSmallRemoteCopy = synced == null && remote == null && local.size < local.chunkSize &&
                         ancestors(relativePath).stream().noneMatch(a -> remoteState.byPath(a) != null);
                 if (isSmallRemoteCopy) {
                     List<FileState> remoteByHash = remoteState.byHash(local.hashTree.rootHash);
@@ -1903,15 +1903,39 @@ public class DirectorySync {
 
     /**
      * The chunk size to hash a file at: its own if we can see it, otherwise the one it had when
-     * it was last synced, and for a file neither side has seen before, the one a new file gets.
+     * it was last synced, and for a file neither side has seen before, the one it would get as a
+     * new file on the other side.
      */
-    private static int chunkSizeFor(Optional<FileWrapper> meta, FileState synced) {
+    private static int chunkSizeFor(Optional<FileWrapper> meta, FileState synced, String relPath, Function<String, Integer> forNewFile) {
         if (meta.isPresent())
             return meta.get().getFileProperties().chunkSize;
-        return synced != null ? synced.chunkSize : FileProperties.chunkSizeForNewFiles();
+        return synced != null ? synced.chunkSize : forNewFile.apply(relPath);
+    }
+
+    /** What chunk size a new file at a path in fs gets, asking once per folder */
+    private static Function<String, Integer> chunkSizesForNewFiles(SyncFilesystem fs) {
+        Map<String, Integer> byFolder = new ConcurrentHashMap<>();
+        return relPath -> {
+            int slash = relPath.lastIndexOf('/');
+            String folder = slash < 0 ? "" : relPath.substring(0, slash);
+            Integer known = byFolder.get(folder);
+            if (known != null)
+                return known;
+            int size = fs.chunkSizeForNewFile(relPath);
+            byFolder.put(folder, size);
+            return size;
+        };
     }
 
     public static Snapshot buildDirState(SyncFilesystem fs, SyncState res, SyncState synced,
+                                         Supplier<Boolean> isCancelled) throws IOException {
+        return buildDirState(fs, res, synced, chunkSizesForNewFiles(fs), isCancelled);
+    }
+
+    /** @param forNewFile the chunk size to hash a file at that neither side has seen, the size the other side would
+     *                   give it */
+    public static Snapshot buildDirState(SyncFilesystem fs, SyncState res, SyncState synced,
+                                         Function<String, Integer> forNewFile,
                                          Supplier<Boolean> isCancelled) throws IOException {
         SnapshotTracker version = new SnapshotTracker(new Snapshot(new HashMap<>()));
         List<Triple<String, FileWrapper, HashTree>> toUpdate = new ArrayList<>();
@@ -1954,7 +1978,7 @@ public class DirectorySync {
                     version.update(props.meta.get().version);
             } else {
                 FileState atSync = syncedSummary == null ? null : synced.byPath(relPath);
-                int chunkSize = chunkSizeFor(props.meta, atSync);
+                int chunkSize = chunkSizeFor(props.meta, atSync, relPath, forNewFile);
                 HashTree hashTree = fs.hashFile(PathUtil.getUntrimmed(props.relPath), props.meta, relPath, synced, props.size, chunkSize);
                 if (props.meta.isPresent()) {
                     version.update(props.meta.get().version);
