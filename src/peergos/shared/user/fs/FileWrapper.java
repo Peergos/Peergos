@@ -2185,57 +2185,56 @@ public class FileWrapper {
                                                 if (child.isDirectory())
                                                     throw new IllegalStateException("Cannot replace folder " + filename + " with a file");
                                                 FileProperties childProps = child.getFileProperties();
-                                                Optional<HashBranch> existingHash = childProps.treeHash;
-                                                if (existingHash.isPresent() &&
-                                                        hash.isPresent() &&
-                                                        existingHash.get().rootHash.equals(hash.get().rootHash)) {
-                                                    monitor.accept(endIndex - startIndex + THUMBNAIL_PROGRESS_OFFSET);
-                                                    return Futures.of(new Pair<>(current, Optional.<NamedRelativeCapability>empty()));
-                                                }
-                                                if (! overwriteExisting)
-                                                    throw new FileExistsException(filename);
-
-                                                TriFunction<FileWrapper, Snapshot, Long, CompletableFuture<Snapshot>> updatePropsIfNecessary =
-                                                        (updatedChild, latestSnapshot, writeEnd) -> {
-                                                    if (childProps.thumbnail.isEmpty()) {
-                                                        if (writeEnd <= childProps.size)
-                                                            return Futures.of(latestSnapshot);
-                                                        // update size only
-                                                        return updatedChild.updateSize(committer, writeEnd, network);
+                                                return sameContent(childProps, hash, fileData, startIndex, endIndex, crypto.hasher).thenCompose(same -> {
+                                                    if (same) {
+                                                        monitor.accept(endIndex - startIndex + THUMBNAIL_PROGRESS_OFFSET);
+                                                        return Futures.of(new Pair<>(current, Optional.<NamedRelativeCapability>empty()));
                                                     }
-                                                    return updatedChild.getInputStream(latestSnapshot.get(updatedChild.writer()), network, crypto, l -> {})
-                                                            .thenCompose(is -> updatedChild.recalculateThumbnail(
-                                                                latestSnapshot, committer, filename, is, isHidden,
-                                                                updatedChild.getSize(), updatedChild.props.created, network, (WritableAbsoluteCapability)updatedChild.pointer.capability,
-                                                                updatedChild.getFileProperties().streamSecret));
-                                                };
-                                                boolean redoMimetypeAndThumbnail = startIndex < 24;
+                                                    if (! overwriteExisting)
+                                                        throw new FileExistsException(filename);
 
-                                                if (truncateExisting && endIndex < childProps.size) {
-                                                    return child.truncate(current, committer, endIndex, network, crypto).thenCompose( updatedSnapshot ->
-                                                        getUpdated(updatedSnapshot, network).thenCompose( updatedParent ->
-                                                                child.getUpdated(updatedSnapshot, network).thenCompose( updatedChild ->
-                                                                    updatedParent.updateExistingChild(updatedSnapshot, committer, updatedChild, fileData,
-                                                                        startIndex, endIndex, network, crypto, monitor)
-                                                                            // thumbnail what was just written, not what was there before
-                                                                            .thenCompose(latestSnapshot -> updatedChild.getUpdated(latestSnapshot, network)
-                                                                                    .thenCompose(written -> updatePropsIfNecessary.apply(written, latestSnapshot, endIndex))))))
-                                                            .thenApply(s -> new Pair<>(s, Optional.<NamedRelativeCapability>empty()));
-                                                } else {
-                                                    return updateExistingChild(current, committer, child, fileData,
-                                                            startIndex, endIndex, network, crypto, monitor)
-                                                            .thenCompose(s -> redoMimetypeAndThumbnail ?
-                                                                    child.getUpdated(s, network)
-                                                                            .thenCompose(updatedChild -> updatedChild.getInputStream(s.get(updatedChild.writer()), network, crypto, l -> {})
-                                                                                    .thenCompose(is -> updatedChild.recalculateThumbnail(s, committer, filename, is, isHidden,
-                                                                                            updatedChild.getSize(), updatedChild.props.created, network, (WritableAbsoluteCapability)updatedChild.pointer.capability,
-                                                                                            updatedChild.getFileProperties().streamSecret))) :
-                                                                    Futures.of(s))
-                                                            .thenApply(s -> {
-                                                                monitor.accept(THUMBNAIL_PROGRESS_OFFSET);
-                                                                return new Pair<>(s, Optional.<NamedRelativeCapability>empty());
-                                                            });
-                                                }
+                                                    TriFunction<FileWrapper, Snapshot, Long, CompletableFuture<Snapshot>> updatePropsIfNecessary =
+                                                            (updatedChild, latestSnapshot, writeEnd) -> {
+                                                        if (childProps.thumbnail.isEmpty()) {
+                                                            if (writeEnd <= childProps.size)
+                                                                return Futures.of(latestSnapshot);
+                                                            // update size only
+                                                            return updatedChild.updateSize(committer, writeEnd, network);
+                                                        }
+                                                        return updatedChild.getInputStream(latestSnapshot.get(updatedChild.writer()), network, crypto, l -> {})
+                                                                .thenCompose(is -> updatedChild.recalculateThumbnail(
+                                                                    latestSnapshot, committer, filename, is, isHidden,
+                                                                    updatedChild.getSize(), updatedChild.props.created, network, (WritableAbsoluteCapability)updatedChild.pointer.capability,
+                                                                    updatedChild.getFileProperties().streamSecret));
+                                                    };
+                                                    boolean redoMimetypeAndThumbnail = startIndex < 24;
+
+                                                    if (truncateExisting && endIndex < childProps.size) {
+                                                        return child.truncate(current, committer, endIndex, network, crypto).thenCompose( updatedSnapshot ->
+                                                            getUpdated(updatedSnapshot, network).thenCompose( updatedParent ->
+                                                                    child.getUpdated(updatedSnapshot, network).thenCompose( updatedChild ->
+                                                                        updatedParent.updateExistingChild(updatedSnapshot, committer, updatedChild, fileData,
+                                                                            startIndex, endIndex, network, crypto, monitor)
+                                                                                // thumbnail what was just written, not what was there before
+                                                                                .thenCompose(latestSnapshot -> updatedChild.getUpdated(latestSnapshot, network)
+                                                                                        .thenCompose(written -> updatePropsIfNecessary.apply(written, latestSnapshot, endIndex))))))
+                                                                .thenApply(s -> new Pair<>(s, Optional.<NamedRelativeCapability>empty()));
+                                                    } else {
+                                                        return updateExistingChild(current, committer, child, fileData,
+                                                                startIndex, endIndex, network, crypto, monitor)
+                                                                .thenCompose(s -> redoMimetypeAndThumbnail ?
+                                                                        child.getUpdated(s, network)
+                                                                                .thenCompose(updatedChild -> updatedChild.getInputStream(s.get(updatedChild.writer()), network, crypto, l -> {})
+                                                                                        .thenCompose(is -> updatedChild.recalculateThumbnail(s, committer, filename, is, isHidden,
+                                                                                                updatedChild.getSize(), updatedChild.props.created, network, (WritableAbsoluteCapability)updatedChild.pointer.capability,
+                                                                                                updatedChild.getFileProperties().streamSecret))) :
+                                                                        Futures.of(s))
+                                                                .thenApply(s -> {
+                                                                    monitor.accept(THUMBNAIL_PROGRESS_OFFSET);
+                                                                    return new Pair<>(s, Optional.<NamedRelativeCapability>empty());
+                                                                });
+                                                    }
+                                                });
                                             }
                                             return latest.uploadNewFile(current, committer, filename, fileData,
                                                     existingThumbnail, isHidden, startIndex, endIndex, hash, modificationTime,
@@ -2244,6 +2243,27 @@ public class FileWrapper {
                                         })
                         )
                 );
+    }
+
+    /** Whether the data equals the existing file's, rehashing at the existing file's chunk size if it differs from
+     *  the size the given hash was built at, as callers build it for a new file. Leaves the data at its start. */
+    private static CompletableFuture<Boolean> sameContent(FileProperties existing,
+                                                          Optional<HashTree> hash,
+                                                          AsyncReader data,
+                                                          long startIndex,
+                                                          long endIndex,
+                                                          Hasher hasher) {
+        if (existing.treeHash.isEmpty() || hash.isEmpty())
+            return Futures.of(false);
+        RootHash existingRoot = existing.treeHash.get().rootHash;
+        if (existingRoot.equals(hash.get().rootHash))
+            return Futures.of(true);
+        if (existing.chunkSize == FileProperties.chunkSizeForNewFiles() || ! existing.hasSupportedChunkSize()
+                || startIndex != 0 || endIndex != existing.size)
+            return Futures.of(false);
+        return data.reset()
+                .thenCompose(r -> HashTree.build(r, (int) (endIndex >>> 32), (int) endIndex, existing.chunkSize, hasher))
+                .thenCompose(rehashed -> data.reset().thenApply(r -> existingRoot.equals(rehashed.rootHash)));
     }
 
     /** Upload a new file into this directory. The filename is known not to already be present here.

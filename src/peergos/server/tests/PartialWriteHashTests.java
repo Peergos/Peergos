@@ -188,6 +188,37 @@ public class PartialWriteHashTests {
         assertHolds("the original", user, "a", original);
     }
 
+    private static void reput(UserContext user, String name, byte[] data) {
+        FileWrapper.FileUploadProperties file = new FileWrapper.FileUploadProperties(name, () -> AsyncReader.build(data),
+                0, data.length, Optional.empty(), Optional.of(treeOf(data)), false, true, x -> {});
+        user.getUserRoot().join().uploadSubtree(Stream.of(new FileWrapper.FolderUploadProperties(List.of("dir"), List.of(file))),
+                user.mirrorBatId(), user.network, crypto, user.getTransactionService(),
+                x -> Futures.of(true), x -> Futures.of(true), () -> true).join();
+    }
+
+    @Test
+    public void rePutSkipsAnUnchangedFileOfTheOtherChunkSize() {
+        UserContext user = user();
+        // under 4 MiB the chunk layout is the same at both sizes, so relabelling leaves the file readable
+        byte[] data = upload(user, "a", random(3 * 1024 * 1024));
+        int other = CHUNK == Chunk.LEGACY_SIZE ? Chunk.DEFAULT_SIZE : Chunk.LEGACY_SIZE;
+        HashTree otherTree = HashTree.build(AsyncReader.build(data), 0, data.length, other, crypto.hasher).join();
+        Assert.assertNotEquals(otherTree.rootHash, treeOf(data).rootHash);
+        FileWrapper a = get(user, "a");
+        a.setProperties(a.getFileProperties().withChunkSize(other).withHash(Optional.of(otherTree.branch(0))),
+                crypto.hasher, user.network, Optional.of(user.getByPath(PathUtil.get(user.username, "dir")).join().get())).join();
+        MaybeMultihash before = get(user, "a").getPointer().fileAccess.committedHash();
+
+        reput(user, "a", data);
+        Assert.assertEquals(before, get(user, "a").getPointer().fileAccess.committedHash());
+
+        byte[] changed = data.clone();
+        changed[1000] ^= 1;
+        reput(user, "a", changed);
+        Assert.assertNotEquals(before, get(user, "a").getPointer().fileAccess.committedHash());
+        Assert.assertArrayEquals(changed, read(user, "a"));
+    }
+
     @Test
     public void anEditOfALaterChunkReachesEverySyncClient() throws Exception {
         UserContext user = user();
