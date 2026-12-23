@@ -1968,17 +1968,40 @@ public class FileWrapper {
                                                       NetworkAccess network,
                                                       Crypto crypto) {
         WritableAbsoluteCapability cap = writableFilePointer();
-        if (hashes.isPresent() && hashes.get().isComplete())
-            // update hash branches every 5 GiB
-            return hashes.get().complete(crypto.hasher)
-                    .thenCompose(treeHash -> network.getFile(s, cap, entryWriter, ownername)
-                            .thenCompose(updatedUs -> updatedUs.get().getHashUpdates(treeHash, network, crypto.hasher))
-                            // nothing to commit for a write that changed nothing, or that stored this with its last chunk
-                            .thenApply(hashUpdates -> hashUpdates.stream()
-                                    .filter(u -> ! u.newProps.treeHash.equals(u.meta.getProperties(u.cap.rBaseKey).treeHash))
-                                    .collect(Collectors.toList()))
-                            .thenCompose(hashUpdates -> bulkSetSameNameProperties(s, committer, owner(), hashUpdates, network)));
-        return dropTreeHash(s, committer, Optional.empty(), network);
+        return hashFirstChunkIfLacking(s, hashes, network, crypto).thenCompose(x -> {
+            if (hashes.isPresent() && hashes.get().isComplete())
+                // update hash branches every 5 GiB
+                return hashes.get().complete(crypto.hasher)
+                        .thenCompose(treeHash -> network.getFile(s, cap, entryWriter, ownername)
+                                .thenCompose(updatedUs -> updatedUs.get().getHashUpdates(treeHash, network, crypto.hasher))
+                                // nothing to commit for a write that changed nothing, or that stored this with its last chunk
+                                .thenApply(hashUpdates -> hashUpdates.stream()
+                                        .filter(u -> ! u.newProps.treeHash.equals(u.meta.getProperties(u.cap.rBaseKey).treeHash))
+                                        .collect(Collectors.toList()))
+                                .thenCompose(hashUpdates -> bulkSetSameNameProperties(s, committer, owner(), hashUpdates, network)));
+            return dropTreeHash(s, committer, Optional.empty(), network);
+        });
+    }
+
+    /** Hash chunk 0 as the file holds it in s, when that alone is lacking from a BLAKE3 tree of the file's size */
+    private CompletableFuture<Boolean> hashFirstChunkIfLacking(Snapshot s,
+                                                              Optional<HashTreeBuilder> hashes,
+                                                              NetworkAccess network,
+                                                              Crypto crypto) {
+        if (hashes.isEmpty() || ! hashes.get().lacksOnlyFirstBlake3Chunk())
+            return Futures.of(false);
+        return network.getFile(s, writableFilePointer(), entryWriter, ownername).thenCompose(updated -> {
+            if (updated.isEmpty())
+                return Futures.of(false);
+            FileWrapper now = updated.get();
+            int chunkSize = now.getFileProperties().dataChunkSize();
+            if (getNumberOfChunks(now.getSize(), chunkSize) != hashes.get().nChunks())
+                return Futures.of(false);
+            byte[] chunk = new byte[(int) Math.min(now.getSize(), chunkSize)];
+            return now.getInputStream(s.get(writer()), network, crypto, x -> {})
+                    .thenCompose(in -> in.readIntoArray(chunk, 0, chunk.length))
+                    .thenCompose(read -> hashes.get().setChunk(0, chunk, crypto.hasher));
+        });
     }
 
     /** Drop our hash, and take a write's modified time if given, which changes chunk 0 even when we have no hash */

@@ -50,6 +50,21 @@ public class HashTreeBuilder {
         chunkHashes[chunkIndex] = hash;
     }
 
+    /** Whether a BLAKE3 tree lacks only chunk 0's hash, which a write leaves unset when it takes the file between one
+     *  chunk and several, as BLAKE3 hashes a file's only chunk as the whole file. */
+    public boolean lacksOnlyFirstBlake3Chunk() {
+        if (! Chunk.usesBlake3(chunkSize) || chunkHashes[0] != null)
+            return false;
+        for (int i=1; i < chunkHashes.length; i++)
+            if (chunkHashes[i] == null)
+                return false;
+        return true;
+    }
+
+    public int nChunks() {
+        return chunkHashes.length;
+    }
+
     public boolean isComplete() {
         for (int i=0; i < chunkHashes.length; i++)
             if (chunkHashes[i] == null)

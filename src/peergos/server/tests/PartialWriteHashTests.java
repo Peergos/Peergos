@@ -284,6 +284,19 @@ public class PartialWriteHashTests {
         }
     }
 
+    @Test
+    public void anAppendToExactlyOneChunkStoresTheNewContentsHash() {
+        UserContext user = user();
+        byte[] contents = upload(user, "a", random(CHUNK / 2));
+        for (int length : new int[]{CHUNK / 2, 1000}) {
+            byte[] tail = random(length);
+            user.getByPath(PathUtil.get(user.username, "dir")).join().get()
+                    .appendFileJS("a", AsyncReader.build(tail), 0, tail.length, user.network, crypto, x -> {}).join();
+            contents = with(contents, contents.length, tail);
+            assertHolds("an append to " + contents.length, user, "a", contents);
+        }
+    }
+
     /** The node writes of an append of tail, through the overwriteSection a chat log's append uses */
     private static int appendWrites(UserContext user, String name, byte[] tail) {
         FileWrapper file = get(user, name);
@@ -535,11 +548,7 @@ public class PartialWriteHashTests {
 
             get(user, name).truncate(size, user.network, crypto).join();
 
-            // BLAKE3 hashes a file's only chunk as the whole file, so a cut to one chunk leaves that to the next whole write
-            if (Chunk.usesBlake3(CHUNK) && size == CHUNK)
-                assertHoldsWithNoOldHash(user, name, Arrays.copyOf(original, size));
-            else
-                assertHolds("to " + size + " bytes", user, name, Arrays.copyOf(original, size));
+            assertHolds("to " + size + " bytes", user, name, Arrays.copyOf(original, size));
         }
     }
 
