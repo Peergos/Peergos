@@ -306,6 +306,7 @@ public class FileProperties implements Cborable {
      * Clients before v1.35 read every file at the legacy size, silently wrongly for any other, and
      * an Ed25519 writer's space is the only kind they can reach: they can't parse any other key.
      */
+    @JsIgnore
     public static int chunkSizeForNewFiles(PublicSigningKey.Type writer) {
         return writer == PublicSigningKey.Type.Ed25519 ? Chunk.LEGACY_SIZE : chunkSizeForNewFiles();
     }
