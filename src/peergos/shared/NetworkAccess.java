@@ -798,8 +798,9 @@ public class NetworkAccess {
             return Futures.of(Optional.empty());
         Multihash root = base.props.get().tree.get();
         Pair<Multihash, ByteArrayWrapper> cacheKey = new Pair<>(root, new ByteArrayWrapper(cap.getMapKey()));
-        if (cache.containsKey(cacheKey, cap.rBaseKey))
-            return Futures.of(cache.get(cacheKey, cap.rBaseKey));
+        Optional<CryptreeNode> cached = cache.get(cacheKey, cap.rBaseKey);
+        if (cached != null)
+            return Futures.of(cached);
         return calculateBat(cap, hasher)
                 .thenCompose(bat -> {
                     List<ChunkMirrorCap> lookup = Arrays.asList(new ChunkMirrorCap(cap.getMapKey(), bat));
@@ -853,8 +854,9 @@ public class NetworkAccess {
             return Futures.of(Optional.empty());
         Multihash root = base.props.get().tree.get();
         Pair<Multihash, ByteArrayWrapper> cacheKey = new Pair<>(root, new ByteArrayWrapper(cap.getMapKey()));
-        if (cache.containsKey(cacheKey, cap.rBaseKey))
-            return Futures.of(cache.get(cacheKey, cap.rBaseKey));
+        Optional<CryptreeNode> cached = cache.get(cacheKey, cap.rBaseKey);
+        if (cached != null)
+            return Futures.of(cached);
         return Futures.asyncExceptionally(
                         () -> ChampWrapper.create(cap.owner, (Cid) root, Optional.empty(), x -> Futures.of(x.data), champStorage, hasher, c -> (CborObject.CborMerkleLink) c),
                         t -> fallback.getChampRoot(committedRoot, (Cid) root, cap.owner, fallback)
