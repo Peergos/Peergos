@@ -19,6 +19,7 @@ import peergos.shared.util.*;
 
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.stream.*;
 
 import static peergos.server.tests.UserTests.deleteFiles;
@@ -182,6 +183,40 @@ public class IdentityRecoveryTests {
         FriendLinkBundle bundle = bob.fetchFriendLink(link.toLink()).join();
         Assert.assertEquals(user.signer.publicKeyHash, bundle.identity);
         Assert.assertTrue(bob.sendFollowRequestToLink(link.toLink()).join());
+    }
+
+    @Test
+    public void aRetriedCommitIsTakenAndADifferentKeyIsRefused() throws Exception {
+        String username = "retry" + (System.currentTimeMillis() % 100_000);
+        String recoveryKey = "abandon-ability-able-about-above-absent-absorb";
+        UserContext user = UserContext.signUp(username, "password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        Assert.assertTrue(user.commitRecoveryKey(recoveryKey).join());
+        Assert.assertTrue("a retry signs a new record for the same keys", user.commitRecoveryKey(recoveryKey).join());
+        Assert.assertTrue(failed(() -> user.commitRecoveryKey("zoo-zone-zero-youth-young-you-yellow").join()));
+        UserContext.recoverAccount(username, recoveryKey, "new-password", "zoo-zone-zero-youth-young-you-yellow",
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+    }
+
+    @Test
+    public void concurrentCommitsOfDifferentKeysLeaveOneThatRecovers() throws Exception {
+        String username = "race" + (System.currentTimeMillis() % 100_000);
+        UserContext a = UserContext.signUp(username, "password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        UserContext b = UserContext.signIn(username, "password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        List<String> keys = List.of("abandon-ability-able-about-above-absent-absorb", "zoo-zone-zero-youth-young-you-yellow");
+        List<CompletableFuture<Boolean>> commits = List.of(a.commitRecoveryKey(keys.get(0)), b.commitRecoveryKey(keys.get(1)));
+        List<String> won = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            int j = i;
+            if (! failed(() -> commits.get(j).join()))
+                won.add(keys.get(i));
+        }
+        Assert.assertEquals(1, won.size());
+        String lost = keys.stream().filter(k -> ! won.contains(k)).findFirst().get();
+        Assert.assertTrue(failed(() -> UserContext.recoverAccount(username, lost, "x", "y",
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join()));
+        UserContext.recoverAccount(username, won.get(0), "new-password", lost,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
     }
 
     private static String failure(Runnable r) {
