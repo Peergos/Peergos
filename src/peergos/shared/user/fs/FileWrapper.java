@@ -1015,7 +1015,7 @@ public class FileWrapper {
                                                 .thenCompose(repaired -> resumeUpload(new FileUploadTransaction(System.currentTimeMillis(),
                                                 filename, filename, new FileProperties(filename,
                                                 false, false, mimeType, length, modificationTime.orElseGet(() -> LocalDateTime.now(ZoneOffset.UTC)),
-                                                modificationTime.orElseGet(() -> LocalDateTime.now(ZoneOffset.UTC)), false, thumbnail, props.map(p -> p.streamSecret), hash.map(t -> t.branch(0))),
+                                                modificationTime.orElseGet(() -> LocalDateTime.now(ZoneOffset.UTC)), false, thumbnail, props.map(p -> p.streamSecret), hash.map(t -> t.branch(0)), FileProperties.chunkSizeForNewFiles()),
                                                 hash,
                                                 signingPair(), new Location(owner(), writer(), props.get().firstChunkMapKey),
                                                 props.map(p -> p.firstChunkBat), length, props.get().baseKey, props.get().dataKey,
@@ -1636,7 +1636,8 @@ public class FileWrapper {
             return calculateMimeType(fileData, f.length, f.filename).thenCompose(mimeType -> {
                 FileProperties props = new FileProperties(f.filename,
                         false, false, mimeType, f.length,
-                        now, now, false, Optional.empty(), Optional.of(crypto.random.randomBytes(32)), f.hash.map(t -> t.branch(0)));
+                        now, now, false, Optional.empty(), Optional.of(crypto.random.randomBytes(32)), f.hash.map(t -> t.branch(0)),
+                        FileProperties.chunkSizeForNewFiles());
                 return Transaction.buildFileUploadTransaction(toParent + "/" + f.filename, f.length,
                         props, f.hash, props.streamSecret.get(), SymmetricKey.random(), SymmetricKey.random(),
                         SymmetricKey.random(), parent.signingPair(), new Location(parent.owner(), parent.writer(),
@@ -2292,7 +2293,8 @@ public class FileWrapper {
                             Optional.of(crypto.random.randomBytes(32));
                     FileProperties fileProps = new FileProperties(filename,
                             false, false, mimeType, endIndex,
-                            timestamp, timestamp, isHidden, existingThumbnail, actualStreamSecret, hash.map(t -> t.branch(0)));
+                            timestamp, timestamp, isHidden, existingThumbnail, actualStreamSecret, hash.map(t -> t.branch(0)),
+                            FileProperties.chunkSizeForNewFiles());
 
                     FileUploader chunks = new FileUploader(filename, resetReader,
                             startIndex, endIndex, fileKey, dataKey, parentLocation, parentBat,
