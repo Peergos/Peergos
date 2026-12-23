@@ -403,7 +403,8 @@ public class PeergosSyncClashTests {
 
     /** An upload of a new file to Peergos that completed before the sync stopped, and was moved there before the next
      *  sync, was resumed with the same properties, which found all of it uploaded and linked the moved file into the
-     *  folder it was uploaded to as well, under a name that couldn't be read
+     *  folder it was uploaded to as well, under a name that couldn't be read. Neither side has a record of it, so the
+     *  next sync reconciles the two names as a move, in whichever direction it meets first.
      */
     @Test
     public void completedUploadMovedInPeergosBeforeItsCopyFinished() throws Exception {
@@ -423,8 +424,9 @@ public class PeergosSyncClashTests {
             random.nextBytes(data);
             Files.write(base.resolve("f"), data);
             Path rel = Paths.get("f");
-            HashTree hash = local.hashFile(rel, Optional.empty(), "f", state, data.length, Chunk.DEFAULT_SIZE);
-            FileState source = new FileState("f", local.getLastModified(rel), data.length, hash, Chunk.DEFAULT_SIZE);
+            int chunkSize = remote.chunkSizeForNewFile("f");
+            HashTree hash = local.hashFile(rel, Optional.empty(), "f", state, data.length, chunkSize);
+            FileState source = new FileState("f", local.getLastModified(rel), data.length, hash, chunkSize);
             List<CopyOp> ops = source.diffRanges(null).stream()
                     .map(d -> new CopyOp(false, local.resolve("f"), remote.resolve("f"), source, null, d.left, d.right,
                             ResumeUploadProps.random(crypto)))
@@ -442,15 +444,19 @@ public class PeergosSyncClashTests {
             DirectorySync.syncDir(local, remote, true, true, null, null, state, 32, 5,
                     Files.createTempDirectory("peergos-sync"), crypto, () -> false, DirectorySync::log);
 
-            Set<String> expected = new TreeSet<>(Set.of("d", "d/keep", "f", movedTo));
+            Set<String> remoteNames = new TreeSet<>();
             for (Path dir : List.of(remoteRoot, remoteRoot.resolve("d")))
                 for (FileWrapper child : context.getByPath(dir).join().get().getChildren(crypto.hasher, context.network).join()) {
                     String name = remoteRoot.relativize(dir.resolve(child.getName())).toString().replace(dir.getFileSystem().getSeparator(), "/");
-                    Assert.assertTrue(movedTo + ": " + name, expected.remove(name));
+                    Assert.assertTrue(movedTo + ": " + name, remoteNames.add(name));
                     Assert.assertTrue(movedTo + ": " + name, context.getByPath(dir.resolve(child.getName())).join().isPresent());
                 }
-            Assert.assertEquals(movedTo, Set.of(), expected);
-            Assert.assertArrayEquals(data, Files.readAllBytes(base.resolve(movedTo)));
+            // one copy, at the same name on both sides
+            String kept = remoteNames.contains("f") ? "f" : movedTo;
+            String gone = kept.equals("f") ? movedTo : "f";
+            Assert.assertEquals(movedTo, new TreeSet<>(Set.of("d", "d/keep", kept)), remoteNames);
+            Assert.assertArrayEquals(movedTo, data, Files.readAllBytes(base.resolve(kept)));
+            Assert.assertFalse(movedTo, Files.exists(base.resolve(gone)));
         }
     }
 
