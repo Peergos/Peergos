@@ -1908,7 +1908,7 @@ public class DirectorySync {
      */
     private static int chunkSizeFor(Optional<FileWrapper> meta, FileState synced, String relPath, Function<String, Integer> forNewFile) {
         if (meta.isPresent())
-            return meta.get().getFileProperties().chunkSize;
+            return meta.get().getFileProperties().dataChunkSize();
         return synced != null ? synced.chunkSize : forNewFile.apply(relPath);
     }
 

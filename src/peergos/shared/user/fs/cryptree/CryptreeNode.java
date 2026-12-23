@@ -857,7 +857,7 @@ public class CryptreeNode implements Cborable {
                         firstChunkOrParentCap;
 
                 // a file that fits in one chunk has no next chunk, and looking for one is a round trip per file
-                boolean singleChunkFile = isFirstChunk && ! isDirectory() && props.streamSecret.isPresent() && props.chunkCount() <= 1;
+                boolean singleChunkFile = isFirstChunk && ! isDirectory() && props.streamSecret.isPresent() && props.hasSupportedChunkSize() && props.chunkCount() <= 1;
                 // do for subsequent chunks first
                 return version.withWriter(us.cap.owner, us.cap.writer, network)
                         .thenCompose(s -> (singleChunkFile ?

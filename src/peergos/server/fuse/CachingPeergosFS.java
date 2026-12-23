@@ -164,7 +164,7 @@ public class CachingPeergosFS extends PeergosFS {
 
     /** The chunk size of the file at this path: a cached region is one of the file's chunks. */
     private int chunkSize(String path) {
-        return getByPath(path).map(stat -> stat.properties.chunkSize).orElse(Chunk.LEGACY_SIZE);
+        return getByPath(path).map(stat -> stat.properties.dataChunkSize()).orElse(Chunk.LEGACY_SIZE);
     }
 
     private boolean containedInOneChunk(long start, long end, int chunkSize) {

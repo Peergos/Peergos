@@ -3606,7 +3606,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                              Committer committer) {
         FileProperties props = chunk.getProperties(chunk.getParentKey(currentCap.rBaseKey));
         Optional<byte[]> streamSecret = props.streamSecret;
-        boolean normalFile = ! chunk.isDirectory() && streamSecret.isPresent();
+        boolean normalFile = ! chunk.isDirectory() && streamSecret.isPresent() && props.hasSupportedChunkSize();
         res.record(currentCap, chunk);
         return (includeFirst ?
                 network.addPreexistingChunk(chunk, currentCap.owner, currentCap.getMapKey(),
@@ -3930,6 +3930,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                 .collect(Collectors.partitioningBy(f -> !f.isDirectory() && !f.isLink()
                         && f.getFileProperties() != null
                         && f.getFileProperties().streamSecret.isPresent()
+                        && f.getFileProperties().hasSupportedChunkSize()
                         && f.writableFilePointer().writer.equals(parentSigner.publicKeyHash)));
         List<FileWrapper> batchableFiles = partitioned.get(true);
         List<FileWrapper> otherChildren = partitioned.get(false);
