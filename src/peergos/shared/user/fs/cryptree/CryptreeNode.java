@@ -994,9 +994,9 @@ public class CryptreeNode implements Cborable {
                         return retriever(cap.rBaseKey, streamSecret, cap.getMapKey(), cap.bat, crypto.hasher)
                                 .thenCompose(retriever ->
                                         retriever.getFile(current.get(writer), network, crypto, cap, streamSecret, props.size,
-                                                props.chunkSize, committedHash(), 1, x -> {})
+                                                props.dataChunkSize(), committedHash(), 1, x -> {})
                                                 .thenCompose(data -> {
-                                                    int chunkSize = (int) Math.min(props.size, props.chunkSize);
+                                                    int chunkSize = (int) Math.min(props.size, props.dataChunkSize());
                                                     byte[] chunkData = new byte[chunkSize];
                                                     return data.readIntoArray(chunkData, 0, chunkSize)
                                                             .thenCompose(read -> {

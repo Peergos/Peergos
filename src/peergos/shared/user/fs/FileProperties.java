@@ -221,7 +221,7 @@ public class FileProperties implements Cborable {
     }
 
     public int chunkCount() {
-        return FileWrapper.getNumberOfChunks(size, chunkSize);
+        return FileWrapper.getNumberOfChunks(size, dataChunkSize());
     }
 
     @JsMethod
@@ -272,7 +272,7 @@ public class FileProperties implements Cborable {
         Optional<Thumbnail> thumbnail = thumbnailData.map(d -> new Thumbnail(m.getString("im", "image/png"), d));
         Optional<byte[]> streamSecret = m.getOptionalByteArray("p");
         Optional<HashBranch> th = m.getOptional("th", HashBranch::fromCbor);
-        int chunkSize = m.getOptionalLong("cs").map(FileProperties::chunkSizeFromLog2).orElse(Chunk.LEGACY_SIZE);
+        int chunkSize = m.getOptionalLong("cs").map(FileProperties::decodeChunkSize).orElse(Chunk.LEGACY_SIZE);
 
         LocalDateTime modified = LocalDateTime.ofEpochSecond(modifiedEpochSeconds, modifiedNano, ZoneOffset.UTC);
         LocalDateTime created = LocalDateTime.ofEpochSecond(createdEpochSeconds, createdNano, ZoneOffset.UTC);
@@ -284,8 +284,10 @@ public class FileProperties implements Cborable {
      * The chunk size is stored as its log2, so any size that can ever be stored is a power of
      * two - which is what BLAKE3 subtree alignment requires anyway.
      *
-     * Only the sizes actually in use are accepted: a file claiming some other size is a bad file
-     * rather than a new code path to support. The encoding leaves room to allow more later.
+     * Only the sizes actually in use are accepted for data: a file claiming some other size is a
+     * bad file rather than a new code path to support. Its properties still decode, so its folder
+     * can be listed and it can be renamed, moved or deleted, but its data is refused. The encoding
+     * leaves room to allow more later.
      */
     /**
      * The chunk size a file created right now gets. The single place that decides, so that a
@@ -297,9 +299,31 @@ public class FileProperties implements Cborable {
         return Chunk.LEGACY_SIZE;
     }
 
+    /** 0 for a size that can't be held in an int, which keeps it unsupported. */
+    private static int decodeChunkSize(long log2) {
+        return log2 < 0 || log2 > 30 ? 0 : 1 << log2;
+    }
+
+    public static boolean isSupportedChunkSize(int size) {
+        return size == Chunk.DEFAULT_SIZE || size == Chunk.LEGACY_SIZE;
+    }
+
+    @JsMethod
+    public boolean hasSupportedChunkSize() {
+        return isSupportedChunkSize(chunkSize);
+    }
+
+    /** The chunk size, for any use of the file's data. Throws for a size no client uses. */
+    @JsMethod
+    public int dataChunkSize() {
+        if (! hasSupportedChunkSize())
+            throw new IllegalStateException("Unsupported chunk size in file properties of " + name + ": " + chunkSize);
+        return chunkSize;
+    }
+
     public static int chunkSizeFromLog2(long log2) {
         int size = 1 << log2;
-        if (log2 < 0 || log2 > 30 || (size != Chunk.DEFAULT_SIZE && size != Chunk.LEGACY_SIZE))
+        if (log2 < 0 || log2 > 30 || ! isSupportedChunkSize(size))
             throw new IllegalStateException("Unsupported chunk size in file properties: 2^" + log2);
         return size;
     }

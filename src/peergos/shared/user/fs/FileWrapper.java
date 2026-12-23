@@ -616,7 +616,7 @@ public class FileWrapper {
         return fileAccess.retriever(pointer.capability.rBaseKey, props.streamSecret, getLocation().getMapKey(), pointer.capability.bat, crypto.hasher)
                 .thenCompose(retriever -> retriever
                         .getMapLabelAt(version.get(writer()), writableFilePointer(),
-                                getFileProperties().streamSecret, offset, getFileProperties().chunkSize, crypto.hasher, network)
+                                getFileProperties().streamSecret, offset, getFileProperties().dataChunkSize(), crypto.hasher, network)
                         .thenApply(Optional::get));
     }
 
@@ -659,9 +659,9 @@ public class FileWrapper {
         return initialVersion.withWriter(owner(), writer(), network)
                 .thenCompose(snapshot ->
                         getInputStream(snapshot.get(writer()), network, crypto, props.size, 1, x -> {}).thenCompose(originalReader -> {
-                            long startOfLastChunk = newSize - (newSize % props.chunkSize);
+                            long startOfLastChunk = newSize - (newSize % props.dataChunkSize());
                             return originalReader.seek(startOfLastChunk).thenCompose(seekedOriginal -> {
-                                byte[] lastChunk = new byte[(int)(newSize % props.chunkSize)];
+                                byte[] lastChunk = new byte[(int)(newSize % props.dataChunkSize())];
                                 // chunk 0 takes our new size, dropping our hash, before any chunk goes, so however much of
                                 // this lands we read as cut
                                 return seekedOriginal.readIntoArray(lastChunk, 0, lastChunk.length)
@@ -669,10 +669,10 @@ public class FileWrapper {
                                                 entryWriter, props.withSize(newSize), network))
                                         .thenCompose(resized -> {
                                             // then the chunks wholly past the cut go; chunk 0, our entry point, stays
-                                            int kept = getNumberOfChunks(newSize, props.chunkSize);
+                                            int kept = getNumberOfChunks(newSize, props.dataChunkSize());
                                             if (props.chunkCount() <= kept)
                                                 return Futures.of(resized);
-                                            return getMapKey(kept * (long) props.chunkSize, network, crypto).thenCompose(firstGone ->
+                                            return getMapKey(kept * (long) props.dataChunkSize(), network, crypto).thenCompose(firstGone ->
                                                     IpfsTransaction.call(owner(), tid ->
                                                                     deleteFileChunks(props.streamSecret.get(), props.chunkCount() - kept, writableFilePointer().withMapKey(firstGone.left, firstGone.right),
                                                                             signingPair(), tid, crypto.hasher, network, resized, committer),
@@ -687,8 +687,8 @@ public class FileWrapper {
                                             if (! updateHash)
                                                 return Futures.of(cut);
                                             // the whole chunks before the cut are as they were
-                                            int whole = (int) (newSize / props.chunkSize);
-                                            HashTreeBuilder hashes = new HashTreeBuilder(newSize, props.chunkSize);
+                                            int whole = (int) (newSize / props.dataChunkSize());
+                                            HashTreeBuilder hashes = new HashTreeBuilder(newSize, props.dataChunkSize());
                                             return (lastChunk.length > 0 || newSize == 0 ? hashes.setChunk(whole, lastChunk, crypto.hasher) : Futures.of(true))
                                                     .thenCompose(x -> keepStoredHashes(hashes, snapshot, whole, network))
                                                     .thenCompose(x -> storeTreeHash(cut, committer, Optional.of(hashes), network, crypto));
@@ -786,15 +786,15 @@ public class FileWrapper {
         FileProperties props = txn.props;
         CompletableFuture<Optional<HashTree>> txnHash = txn.hash.isPresent() ?
                 Futures.of(txn.hash) :
-                HashTree.buildParallel(p -> data, (int) (txn.size() >>> 32), (int) txn.size(), props.chunkSize, crypto.hasher, 1)
+                HashTree.buildParallel(p -> data, (int) (txn.size() >>> 32), (int) txn.size(), props.dataChunkSize(), crypto.hasher, 1)
                         .thenApply(Optional::of);
         // first find how many chunks were already uploaded, then seek reader to that offset and continue
-        long totalChunks = (txn.size() + props.chunkSize - 1) / props.chunkSize;
+        long totalChunks = (txn.size() + props.dataChunkSize() - 1) / props.dataChunkSize();
         return txnHash
                 .thenCompose(hash -> findFirstAbsentChunkIndex(txn.streamSecret(), txn.getFirstLocation(), txn.firstBat, totalChunks, s, network, crypto)
                         .thenCompose(startChunkIndex -> {
-                            monitor.accept(Math.min(startChunkIndex * props.chunkSize, txn.size()));
-                            FileUploader uploader = new FileUploader(txn.targetFilename(), data, startChunkIndex*(long)props.chunkSize,
+                            monitor.accept(Math.min(startChunkIndex * props.dataChunkSize(), txn.size()));
+                            FileUploader uploader = new FileUploader(txn.targetFilename(), data, startChunkIndex*(long)props.dataChunkSize(),
                                     txn.size(), txn.baseKey, txn.dataKey, getLocation(), getPointer().capability.bat, getParentKey(),
                                     monitor, props, hash, txn.getFirstLocation().getMapKey(), txn.firstBat, isCancelled);
                             return uploader.uploadFrom(s, c, network, startChunkIndex.intValue(), txn.getFirstLocation().owner,
@@ -807,7 +807,7 @@ public class FileWrapper {
      *  resuming it (resumeUpload) does not send again.
      */
     public CompletableFuture<Long> storedOfUpload(FileUploadTransaction txn, NetworkAccess network, Crypto crypto) {
-        int chunkSize = txn.props.chunkSize;
+        int chunkSize = txn.props.dataChunkSize();
         long totalChunks = (txn.size() + chunkSize - 1) / chunkSize;
         return findFirstAbsentChunkIndex(txn.streamSecret(), txn.getFirstLocation(), txn.firstBat, totalChunks, version, network, crypto)
                 .thenApply(chunks -> Math.min(chunks * chunkSize, txn.size()));
@@ -839,7 +839,7 @@ public class FileWrapper {
         Function<List<Pair<byte[], Optional<Bat>>>, CompletableFuture<List<Boolean>>> lookup =
                 caps -> network.chunksArePresent(s, firstLoc.owner, firstLoc.writer, caps);
         return binarySearchAbsentChunk(streamSecret, 0L, totalChunks,
-                firstLoc.getMapKey(), firstBat, lookup, getFileProperties().chunkSize, crypto.hasher);
+                firstLoc.getMapKey(), firstBat, lookup, getFileProperties().dataChunkSize(), crypto.hasher);
     }
 
     /**
@@ -1088,13 +1088,13 @@ public class FileWrapper {
             FileProperties fp = f.getFileProperties();
             return findFirstAbsentChunkIndex(props.streamSecret, new Location(owner(), writer(), props.firstChunkMapKey),
                     Optional.of(props.firstChunkBat), fp.chunkCount(), s, network, crypto).thenCompose(written -> {
-                long present = Math.min(fp.size, written * fp.chunkSize);
+                long present = Math.min(fp.size, written * fp.dataChunkSize());
                 CompletableFuture<Snapshot> whole = present == fp.size ? Futures.of(s) :
                         f.pointer.fileAccess.updateProperties(s, committer, cap, f.entryWriter, fp.withSize(present), network);
                 return whole.thenCompose(v -> changedChunks.apply(written).thenCompose(changed -> Futures.reduceAll(changed, v,
                                 (w, i) -> f.getUpdated(w, network).thenCompose(us -> {
-                                    long start = i * fp.chunkSize;
-                                    long end = Math.min(start + fp.chunkSize, length);
+                                    long start = i * fp.dataChunkSize();
+                                    long end = Math.min(start + fp.dataChunkSize(), length);
                                     return fileData.seek(start).thenCompose(in -> us.overwriteSection(w, committer, in, start, end,
                                             // the resume counts these, with the rest it carries on from
                                             modified, false, network, crypto, x -> {}));
@@ -1299,7 +1299,7 @@ public class FileWrapper {
                                                                  Crypto crypto,
                                                                  ProgressConsumer<Long> monitor) {
         long existingSize = getSize();
-        int chunkSize = getFileProperties().chunkSize;
+        int chunkSize = getFileProperties().dataChunkSize();
         int nChunks = newSize == 0 ? 1 : (int) ((newSize + chunkSize - 1) / chunkSize);
         Optional<HashBranch> existingBranch = getFileProperties().treeHash;
 
@@ -1782,8 +1782,8 @@ public class FileWrapper {
         // a write to part of the file can only hash the chunks it writes, and needs the stored hashes of the rest, which
         // are kept only while one branch holds them all (1024 chunks): past that, its hash is dropped instead
         Optional<HashTreeBuilder> treeHasher = updateHash && (wholeFile || props.treeHash.isPresent()
-                && getNumberOfChunks(Math.max(endIndex, props.size), props.chunkSize) <= 1024) ?
-                Optional.of(new HashTreeBuilder(Math.max(endIndex, props.size), props.chunkSize)) :
+                && getNumberOfChunks(Math.max(endIndex, props.size), props.dataChunkSize()) <= 1024) ?
+                Optional.of(new HashTreeBuilder(Math.max(endIndex, props.size), props.dataChunkSize())) :
                 Optional.empty();
         return current.withWriter(owner(), writer(), network)
                 .thenCompose(base -> {
@@ -1799,7 +1799,7 @@ public class FileWrapper {
                         // a write past our end starts at our end, so that every chunk before it exists, holding zeros up to
                         // its data as a write of zeros would, not as a hole the server could tell from data
                         long writeStart = inputStartIndex > props.size && endIndex > inputStartIndex ? props.size : inputStartIndex;
-                        for (long startIndex = writeStart; startIndex < endIndex; startIndex = startIndex + props.chunkSize - (startIndex % props.chunkSize))
+                        for (long startIndex = writeStart; startIndex < endIndex; startIndex = startIndex + props.dataChunkSize() - (startIndex % props.dataChunkSize()))
                             startIndexes.add(startIndex);
                         // truncate writes a cut to nothing as a write of nothing, without our hash: chunk 0 is written
                         // again all the same, so that the bytes cut don't stay in it behind our size
@@ -1810,11 +1810,11 @@ public class FileWrapper {
                         BiFunction<Snapshot, Long, CompletableFuture<Snapshot>> composer = (version, startIndex) -> {
                             MaybeMultihash currentHash = us.pointer.fileAccess.committedHash();
                             return retriever.getChunk(version.get(us.writer()), network, crypto, startIndex,
-                                    filesSize.get(), props.chunkSize, ourCap, props.streamSecret, currentHash, monitor)
+                                    filesSize.get(), props.dataChunkSize(), ourCap, props.streamSecret, currentHash, monitor)
                                     .thenCompose(currentLocation -> {
                                                 CompletableFuture<Optional<Pair<Location, Optional<Bat>>>> locationAt = retriever
                                                         .getMapLabelAt(version.get(us.writer()), ourCap,
-                                                                props.streamSecret, startIndex + props.chunkSize, props.chunkSize, crypto.hasher, network)
+                                                                props.streamSecret, startIndex + props.dataChunkSize(), props.dataChunkSize(), crypto.hasher, network)
                                                         .thenApply(x -> x.map(mb -> new Pair<>(getLocation().withMapKey(mb.left), mb.right)));
                                                 return locationAt.thenCompose(locationAndBat ->
                                                         CompletableFuture.completedFuture(new Pair<>(currentLocation, locationAndBat)));
@@ -1842,9 +1842,9 @@ public class FileWrapper {
                                             LOG.info("********** Writing to chunk at mapkey: " + ArrayOps.bytesToHex(currentOriginal.location.getMapKey()) + " next: " + nextChunkLocation);
 
                                             // modify chunk, re-encrypt and upload
-                                            int internalStart = (int) (startIndex % props.chunkSize);
-                                            int internalEnd = endIndex - (startIndex - internalStart) > props.chunkSize ?
-                                                    props.chunkSize : (int) (endIndex - (startIndex - internalStart));
+                                            int internalStart = (int) (startIndex % props.dataChunkSize());
+                                            int internalEnd = endIndex - (startIndex - internalStart) > props.dataChunkSize() ?
+                                                    props.dataChunkSize() : (int) (endIndex - (startIndex - internalStart));
                                             // as a write grows us, our size goes to the end of each chunk as it lands, not
                                             // straight to the write's end, so a write that stops part way leaves us readable
                                             long updatedLength = startIndex + internalEnd - internalStart;
@@ -1855,7 +1855,7 @@ public class FileWrapper {
                                             if (rawData.length < internalEnd)
                                                 rawData = Arrays.copyOfRange(rawData, 0, internalEnd);
                                             byte[] raw = rawData;
-                                            Optional<SymmetricLinkToSigner> writerLink = startIndex < props.chunkSize ?
+                                            Optional<SymmetricLinkToSigner> writerLink = startIndex < props.dataChunkSize() ?
                                                     us.pointer.fileAccess.getWriterLink(us.pointer.capability.rBaseKey) :
                                                     Optional.empty();
 
@@ -1863,7 +1863,7 @@ public class FileWrapper {
                                                     fileData.readIntoArray(raw, dataStart, internalEnd - dataStart) :
                                                     Futures.of(0))
                                                     .thenCompose(read -> treeHasher.isPresent() ?
-                                                            treeHasher.get().setChunk((int)(startIndex / props.chunkSize), raw, crypto.hasher) :
+                                                            treeHasher.get().setChunk((int)(startIndex / props.dataChunkSize()), raw, crypto.hasher) :
                                                             Futures.of(true))
                                                     // our last chunk completes our new hash, which then goes in the node write that makes
                                                     // our new contents readable rather than in one of its own
@@ -1880,8 +1880,8 @@ public class FileWrapper {
                                                         props.isLink, props.mimeType,
                                                         Math.max(currentSize, updatedLength),
                                                         modified.orElseGet(() -> LocalDateTime.now(ZoneOffset.UTC)), props.created, props.isHidden,
-                                                        props.thumbnail, props.streamSecret, startIndex < props.chunkSize ? newHash : Optional.empty(),
-                                                        props.chunkSize);
+                                                        props.thumbnail, props.streamSecret, startIndex < props.dataChunkSize() ? newHash : Optional.empty(),
+                                                        props.dataChunkSize());
 
                                                 Optional<BatId> mirrorBat = mirrorBatId();
                                                 CompletableFuture<Snapshot> chunkUploaded = FileUploader.uploadChunk(version, committer, us.signingPair(),
@@ -1893,7 +1893,7 @@ public class FileWrapper {
                                                     if (updatedLength > filesSize.get()) {
                                                         filesSize.set(updatedLength);
 
-                                                        if (updatedLength > props.chunkSize) {
+                                                        if (updatedLength > props.dataChunkSize()) {
                                                             // update file size and replace treehash in FileProperties of first chunk
                                                             return network.getFile(updatedBase, ourCap, entryWriter, ownername)
                                                                     .thenCompose(updatedUs -> {
@@ -1916,7 +1916,7 @@ public class FileWrapper {
 
                         // once we are longer, a part chunk at our old end reads padded with zeros, so it has changed even
                         // if this didn't write it
-                        int kept = endIndex > props.size ? (int) (props.size / props.chunkSize) : props.chunkCount();
+                        int kept = endIndex > props.size ? (int) (props.size / props.dataChunkSize()) : props.chunkCount();
                         CompletableFuture<Boolean> hashed = treeHasher.isEmpty() ? Futures.of(true) :
                                 wholeFile ?
                                         (endIndex == 0 ? treeHasher.get().setChunk(0, new byte[0], crypto.hasher) : Futures.of(true)) :
@@ -1928,7 +1928,7 @@ public class FileWrapper {
                         // past our old end aren't read until our size grows, which changes it too. Callers that set our
                         // hash themselves have changed chunk 0 before they write into us without one: truncate resizes
                         // it first, and overwriteChangedChunks starts only with a hash, which its first write drops.
-                        boolean changeChunk0 = ! startIndexes.isEmpty() && inputStartIndex >= props.chunkSize
+                        boolean changeChunk0 = ! startIndexes.isEmpty() && inputStartIndex >= props.dataChunkSize()
                                 && inputStartIndex < props.size && (updateHash || props.treeHash.isPresent());
                         CompletableFuture<Snapshot> unhashed = hashed.thenCompose(x -> changeChunk0 ?
                                 dropTreeHash(base, committer, Optional.of(modified.orElseGet(() -> LocalDateTime.now(ZoneOffset.UTC))), network) :
@@ -2821,7 +2821,7 @@ public class FileWrapper {
         if (getFileProperties().streamSecret.isEmpty())
             return Futures.of(Collections.emptyList());
         long fileSize = getSize();
-        int chunkSize = getFileProperties().chunkSize;
+        int chunkSize = getFileProperties().dataChunkSize();
         long nBranches = fileSize == 0 ? 1 : (fileSize + 1024L * chunkSize - 1) / (1024L * chunkSize);
         byte[] streamSecret = getFileProperties().streamSecret.get();
         return Futures.combineAllInOrder(LongStream.range(0, nBranches)
@@ -3203,7 +3203,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
         Optional<HashBranch> hash = getFileProperties().treeHash;
         if (hash.isEmpty())
             return Futures.of(Optional.empty());
-        int chunkSize = getFileProperties().chunkSize;
+        int chunkSize = getFileProperties().dataChunkSize();
         if (size < 1024L * chunkSize)
             return Futures.of(hash.map(t -> new HashTree(t.rootHash, t
                     .level1.stream().collect(Collectors.toList()),
@@ -3698,14 +3698,14 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                     .getParentKey(currentCap.rBaseKey));
                             Optional<byte[]> streamSecret = props.streamSecret;
 
-                            boolean normalFile = ! chunk.isDirectory() && streamSecret.isPresent();
+                            boolean normalFile = ! chunk.isDirectory() && streamSecret.isPresent() && props.hasSupportedChunkSize();
                             if (normalFile)
                                 return deleteFileChunks(props.streamSecret.get(), props.chunkCount(), currentCap, ourSigner, tid, hasher, network, current, committer)
                                         .thenCompose(s -> removeSigningKeys ?
                                                 removeSigningKey(ourSigner, signer, currentCap.owner, network, s, committer) :
                                                 Futures.of(s));
                             if (! chunk.isDirectory())
-                                // legacy file without stream secret
+                                // legacy file without stream secret, or one whose chunk count is unknown
                                 return network.deleteChunk(current, committer, chunk, currentCap.owner,
                                                         currentCap.getMapKey(), ourSigner, tid)
                                                 .thenCompose(deletedVersion -> chunk.getNextChunkLocation(currentCap.rBaseKey, streamSecret,
@@ -3737,7 +3737,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                         RetrievedCapability rc = retrievedMap.get(new ByteArrayWrapper(wcap.getMapKey()));
                                                         if (rc != null) {
                                                             FileProperties childProps = rc.getProperties();
-                                                            boolean isNormalFile = !rc.fileAccess.isDirectory() && childProps.streamSecret.isPresent();
+                                                            boolean isNormalFile = !rc.fileAccess.isDirectory() && childProps.streamSecret.isPresent() && childProps.hasSupportedChunkSize();
                                                             SigningPrivateKeyAndPublicHash childSigner = rc.fileAccess.getSigner(wcap.rBaseKey, wcap.wBaseKey.get(), Optional.of(ourSigner));
                                                             if (isNormalFile && childSigner.publicKeyHash.equals(ourSigner.publicKeyHash)) {
                                                                 MaybeMultihash hash = rc.fileAccess.committedHash();
@@ -4143,7 +4143,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
         return fileAccess.retriever(pointer.capability.rBaseKey, props.streamSecret, getLocation().getMapKey(), pointer.capability.bat, crypto.hasher)
                 .thenCompose(retriever ->
                         retriever.getFile(version, network, crypto, pointer.capability, props.streamSecret,
-                                fileSize, props.chunkSize, fileAccess.committedHash(), nBufferedChunks, monitor));
+                                fileSize, props.dataChunkSize(), fileAccess.committedHash(), nBufferedChunks, monitor));
     }
 
     private CompletableFuture<FileRetriever> getRetriever(Hasher hasher) {

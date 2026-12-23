@@ -62,7 +62,7 @@ public class FileUploader implements AutoCloseable {
         long offset = (offsetLow & 0xFFFFFFFFL) + ((offsetHi & 0xFFFFFFFFL) << 32);
 
         // Process and upload chunk by chunk to avoid running out of RAM, in reverse order to build linked list
-        int chunkSize = fileProperties.chunkSize;
+        int chunkSize = fileProperties.dataChunkSize();
         this.nchunks = length > 0 ? (length + chunkSize - 1) / chunkSize : 1;
         this.name = name;
         this.offset = offset;
@@ -77,7 +77,7 @@ public class FileUploader implements AutoCloseable {
         this.firstLocation = firstLocation;
         this.firstBat = firstBat;
         this.isCancelled = isCancelled;
-        this.hashBuilder = hash.isEmpty() ? new HashTreeBuilder(length, fileProperties.chunkSize) : null;
+        this.hashBuilder = hash.isEmpty() ? new HashTreeBuilder(length, fileProperties.dataChunkSize()) : null;
     }
 
     public FileUploader(String name, AsyncReader fileData, long offset, long length,
@@ -155,7 +155,7 @@ public class FileUploader implements AutoCloseable {
                                                   SafeRandom random,
                                                   Hasher hasher) {
         if (startChunkIndex > 0) hashBuilder = null;
-        return reader.seek((long) startChunkIndex * props.chunkSize).thenCompose(seeked -> {
+        return reader.seek((long) startChunkIndex * props.dataChunkSize()).thenCompose(seeked -> {
             long t1 = System.currentTimeMillis();
 
             AsyncUploadQueue queue = new AsyncUploadQueue();
@@ -213,11 +213,11 @@ public class FileUploader implements AutoCloseable {
         if (isCancelled.get())
             throw new IllegalStateException("Upload cancelled!");
         LOG.info("encrypting chunk: "+chunkIndex + " of "+name);
-        long position = chunkIndex * props.chunkSize;
+        long position = chunkIndex * props.dataChunkSize();
 
         long fileLength = length;
-        boolean isLastChunk = fileLength < position + props.chunkSize;
-        int length =  isLastChunk ? (int)(fileLength -  position) : props.chunkSize;
+        boolean isLastChunk = fileLength < position + props.dataChunkSize();
+        int length =  isLastChunk ? (int)(fileLength -  position) : props.dataChunkSize();
         byte[] data = new byte[length];
         return reader.readIntoArray(data, 0, data.length).thenCompose(b -> b < data.length ?
                 Futures.errored(new IllegalStateException(name + " ended " + (data.length - b) + " bytes early")) :
@@ -227,7 +227,7 @@ public class FileUploader implements AutoCloseable {
                 .thenCompose(__ -> {
             byte[] nonce = baseKey.createNonce();
             return FileProperties.calculateMapKey(props.streamSecret.get(), firstLocation, firstBat,
-                    chunkIndex * props.chunkSize, props.chunkSize, hasher)
+                    chunkIndex * props.dataChunkSize(), props.dataChunkSize(), hasher)
                     .thenCompose(mapKeyAndBat -> {
                         Chunk rawChunk = new Chunk(data, dataKey, mapKeyAndBat.left, nonce);
                         LocatedChunk chunk = new LocatedChunk(new Location(owner, writer.publicKeyHash, rawChunk.mapKey()), mapKeyAndBat.right, ourExistingHash, rawChunk);

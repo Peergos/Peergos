@@ -342,7 +342,7 @@ public class CloudFilesProvider {
             // inside the same chunk hit the local NTFS stream instead of firing more
             // FETCH_DATA callbacks. Turns a sequential read of an N-chunk file from
             // O(N²) chunk fetches into O(N).
-            int peergosChunk = firstFetchFw.getFileProperties().chunkSize;
+            int peergosChunk = firstFetchFw.getFileProperties().dataChunkSize();
             long chunkBoundary = ((requiredOffset / peergosChunk) + 1) * (long) peergosChunk;
             long end = Math.min(Math.max(requiredOffset + requiredLength, chunkBoundary), fileSize);
             java.util.concurrent.atomic.AtomicLong afterDelivLastReported =
@@ -1668,7 +1668,7 @@ public class CloudFilesProvider {
     /** The scheme to hash a local file with: the remote file's if there is one, else a new file's. */
     private static int chunkSizeOf(Optional<FileWrapper> remote) {
         return remote.filter(f -> ! f.isDirectory())
-                .map(f -> f.getFileProperties().chunkSize)
+                .map(f -> f.getFileProperties().dataChunkSize())
                 .orElseGet(FileProperties::chunkSizeForNewFiles);
     }
 
@@ -2643,14 +2643,14 @@ public class CloudFilesProvider {
                     Collections.emptyList(),
                     Collections.emptyList());
         } else if (localPath != null && Files.exists(localPath)) {
-            tree = hashLocalFile(localPath, props.size, props.chunkSize);
+            tree = hashLocalFile(localPath, props.size, props.dataChunkSize());
             if (tree == null) return;
         } else {
             return;
         }
         long modTime = props.modified == null ? 0L
                 : props.modified.toInstant(java.time.ZoneOffset.UTC).toEpochMilli() / 1000 * 1000;
-        syncState.add(new FileState(relPath, modTime, props.size, tree, props.chunkSize));
+        syncState.add(new FileState(relPath, modTime, props.size, tree, props.dataChunkSize()));
 
         // Expand the persisted Snapshot to include this file's writer. The Tier-1 pull check
         // (Snapshot.equals) only catches remote changes for writers in the persisted set, so

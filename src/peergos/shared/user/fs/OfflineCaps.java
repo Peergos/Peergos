@@ -153,6 +153,8 @@ public class OfflineCaps {
         if (! add(first.capability, res))
             return Futures.of(false);
         FileProperties props = f.getFileProperties();
+        if (! f.isDirectory() && ! props.hasSupportedChunkSize())
+            return Futures.of(true);
         if (! f.isDirectory() && props.streamSecret.isPresent()) {
             AbsoluteCapability cap = first.capability;
             return FileProperties.calculateSubsequentMapKeys(props.streamSecret.get(), cap.getMapKey(), cap.bat,

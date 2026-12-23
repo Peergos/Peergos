@@ -109,7 +109,7 @@ public class FileBackedMessageStore implements MessageStore {
                 .thenCompose(p -> p.left.overwriteSection(p.right, committer, AsyncReader.build(raw), p.left.getSize(),
                         p.left.getSize() + raw.length, Optional.empty(), network, crypto, x -> {}).thenCompose(s2 -> {
                     long size = p.left.getSize();
-                    int chunkSize = p.left.getFileProperties().chunkSize;
+                    int chunkSize = p.left.getFileProperties().dataChunkSize();
                     boolean newChunk = (raw.length + size)/chunkSize > size/chunkSize;
                     if (! newChunk)
                         return Futures.of(s2);
