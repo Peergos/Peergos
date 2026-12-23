@@ -1004,11 +1004,13 @@ public class FileWrapper {
             throw new IllegalStateException("Folder not writable!");
         if (! isDirectory())
             throw new IllegalStateException("Cannot upload a file into a file!");
-        int chunkSize = chunkSizeForNewChild();
-        // a resumed upload's chunks were cut at the size its hash was built at
-        if (props.isPresent() && hash.isPresent() && ! hash.get().fits(chunkSize))
+        int folderChunkSize = chunkSizeForNewChild();
+        // an upload that can be resumed keeps the size it was hashed at, which any chunks it has sent were cut at
+        int chunkSize = props.isPresent() && hash.isPresent() && hash.get().chunkSize != 0 ? hash.get().chunkSize : folderChunkSize;
+        if (chunkSize != folderChunkSize && chunkSize != Chunk.LEGACY_SIZE
+                && signingPair().secret.type() == peergos.shared.crypto.asymmetric.PublicSigningKey.Type.Ed25519)
             return Futures.errored(new IllegalStateException("Upload of " + filename + " was hashed at chunk size "
-                    + hash.get().chunkSize + ", but a new file here gets " + chunkSize));
+                    + chunkSize + ", but a new file here gets " + folderChunkSize));
 
         return network.synchronizer.applyComplexUpdate(owner(), signingPair(), (current, committer) ->
                         (props.isPresent() ?
