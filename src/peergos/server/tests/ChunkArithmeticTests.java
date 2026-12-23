@@ -164,7 +164,7 @@ public class ChunkArithmeticTests {
         Assert.assertEquals("asLink", Chunk.DEFAULT_SIZE, props.asLink().chunkSize);
     }
 
-    /** A file claiming a size we do not support is a bad file, not a new code path. */
+    /** A file claiming a size we do not support still decodes, so its folder lists; only its data is refused. */
     @Test
     public void unsupportedChunkSizesAreRejected() {
         FileProperties props = propsOfSize(1).withChunkSize(Chunk.DEFAULT_SIZE);
@@ -173,8 +173,10 @@ public class ChunkArithmeticTests {
         m.keySet().forEach(k -> values.put(k, m.get(k)));
         for (long badLog2 : new long[]{25, 0, 31, -1}) {
             values.put("cs", new CborObject.CborLong(badLog2));
+            FileProperties bad = FileProperties.fromCbor(CborObject.CborMap.build(values));
+            Assert.assertFalse("2^" + badLog2, bad.hasSupportedChunkSize());
             try {
-                FileProperties.fromCbor(CborObject.CborMap.build(values));
+                bad.dataChunkSize();
                 Assert.fail("should have rejected a chunk size of 2^" + badLog2);
             } catch (IllegalStateException expected) {
             }
