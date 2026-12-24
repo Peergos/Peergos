@@ -56,7 +56,7 @@ public class GCUsageLagTests {
         Connection db = Sqlite.build(Sqlite.getDbPath(args, "space-usage-sql-file", "space-usage.sql"));
         UsageStore usage = new JdbcUsageStore(() -> new Sqlite.UncloseableConnection(db), new SqliteCommands());
         Assert.assertTrue(usage.getAllWriters(owner.username).contains(writer));
-        usage.removeWriter(writer);
+        removeWriter(usage, writer);
         Assert.assertFalse(usage.getAllWriters(owner.username).contains(writer));
 
         service.gc.collect(x -> Futures.of(true));
@@ -80,7 +80,7 @@ public class GCUsageLagTests {
 
         Connection db = Sqlite.build(Sqlite.getDbPath(args, "space-usage-sql-file", "space-usage.sql"));
         UsageStore usage = new JdbcUsageStore(() -> new Sqlite.UncloseableConnection(db), new SqliteCommands());
-        usage.removeWriter(owner.signer.publicKeyHash);
+        removeWriter(usage, owner.signer.publicKeyHash);
         Assert.assertTrue(usage.getAllOwners().stream().anyMatch(p -> p.left.equals(owner.username) && p.right.equals(home.writer())));
 
         service.gc.collect(x -> Futures.of(true));
@@ -89,5 +89,18 @@ public class GCUsageLagTests {
         FileWrapper file = again.getByPath(PathUtil.get(owner.username, "data.bin")).join().get();
         AsyncReader in = file.getInputStream(again.network, crypto, x -> {}).join();
         Assert.assertArrayEquals(data, Serialize.readFully(in, file.getFileProperties().size).join());
+    }
+
+    /** The server may be writing to the same file over its own connection, which gives SQLITE_BUSY here: try again */
+    private static void removeWriter(UsageStore usage, PublicKeyHash writer) throws InterruptedException {
+        for (int attempt = 1; ; attempt++)
+            try {
+                usage.removeWriter(writer);
+                return;
+            } catch (RuntimeException e) {
+                if (attempt == 20 || ! String.valueOf(e.getMessage()).contains("SQLITE_BUSY"))
+                    throw e;
+                Thread.sleep(250);
+            }
     }
 }
