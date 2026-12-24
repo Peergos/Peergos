@@ -298,6 +298,54 @@ public class ChampTests {
     }
 
     @Test
+    public void diffSeesEveryAddAndDelete() throws Exception {
+        RAMStorage storage = new RAMStorage(crypto.hasher);
+        int bitWidth = ChampWrapper.BIT_WIDTH;
+        int maxCollisions = ChampWrapper.MAX_HASH_COLLISIONS_PER_LEVEL;
+        SigningPrivateKeyAndPublicHash user = createUser(storage, crypto);
+        PublicKeyHash owner = user.publicKeyHash;
+        Random r = new Random(28);
+        Supplier<Multihash> randomHash = () -> {
+            byte[] hash = new byte[32];
+            r.nextBytes(hash);
+            return new Multihash(Multihash.Type.sha2_256, hash);
+        };
+        Function<Cborable, CborObject.CborMerkleLink> fromCbor = c -> (CborObject.CborMerkleLink) c;
+        TransactionId tid = storage.startTransaction(owner).get();
+
+        for (int i = 0; i < 100; i++) {
+            Pair<Champ<CborObject.CborMerkleLink>, Multihash> original = randomTree(user, r, 0, 32, 30 + r.nextInt(30),
+                    bitWidth, maxCollisions, Optional.empty(), hasher, randomHash, storage);
+            Map<ByteArrayWrapper, Optional<CborObject.CborMerkleLink>> existing = new LinkedHashMap<>();
+            ChampUtil.applyToDiff(owner, MaybeMultihash.empty(), MaybeMultihash.of(original.right), 0, hasher,
+                    Collections.emptyList(), Collections.emptyList(), t -> existing.put(t.left, t.right), bitWidth, storage, fromCbor).join();
+
+            Set<ByteArrayWrapper> changed = new HashSet<>();
+            Pair<Champ<CborObject.CborMerkleLink>, Multihash> updated = original;
+            for (ByteArrayWrapper key : existing.keySet()) {
+                if (changed.size() == 17)
+                    break;
+                updated = updated.left.remove(owner, user, key, hasher.apply(key).join(), 0, existing.get(key), bitWidth,
+                        maxCollisions, Optional.empty(), tid, storage, writeHasher, updated.right).get();
+                changed.add(key);
+            }
+            for (int j = 0; j < 10; j++) {
+                byte[] keyBytes = new byte[32];
+                r.nextBytes(keyBytes);
+                ByteArrayWrapper key = new ByteArrayWrapper(keyBytes);
+                updated = updated.left.put(owner, user, key, hasher.apply(key).join(), 0, Optional.empty(),
+                        Optional.of(new CborObject.CborMerkleLink(randomHash.get())), bitWidth, maxCollisions, Optional.empty(),
+                        hasher, tid, storage, writeHasher, updated.right).get();
+                changed.add(key);
+            }
+            Set<ByteArrayWrapper> seen = new HashSet<>();
+            ChampUtil.applyToDiff(owner, MaybeMultihash.of(original.right), MaybeMultihash.of(updated.right), 0, hasher,
+                    Collections.emptyList(), Collections.emptyList(), t -> seen.add(t.left), bitWidth, storage, fromCbor).join();
+            Assert.assertEquals("A merge keeps only the changes the diff sees", changed, seen);
+        }
+    }
+
+    @Test
     public void merge() throws Exception {
         RAMStorage storage = new RAMStorage(crypto.hasher);
         int bitWidth = 5;

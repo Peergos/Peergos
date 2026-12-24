@@ -87,9 +87,8 @@ public class ChampUtil {
                                 .thenCompose(leftHigherMappingsByBit -> Champ.hashAndMaskKeys(higherRightMappings, depth, bitWidth, hasher)
                                         .thenCompose(rightHigherMappingsByBit -> {
 
-                                            int leftMax = left.map(c -> Math.max(c.dataMap.length(), c.nodeMap.length())).orElse(0);
-                                            int rightMax = right.map(c -> Math.max(c.dataMap.length(), c.nodeMap.length())).orElse(0);
-                                            int maxBit = Math.max(leftMax, rightMax);
+                                            // a key pushed down from the level above can lie past every bit of both champs
+                                            int maxBit = 1 << bitWidth;
                                             int leftDataIndex = 0, rightDataIndex = 0, leftNodeCount = 0, rightNodeCount = 0;
 
                                             List<CompletableFuture<Boolean>> deeperLayers = new ArrayList<>();
