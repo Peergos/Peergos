@@ -13,6 +13,8 @@ import peergos.shared.storage.*;
 import peergos.shared.user.*;
 
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.stream.*;
 
 import static peergos.server.tests.PeergosNetworkUtils.ensureSignedUp;
 import static peergos.server.tests.PeergosNetworkUtils.generateUsername;
@@ -88,6 +90,28 @@ public class SpaceRequestValidationTests {
         Assert.assertEquals(attacker.username, listed.get(0).username);
         Assert.assertArrayEquals(latest, listed.get(0).signedRequest);
         Assert.assertEquals("invalid requests are removed", 1, requests.getSpaceRequests().size());
+    }
+
+    @Test
+    public void overlappingRequestsAreKept() throws Exception {
+        JdbcSpaceRequests requests = JdbcSpaceRequests.build(Main.buildEphemeralSqlite(), new SqliteCommands());
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            List<Future<Boolean>> users = Stream.of("alice", "bob")
+                    .map(name -> pool.submit(() -> {
+                        boolean kept = true;
+                        for (byte i = 0; i < 100; i++)
+                            kept &= requests.replaceSpaceRequest(name, new byte[] {i});
+                        return kept;
+                    }))
+                    .collect(Collectors.toList());
+            for (Future<Boolean> user : users)
+                Assert.assertTrue(user.get());
+        } finally {
+            pool.shutdown();
+        }
+        Assert.assertEquals("each user's latest", Map.of("alice", (byte) 99, "bob", (byte) 99), requests.getSpaceRequests().stream()
+                .collect(Collectors.toMap(r -> r.username, r -> r.signedRequest[0])));
     }
 
     @Test
