@@ -4344,6 +4344,9 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                     } catch(Exception ex) {
                         fut.complete(Optional.empty());
                     }
+                }).exceptionally(t -> {
+                    fut.complete(Optional.empty());
+                    return null;
                 });
             } else {
                 fut.complete(Optional.empty());
