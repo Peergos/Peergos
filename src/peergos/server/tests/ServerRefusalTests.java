@@ -27,6 +27,7 @@ public class ServerRefusalTests {
     private final AtomicInteger requests = new AtomicInteger();
     private HttpServer server;
     private JavaPoster poster;
+    private ContentAddressedStorage storage;
     private Throwable refusal;
 
     @Before
@@ -40,6 +41,7 @@ public class ServerRefusalTests {
         });
         server.start();
         poster = new JavaPoster(new URI("http://localhost:" + server.getAddress().getPort()).toURL(), false);
+        storage = new RetryStorage(new ContentAddressedStorage.HTTP(poster, true, crypto.hasher), 2);
     }
 
     @After
@@ -55,6 +57,21 @@ public class ServerRefusalTests {
             return Exceptions.getRootCause(e);
         }
         throw new AssertionError("The server refused, but the call succeeded");
+    }
+
+    @Test
+    public void fullAccount() {
+        refusal = new IllegalStateException("Storage quota reached! \nUsed 20 out of 10 bytes.");
+        Throwable failure = refused(storage.put(key, key, List.of(new byte[64]), List.of(new byte[10]), new TransactionId("1")));
+        Assert.assertTrue(String.valueOf(failure), failure instanceof StorageQuotaExceededException);
+        Assert.assertEquals(refusal.getMessage(), failure.getMessage());
+    }
+
+    @Test
+    public void absentChampRoot() {
+        refusal = new IllegalStateException("Champ root not present locally: " + hash);
+        Assert.assertEquals(refusal.getMessage(), refused(storage.getChampLookup(key, hash,
+                List.of(new ChunkMirrorCap(new byte[32], Optional.empty())), Optional.empty())).getMessage());
     }
 
     @Test

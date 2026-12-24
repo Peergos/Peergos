@@ -154,6 +154,8 @@ public class JavaPoster implements HttpPoster {
                     e :
                     trailerDecoded.startsWith("PointerCAS:") ?
                             PointerCasException.fromString(trailerDecoded) :
+                            trailerDecoded.contains("Storage quota reached") ?
+                                    new StorageQuotaExceededException(trailerDecoded) :
                             trailerDecoded.contains("Queue full") ?
                                     new RateLimitException() :
                                     new RuntimeException(trailerDecoded);

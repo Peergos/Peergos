@@ -86,7 +86,7 @@ public class RetryStorage implements ContentAddressedStorage {
                             res.completeExceptionally(e);
                         } else if (e instanceof MajorRateLimitException) {
                             res.completeExceptionally(e);
-                        } else if (e.getMessage() != null && e.getMessage().contains("Champ+root+not+present")) {
+                        } else if (e.getMessage() != null && e.getMessage().replace('+', ' ').contains("Champ root not present")) {
                             res.completeExceptionally(e);
                         } else if (isOffline(e)) {
                             // Nothing to reach: retrying for the two minutes the backoff adds up
