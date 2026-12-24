@@ -1586,7 +1586,7 @@ public class FileWrapper {
                                 // Remote file exists but content differs — ask the caller.
                                 return replaceFile.apply(toParent + "/" + f.filename)
                                         .thenCompose(replace -> replace ?
-                                                uploadFilePart(toParent, parent, p, f.withOverwriteExisting(), false,
+                                                replaceFilePart(toParent, parent, p, f.withOverwriteExisting(),
                                                         mirrorBat, transactions, resumeFile, commitWatcher, isCancelled, opened, network, crypto, c) :
                                                 Futures.of(new Pair<>(p.left, p.right)));
                             }
@@ -1597,6 +1597,187 @@ public class FileWrapper {
                 .thenCompose(r -> atomicallyClearTransactionsAndAddToParent(Collections.emptyList(), r.right, parent, transactions, r.left, c, commitWatcher, network, crypto)),
                         (a, b) -> new Pair<>(b.left, Stream.concat(a.right.stream(), b.right.stream()).collect(Collectors.toList())))
                 .thenApply(x -> x.left));
+    }
+
+    /** Replace a file: by replaceContents if it is too big to be written over in one commit, and has the transactions'
+     *  writer. With another's, as in a folder shared for writing, one of the file and its transaction could be committed
+     *  without the other, so there it is still written over in place.
+     */
+    private static CompletableFuture<Pair<Snapshot, List<NamedRelativeCapability>>> replaceFilePart(
+            String toParent,
+            FileWrapper parent,
+            Pair<Snapshot, List<NamedRelativeCapability>> p,
+            FileUploadProperties f,
+            Optional<BatId> mirrorBat,
+            TransactionService transactions,
+            Function<FileUploadTransaction, CompletableFuture<Boolean>> resumeFile,
+            Supplier<Boolean> commitWatcher,
+            Supplier<Boolean> isCancelled,
+            List<Transaction> opened,
+            NetworkAccess network,
+            Crypto crypto,
+            Committer c) {
+        Supplier<CompletableFuture<Pair<Snapshot, List<NamedRelativeCapability>>>> inPlace = () ->
+                uploadFilePart(toParent, parent, p, f, false, mirrorBat, transactions, resumeFile, commitWatcher,
+                        isCancelled, opened, network, crypto, c);
+        if (f.length <= Chunk.LEGACY_SIZE || transactions == null)
+            return inPlace.get();
+        return parent.getUpdated(p.left, network)
+                .thenCompose(latest -> latest.getChild(p.left, f.filename, network))
+                .thenCompose(child -> {
+                    if (child.isEmpty() || child.get().getFileProperties().streamSecret.isEmpty()
+                            || ! child.get().writer().equals(transactions.getSigner().publicKeyHash))
+                        return inPlace.get();
+                    AsyncReader fileData = f.fileData.get();
+                    return sameContent(child.get().getFileProperties(), f.hash, fileData, 0, f.length, crypto.hasher).thenCompose(same -> {
+                        if (same) {
+                            fileData.close();
+                            f.monitor.accept(f.length + THUMBNAIL_PROGRESS_OFFSET);
+                            return Futures.of(p);
+                        }
+                        // the small files before this one are linked before commits are enabled, as in uploadFilePart
+                        return (p.right.isEmpty() ? Futures.of(p.left) : parent.getUpdated(p.left, network)
+                                .thenCompose(latest -> latest.addChildPointers(p.left, c, p.right, network.disableCommits(), crypto)))
+                                .thenCompose(s -> child.get().getUpdated(s, network)
+                                        .thenCompose(us -> us.clean(s, c, network.enableCommits(), crypto)))
+                                .thenCompose(us -> us.left.replaceContents(toParent, f, fileData, us.right, c,
+                                        transactions, commitWatcher, isCancelled, opened, network, crypto))
+                                .thenApply(s -> {
+                                    fileData.close();
+                                    return new Pair<>(s, Collections.<NamedRelativeCapability>emptyList());
+                                });
+                    });
+                });
+    }
+
+    /** Replace our contents in one step, keeping our capability, and so our links and shares. The new chunks after the
+     *  first are stored beside the old ones, under a new stream secret. Then the first chunk, which holds the secret, is
+     *  written and the old chunks go, in one commit. A replace that stops before that leaves us as we were.
+     *
+     *  The transaction names the new chunks from the second on, so clearing it never touches the first. Nor may it be
+     *  open once we use those chunks, as clearing it would then lose them, so that same commit closes it.
+     */
+    private CompletableFuture<Snapshot> replaceContents(String toParent,
+                                                        FileUploadProperties f,
+                                                        AsyncReader fileData,
+                                                        Snapshot current,
+                                                        Committer c,
+                                                        TransactionService transactions,
+                                                        Supplier<Boolean> commitWatcher,
+                                                        Supplier<Boolean> isCancelled,
+                                                        List<Transaction> opened,
+                                                        NetworkAccess network,
+                                                        Crypto crypto) {
+        FileProperties old = getFileProperties();
+        int chunkSize = old.dataChunkSize();
+        byte[] streamSecret = crypto.random.randomBytes(32);
+        WritableAbsoluteCapability cap = writableFilePointer();
+        HashTreeBuilder hashes = new HashTreeBuilder(f.length, chunkSize);
+        Function<Snapshot, CompletableFuture<Snapshot>> commit = s ->
+                network.commit(owner(), commitWatcher, Collections.singleton(writer())).thenApply(x -> s);
+
+        return fileData.reset()
+                .thenCompose(r -> calculateMimeType(r, f.length, f.filename))
+                .thenCompose(mimeType -> FileProperties.calculateNextMapKey(streamSecret, cap.getMapKey(), cap.bat, crypto.hasher).thenCompose(second -> {
+                    FileProperties props = new FileProperties(old.name, false, old.isLink, mimeType, f.length,
+                            LocalDateTime.now(ZoneOffset.UTC), old.created, old.isHidden, Optional.empty(), Optional.of(streamSecret),
+                            Optional.empty(), chunkSize);
+                    // no file is uploaded to a path with an empty name in it, so no upload takes this for one to resume
+                    return Transaction.buildFileUploadTransaction(toParent + "//" + f.filename, f.length - chunkSize,
+                            props, Optional.empty(), streamSecret, cap.rBaseKey, SymmetricKey.random(),
+                            SymmetricKey.random(), signingPair(), getLocation().withMapKey(second.left), second.right, crypto.hasher)
+                            .thenCompose(txn -> openReplace(current, c, txn, transactions, commit)
+                                    .thenCompose(s -> {
+                                        opened.add(txn);
+                                        return fileData.reset().thenCompose(r -> r.seek(chunkSize))
+                                                .thenCompose(r -> Futures.<Pair<Snapshot, Pair<byte[], Optional<Bat>>>, Long>reduceAll(
+                                                        LongStream.range(1, hashes.nChunks()).boxed(), new Pair<>(s, second),
+                                                        (p, i) -> writeNewChunk(p.left, c, r, i, p.right, props, hashes, isCancelled, f.monitor, network, crypto),
+                                                        (a, b) -> b));
+                                    })
+                                    .thenCompose(stored -> fileData.reset()
+                                            .thenCompose(r -> generateThumbnail(network, r, (int) Math.min(f.length, Integer.MAX_VALUE), f.filename, mimeType))
+                                            .thenCompose(thumbnail -> fileData.reset().thenCompose(r -> writeNewChunk(stored.left, c, r, 0L,
+                                                    new Pair<>(cap.getMapKey(), cap.bat), props.withThumbnail(thumbnail), hashes, isCancelled, f.monitor,
+                                                    network.disableCommits(), crypto))))
+                                    .thenCompose(replaced -> deleteChunksAfterFirst(old, replaced.left, c, network, crypto))
+                                    .thenCompose(s -> storeTreeHash(s, c, Optional.of(hashes), network, crypto))
+                                    .thenCompose(s -> transactions.close(s, c, txn)))
+                            .thenCompose(s -> {
+                                network.enableCommits();
+                                f.monitor.accept(THUMBNAIL_PROGRESS_OFFSET);
+                                return network.isFull() ? commit.apply(s) : Futures.of(s);
+                            });
+                }));
+    }
+
+    /** Open the transaction of a replace, first freeing what an earlier replace of this file that stopped had stored. Its
+     *  transaction is closed before its chunks go, so that if it is still under way in another session it fails to
+     *  close it, rather than use chunks that have gone.
+     */
+    private CompletableFuture<Snapshot> openReplace(Snapshot s,
+                                                    Committer c,
+                                                    FileUploadTransaction txn,
+                                                    TransactionService transactions,
+                                                    Function<Snapshot, CompletableFuture<Snapshot>> commit) {
+        return transactions.open(s, c, txn).thenCompose(r -> r.isA() ?
+                Futures.of(r.a()) :
+                transactions.close(s, c, r.b())
+                        .thenCompose(commit)
+                        .thenCompose(closed -> transactions.clear(closed, c, r.b()))
+                        .thenCompose(commit)
+                        .thenCompose(freed -> transactions.open(freed, c, txn))
+                        .thenApply(e -> e.a()));
+    }
+
+    /** Write one of our chunks anew, with nothing of what it held, returning where the next one goes. */
+    private CompletableFuture<Pair<Snapshot, Pair<byte[], Optional<Bat>>>> writeNewChunk(Snapshot s,
+                                                                                         Committer c,
+                                                                                         AsyncReader data,
+                                                                                         long index,
+                                                                                         Pair<byte[], Optional<Bat>> at,
+                                                                                         FileProperties props,
+                                                                                         HashTreeBuilder hashes,
+                                                                                         Supplier<Boolean> isCancelled,
+                                                                                         ProgressConsumer<Long> monitor,
+                                                                                         NetworkAccess network,
+                                                                                         Crypto crypto) {
+        if (isCancelled.get())
+            return Futures.errored(new IllegalStateException("Upload cancelled!"));
+        CryptreeNode first = pointer.fileAccess;
+        SymmetricKey baseKey = pointer.capability.rBaseKey;
+        SymmetricKey dataKey = first.getDataKey(baseKey);
+        byte[] raw = new byte[(int) Math.min(props.dataChunkSize(), props.size - index * props.dataChunkSize())];
+        return data.readIntoArray(raw, 0, raw.length)
+                .thenCompose(read -> read < raw.length ?
+                        Futures.errored(new IllegalStateException(props.name + " ended " + (raw.length - read) + " bytes early")) :
+                        hashes.setChunk((int) index, raw, crypto.hasher))
+                .thenCompose(x -> index == 0 ? completedHash(Optional.of(hashes), crypto) : Futures.of(Optional.<HashBranch>empty()))
+                .thenCompose(hash -> FileProperties.calculateNextMapKey(props.streamSecret.get(), at.left, at.right, crypto.hasher).thenCompose(next ->
+                        FileUploader.uploadChunk(s, c, signingPair(), props.withHash(hash),
+                                getPointer().getParentCap().getLocation(owner(), writer()), getPointer().getParentCap().bat,
+                                getPointer().getParentParentKey(), baseKey,
+                                new LocatedChunk(getLocation().withMapKey(at.left), at.right, index == 0 ? first.committedHash() : MaybeMultihash.empty(),
+                                        new Chunk(raw, dataKey, at.left, dataKey.createNonce())),
+                                getLocation().withMapKey(next.left), next.right,
+                                index == 0 ? first.getWriterLink(baseKey) : Optional.empty(),
+                                mirrorBatId(), crypto.random, crypto.hasher, network, monitor)
+                                .thenApply(written -> new Pair<>(written, next))));
+    }
+
+    private CompletableFuture<Snapshot> deleteChunksAfterFirst(FileProperties old,
+                                                               Snapshot s,
+                                                               Committer c,
+                                                               NetworkAccess network,
+                                                               Crypto crypto) {
+        if (old.chunkCount() == 1)
+            return Futures.of(s);
+        WritableAbsoluteCapability cap = writableFilePointer();
+        byte[] streamSecret = old.streamSecret.get();
+        return FileProperties.calculateNextMapKey(streamSecret, cap.getMapKey(), cap.bat, crypto.hasher)
+                .thenCompose(second -> IpfsTransaction.call(owner(),
+                        tid -> deleteFileChunks(streamSecret, old.chunkCount() - 1, cap.withMapKey(second.left, second.right),
+                                signingPair(), tid, crypto.hasher, network, s, c), network.dhtClient));
     }
 
     private static CompletableFuture<Pair<Snapshot, List<NamedRelativeCapability>>> uploadFilePart(
