@@ -1967,6 +1967,30 @@ public abstract class UserTests {
     }
 
     @Test
+    public void mp3ThatGoesBeforeItsCoverIsRead() throws Exception {
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(generateUsername(), "test01", network, crypto);
+        FileWrapper userRoot = context.getUserRoot().get();
+        byte[] data = new byte[1024 * 1024];
+        System.arraycopy("ID3".getBytes(), 0, data, 0, 3);
+        // read whole once to be stored, and then again for its cover
+        AsyncReader goesOnceRead = new AsyncReader.ArrayBacked(data) {
+            private int wholeReads = 0;
+
+            @Override
+            public CompletableFuture<Integer> readIntoArray(byte[] res, int offset, int length) {
+                return length == data.length && wholeReads++ > 0 ?
+                        Futures.errored(new IOException("The file has gone")) :
+                        super.readIntoArray(res, offset, length);
+            }
+        };
+        userRoot.uploadFileJS("song.mp3", goesOnceRead, 0, data.length, false, userRoot.mirrorBatId(), context.network,
+                context.crypto, l -> {}, context.getTransactionService(), f -> Futures.of(false)).get(30, TimeUnit.SECONDS);
+        FileWrapper song = context.getByPath(PathUtil.get(context.username, "song.mp3")).get().get();
+        Assert.assertEquals("audio/mpeg", song.getFileProperties().mimeType);
+        checkFileContents(data, song, context);
+    }
+
+    @Test
     public void repeatFailedUpload() throws Exception {
         String username = generateUsername();
         String password = "test01";
