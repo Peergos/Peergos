@@ -100,4 +100,79 @@ public class OfflinePinnerTests {
         Assert.assertEquals(2L, ((Number) pinner.status().get("pins")).longValue());
         Assert.assertTrue((Long) pinner.status().get("size") < sizeBefore);
     }
+
+    /** The caches and pinner as the Android app makes them at each start */
+    private static OfflinePinner startApp(Path dir) {
+        PinnedBlockCache cache = new PinnedBlockCache(new FileBlockCache(dir.resolve("lru"), 100_000_000L),
+                new FileBlockCache(dir.resolve("blocks"), Long.MAX_VALUE, false));
+        return new OfflinePinner(cache, dir, new UnauthedCachingStorage(service.storage, cache, crypto.hasher),
+                service.mutable, crypto.hasher);
+    }
+
+    @Test
+    public void startsAfterACrashLeftItsFilesEmpty() throws Exception {
+        UserContext context = ensureSignedUp(generateUsername(random), "password", network(), crypto);
+        FileWrapper kept = upload(context, "kept.bin");
+        PublicKeyHash writer = kept.getPointer().capability.writer;
+        byte[] key = kept.getPointer().capability.getMapKey();
+        Path dir = Files.createTempDirectory("offline-pins");
+
+        OfflinePinner first = startApp(dir);
+        first.add(writer, key, groups(kept, context));
+        await(() -> synced(first), "the pin to resolve");
+        OfflinePinner second = startApp(dir);
+        Assert.assertTrue("a pin is kept over a restart", second.isPinned(writer, key));
+        await(() -> synced(second), "the pin to resolve again");
+
+        // as a crash soon after they were written left them, before they were synced
+        Files.write(dir.resolve("lru/config.json"), new byte[0]);
+        Files.write(dir.resolve("blocks/config.json"), new byte[0]);
+        Files.write(dir.resolve("pins.cbor"), new byte[0]);
+        OfflinePinner third = startApp(dir);
+        Assert.assertFalse("an empty pin file has no pins", third.isPinned(writer, key));
+        Assert.assertEquals(100_000_000L, new FileBlockCache(dir.resolve("lru"), 100_000_000L).getMaxSize());
+        Assert.assertEquals(Long.MAX_VALUE, new FileBlockCache(dir.resolve("blocks"), Long.MAX_VALUE, false).getMaxSize());
+
+        third.add(writer, key, groups(kept, context));
+        await(() -> synced(third), "the pin to resolve after the crash");
+        Assert.assertTrue("pins are kept again", startApp(dir).isPinned(writer, key));
+    }
+
+    private static List<Path> blockFiles(Path dir) {
+        try (Stream<Path> files = Files.walk(dir)) {
+            return files.filter(f -> f.toString().endsWith(".data")).collect(Collectors.toList());
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static boolean whole(Path block) {
+        try {
+            String name = block.getFileName().toString();
+            byte[] data = Files.exists(block) ? Files.readAllBytes(block) : new byte[0];
+            return data.length > 0 && Arrays.equals(crypto.hasher.sha256(data).join(),
+                    DirectS3BlockStore.keyToHash(name.substring(0, name.length() - ".data".length())).getHash());
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    @Test
+    public void fetchesAgainBlocksACrashLeftEmpty() throws Exception {
+        UserContext context = ensureSignedUp(generateUsername(random), "password", network(), crypto);
+        FileWrapper kept = upload(context, "kept.bin");
+        Path dir = Files.createTempDirectory("offline-pins");
+        OfflinePinner first = startApp(dir);
+        first.add(kept.getPointer().capability.writer, kept.getPointer().capability.getMapKey(), groups(kept, context));
+        await(() -> synced(first), "the pin to resolve");
+        List<Path> pinned = blockFiles(dir.resolve("blocks"));
+        Assert.assertFalse(pinned.isEmpty());
+
+        // as a crash soon after they were written left them, before they were synced, the cached copies too, and one lost
+        for (Path block : blockFiles(dir))
+            Files.write(block, new byte[0]);
+        Files.delete(pinned.get(0));
+        startApp(dir).start(200);
+        await(() -> pinned.stream().allMatch(OfflinePinnerTests::whole), "the empty blocks to be fetched again");
+    }
 }

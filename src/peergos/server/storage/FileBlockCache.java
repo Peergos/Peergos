@@ -87,7 +87,8 @@ public class FileBlockCache implements BlockCache {
     private long getOrSetMaxSize(long maxSizeBytes) {
         Path json = root.resolve("config.json");
         try {
-            if (json.toFile().exists()) {
+            // empty, as a crash soon after it was written can leave it: written again
+            if (json.toFile().length() > 0) {
                 Map<String, Object> decoded = (Map<String, Object>) JSONParser.parse(new String(Files.readAllBytes(json)));
                 Object maxsize = decoded.get("maxsize");
                 if (maxsize instanceof Integer)
@@ -180,7 +181,8 @@ public class FileBlockCache implements BlockCache {
                 return Futures.of(Optional.of(hash.getHash()));
             Path path = getFilePath(hash);
             File file = root.resolve(path).toFile();
-            if (! file.exists()){
+            // empty, as a crash soon after it was written can leave it: absent, so it is fetched and written again
+            if (file.length() == 0){
                 return CompletableFuture.completedFuture(Optional.empty());
             }
             try (DataInputStream din = new DataInputStream(new BufferedInputStream(new FileInputStream(file)))) {
@@ -196,14 +198,14 @@ public class FileBlockCache implements BlockCache {
     public boolean hasBlock(Cid hash) {
         Path path = getFilePath(hash);
         File file = root.resolve(path).toFile();
-        return file.exists();
+        return file.length() > 0;
     }
 
     public CompletableFuture<Boolean> put(Cid hash, byte[] data) {
         try {
             Path filePath = getFilePath(hash);
             Path target = root.resolve(filePath);
-            if (target.toFile().exists())
+            if (target.toFile().length() > 0)
                 return Futures.of(true);
             Path parent = target.getParent();
             File parentDir = parent.toFile();
