@@ -247,8 +247,7 @@ public class JdbcIpnsAndSocial {
                 "OR (v.expected_hash IS NOT NULL AND m.hash = v.expected_hash)) " +
                 "INSERT INTO metadatablobs (writingkey, hash) " +
                 "SELECT v.writingkey, v.new_hash FROM vals v WHERE (SELECT all_ok FROM cas_ok) " +
-                "ON CONFLICT(writingkey) DO UPDATE SET hash = EXCLUDED.hash " +
-                "WHERE (SELECT all_ok FROM cas_ok)";
+                "ON CONFLICT(writingkey) DO UPDATE SET hash = EXCLUDED.hash";
         try (Connection conn = getConnection();
              PreparedStatement stmt = conn.prepareStatement(sql)) {
             for (int i = 0; i < updates.size(); i++) {

@@ -112,6 +112,23 @@ public class JdbcIpnsAndSocialTests {
     }
 
     @Test
+    public void newPointerBeforeAnExistingOneBothSucceed() throws Exception {
+        Crypto crypto = Main.initCrypto();
+        PublicKeyHash existing = key(crypto), added = key(crypto);
+        byte[] v1 = {1}, v2 = {2}, v3 = {3};
+        db.setPointers(List.of(Optional.empty()),
+                List.of(new SignedPointerUpdate(existing, v1))).join();
+
+        boolean result = db.setPointers(
+                List.of(Optional.empty(), Optional.of(v1)),
+                List.of(new SignedPointerUpdate(added, v2), new SignedPointerUpdate(existing, v3))).join();
+
+        Assert.assertTrue(result);
+        Assert.assertArrayEquals(v2, db.getPointer(added).join().get());
+        Assert.assertArrayEquals(v3, db.getPointer(existing).join().get());
+    }
+
+    @Test
     public void atomicMultiPointerOneWrongCasLeavesNeitherUpdated() throws Exception {
         Crypto crypto = Main.initCrypto();
         PublicKeyHash w1 = key(crypto), w2 = key(crypto);
