@@ -10,8 +10,11 @@ import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.mutable.*;
 
+import java.nio.file.*;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.stream.*;
 
 public class JdbcIpnsAndSocialTests {
 
@@ -166,5 +169,43 @@ public class JdbcIpnsAndSocialTests {
     public void emptyUpdateListSucceeds() {
         boolean result = db.setPointers(List.of(), List.of()).join();
         Assert.assertTrue(result);
+    }
+
+    /** What is reported as saved is in the file, however single and bulk updates of several users overlap. */
+    @Test
+    public void overlappingUpdatesAreCommitted() throws Exception {
+        Crypto crypto = Main.initCrypto();
+        Path file = Files.createTempDirectory("peergos-pointers").resolve("mutable.sql");
+        Connection conn = new Sqlite.UncloseableConnection(Sqlite.build(file.toString()));
+        JdbcIpnsAndSocial onDisk = new JdbcIpnsAndSocial(() -> conn, new SqliteCommands());
+        int threads = 4, perThread = 25;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        int accepted = 0;
+        try {
+            List<Future<Integer>> saved = IntStream.range(0, threads)
+                    .mapToObj(t -> pool.submit(() -> {
+                        int ok = 0;
+                        for (int i = 0; i < perThread; i++) {
+                            PublicKeyHash writer = key(crypto);
+                            byte[] value = {1, 2, 3};
+                            if (t % 2 == 0 ?
+                                    onDisk.setPointer(writer, Optional.empty(), value).join() :
+                                    onDisk.setPointers(List.of(Optional.empty()), List.of(new SignedPointerUpdate(writer, value))).join())
+                                ok++;
+                        }
+                        return ok;
+                    }))
+                    .collect(Collectors.toList());
+            for (Future<Integer> f : saved)
+                accepted += f.get();
+        } finally {
+            pool.shutdown();
+        }
+        // as a restarted server reads it
+        try (Connection reader = Sqlite.build(file.toString())) {
+            Assert.assertEquals("Every accepted update is in the file", accepted,
+                    new JdbcIpnsAndSocial(() -> new Sqlite.UncloseableConnection(reader), new SqliteCommands()).getAllEntries().size());
+        }
+        Assert.assertEquals("Every update is accepted", threads * perThread, accepted);
     }
 }

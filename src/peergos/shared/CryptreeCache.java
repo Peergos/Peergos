@@ -53,10 +53,6 @@ public class CryptreeCache {
         return e != null && e.validFor(key) ? e : null;
     }
 
-    public synchronized boolean containsKey(Pair<Multihash, ByteArrayWrapper> cacheKey, SymmetricKey key) {
-        return entry(cacheKey, key) != null;
-    }
-
     /**
      * @return null if there's nothing cached for this key
      */

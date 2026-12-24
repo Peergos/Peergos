@@ -248,7 +248,7 @@ public class JdbcIpnsAndSocial {
                 "INSERT INTO metadatablobs (writingkey, hash) " +
                 "SELECT v.writingkey, v.new_hash FROM vals v WHERE (SELECT all_ok FROM cas_ok) " +
                 "ON CONFLICT(writingkey) DO UPDATE SET hash = EXCLUDED.hash " +
-                "WHERE (SELECT all_ok FROM cas_ok) RETURNING writingkey";
+                "WHERE (SELECT all_ok FROM cas_ok)";
         try (Connection conn = getConnection();
              PreparedStatement stmt = conn.prepareStatement(sql)) {
             for (int i = 0; i < updates.size(); i++) {
@@ -258,9 +258,9 @@ public class JdbcIpnsAndSocial {
                 stmt.setString(3 * i + 2, new String(Base64.getEncoder().encode(u.signed)));
                 stmt.setString(3 * i + 3, existingCas.map(b -> new String(Base64.getEncoder().encode(b))).orElse(null));
             }
-            ResultSet rs = stmt.executeQuery();
-            int count = 0;
-            while (rs.next()) count++;
+            // Not RETURNING: reading its rows leaves the write unfinished meanwhile, and in sqlite another
+            // write on this shared connection then can't commit, nor can any after it
+            int count = stmt.executeUpdate();
             return CompletableFuture.completedFuture(count == updates.size());
         } catch (SQLException sqe) {
             LOG.log(Level.WARNING, sqe.getMessage(), sqe);
