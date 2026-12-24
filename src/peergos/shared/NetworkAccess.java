@@ -428,6 +428,8 @@ public class NetworkAccess {
                     if (cause instanceof PointerCasException) {
                         PointerCasException cas = (PointerCasException) cause;
                         MaybeMultihash actualExisting = cas.existing;
+                        if (! actualExisting.isPresent()) // the writer has been removed, which leaves nothing to merge with
+                            return Futures.errored(t);
                         return WriterData.getWriterData(owner, (Cid) e.hash.get(), Optional.empty(), dhtClient)
                                 .thenCompose(original -> WriterData.getWriterData(owner, (Cid) actualExisting.get(), Optional.empty(), dhtClient)
                                                 .thenCompose(remote -> ChampUtil.merge(owner, w,

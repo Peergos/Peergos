@@ -22,11 +22,15 @@ public class PointerCasException extends RuntimeException {
     public static PointerCasException fromString(String msg) {
         msg = msg.substring("PointerCAS:".length());
         String[] parts = msg.split(",");
-        MaybeMultihash actualExisting = MaybeMultihash.of(Cid.decode(parts[0]));
-        MaybeMultihash claimedExisting = MaybeMultihash.of(Cid.decode(parts[2]));
+        MaybeMultihash actualExisting = parse(parts[0]);
+        MaybeMultihash claimedExisting = parse(parts[2]);
         Optional<Long> actualSequence = parts[1].length() == 0 ?
                 Optional.empty() :
                 Optional.of(Long.parseLong(parts[1]));
         return new PointerCasException(actualExisting, actualSequence, claimedExisting);
+    }
+
+    private static MaybeMultihash parse(String hash) {
+        return hash.equals("EMPTY") ? MaybeMultihash.empty() : MaybeMultihash.of(Cid.decode(hash));
     }
 }
