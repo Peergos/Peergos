@@ -321,6 +321,8 @@ public class BufferedNetworkAccess extends NetworkAccess {
         MaybeMultihash actualExisting = cas.existing;
         if (actualExisting.equals(u.left.currentHash))
             return Futures.of(true);
+        if (! actualExisting.isPresent()) // the writer has been removed, which leaves nothing to merge with
+            return Futures.errored(cas);
         SigningPrivateKeyAndPublicHash signer = writers.get(u.left.writer);
         // The merge only writes cbor into the buffer, which doesn't need a real transaction
         TransactionId bufferTid = tid.orElseGet(() -> new TransactionId(Long.toString(System.currentTimeMillis())));
