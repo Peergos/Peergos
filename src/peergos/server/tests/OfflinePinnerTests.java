@@ -6,6 +6,7 @@ import peergos.server.storage.*;
 import peergos.server.util.*;
 import peergos.shared.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.io.ipfs.*;
 import peergos.shared.storage.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
@@ -45,7 +46,11 @@ public class OfflinePinnerTests {
     }
 
     private static List<OfflinePinner.Group> groups(FileWrapper f, UserContext context) {
-        return OfflineCaps.collect(f, "/" + context.username, context).join().stream()
+        return groups(OfflineCaps.collect(f, "/" + context.username, context).join());
+    }
+
+    private static List<OfflinePinner.Group> groups(List<OfflineCaps> caps) {
+        return caps.stream()
                 .map(g -> new OfflinePinner.Group(PublicKeyHash.fromString(g.owner), PublicKeyHash.fromString(g.writer),
                         Arrays.stream(g.caps).map(ChunkMirrorCap::fromString).collect(Collectors.toList())))
                 .collect(Collectors.toList());
@@ -174,5 +179,60 @@ public class OfflinePinnerTests {
         Files.delete(pinned.get(0));
         startApp(dir).start(200);
         await(() -> pinned.stream().allMatch(OfflinePinnerTests::whole), "the empty blocks to be fetched again");
+    }
+
+    private static Set<Cid> fragments(FileWrapper f) {
+        return f.getPointer().fileAccess.toCbor().links().stream().map(h -> (Cid) h).collect(Collectors.toSet());
+    }
+
+    private static void overwrite(UserContext context, String name) {
+        byte[] data = new byte[10_000];
+        random.nextBytes(data);
+        context.getByPath(PathUtil.get(context.username, name)).join().get()
+                .overwriteFile(AsyncReader.build(data), data.length, context.network, crypto, x -> {}).join();
+    }
+
+    private static void awaitKept(OfflinePinner pinner, FileBlockCache kept, UserContext context, String what) throws Exception {
+        Set<Cid> read = fragments(context.getByPath(PathUtil.get(context.username, "read.bin")).join().get());
+        read.addAll(fragments(context.getUserRoot().join()));
+        Set<Cid> listed = fragments(context.getByPath(PathUtil.get(context.username, "listed.bin")).join().get());
+        Assert.assertFalse(read.isEmpty() || listed.isEmpty());
+        await(() -> synced(pinner) && read.stream().allMatch(kept::hasBlock), what + " to be kept");
+        Assert.assertTrue("a file the sign in only listed is not kept", listed.stream().noneMatch(kept::hasBlock));
+    }
+
+    /** As the file with the keys of our contacts is: every sign in reads it, and it is written again later */
+    @Test
+    public void keepsLaterVersionsOfWhatASignInRead() throws Exception {
+        UserContext context = ensureSignedUp(generateUsername(random), "password", network(), crypto);
+        upload(context, "read.bin");
+        upload(context, "listed.bin");
+        Path dir = Files.createTempDirectory("offline-pins");
+        FileBlockCache kept = new FileBlockCache(dir.resolve("blocks"), Long.MAX_VALUE, false);
+
+        OfflineCaps.startRecording();
+        UserContext signedIn = UserContext.signIn(context.username, "password", mfa -> null, network(), crypto).join();
+        signedIn.getUserRoot().join().getChildren(crypto.hasher, signedIn.network).join();
+        Serialize.readFully(signedIn.getByPath(PathUtil.get(context.username, "read.bin")).join().get(),
+                crypto, signedIn.network).join();
+        OfflineLogin login = OfflineCaps.stopRecording(signedIn);
+
+        OfflinePinner first = startApp(dir);
+        first.setLogin(PublicKeyHash.fromString(login.owner), groups(Arrays.asList(login.groups)),
+                Arrays.stream(login.fragments).map(Cid::decode).collect(Collectors.toSet()));
+        awaitKept(first, kept, context, "what the sign in read");
+
+        overwrite(context, "read.bin");
+        overwrite(context, "listed.bin");
+        for (int i = 0; i < 40; i++)
+            upload(context, "more" + i + ".bin");
+        Assert.assertFalse("the home folder lists enough to have fragments", fragments(context.getUserRoot().join()).isEmpty());
+        OfflinePinner second = startApp(dir);
+        awaitKept(second, kept, context, "a later version");
+
+        FileWrapper chosen = upload(context, "chosen.bin");
+        overwrite(context, "read.bin");
+        second.add(chosen.getPointer().capability.writer, chosen.getPointer().capability.getMapKey(), groups(chosen, context));
+        awaitKept(second, kept, context, "a version as recent as the user's choice of another file");
     }
 }
