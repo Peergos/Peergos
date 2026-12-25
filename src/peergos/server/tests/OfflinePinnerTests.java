@@ -8,12 +8,15 @@ import peergos.shared.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.storage.*;
+import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
 import peergos.shared.util.*;
 
+import java.net.*;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.function.*;
 import java.util.stream.*;
 
@@ -32,7 +35,11 @@ public class OfflinePinnerTests {
     }
 
     private static NetworkAccess network() {
-        return NetworkAccess.buildBuffered(service.storage, service.bats, service.coreNode, service.account,
+        return network(service.storage);
+    }
+
+    private static NetworkAccess network(ContentAddressedStorage storage) {
+        return NetworkAccess.buildBuffered(storage, service.bats, service.coreNode, service.account,
                 service.mutable, 0, service.social, service.controller, service.usage, service.serverMessages,
                 crypto.hasher, Arrays.asList("peergos"), false);
     }
@@ -234,5 +241,47 @@ public class OfflinePinnerTests {
         overwrite(context, "read.bin");
         second.add(chosen.getPointer().capability.writer, chosen.getPointer().capability.getMapKey(), groups(chosen, context));
         awaitKept(second, kept, context, "a version as recent as the user's choice of another file");
+    }
+
+    /** The pins are only refreshed every few minutes, so an app closed soon after a change has nothing else to go on */
+    @Test
+    public void signsInFromWhatWeWrote() throws Exception {
+        BlockCache cache = new FileBlockCache(Files.createTempDirectory("offline-lru"), 100_000_000L);
+        UserContext context = ensureSignedUp(generateUsername(random), "password",
+                network(new UnauthedCachingStorage(service.storage, cache, crypto.hasher)), crypto);
+        upload(context, "new.bin");
+
+        ContentAddressedStorage unreachable = new DelegatingStorage(service.storage) {
+            @Override
+            public ContentAddressedStorage directToOrigin() {
+                return this;
+            }
+
+            @Override
+            public CompletableFuture<Optional<byte[]>> getRaw(PublicKeyHash owner, Cid hash, Optional<BatWithId> bat) {
+                return Futures.errored(new ConnectException());
+            }
+
+            @Override
+            public CompletableFuture<List<byte[]>> getChampLookup(PublicKeyHash owner, Cid root, List<ChunkMirrorCap> caps, Optional<Cid> committedRoot) {
+                return Futures.errored(new ConnectException());
+            }
+
+            @Override
+            public CompletableFuture<List<FragmentWithHash>> downloadFragments(PublicKeyHash owner, List<Cid> hashes, List<BatWithId> bats,
+                                                                               Hasher h, ProgressConsumer<Long> monitor, double spaceIncreaseFactor) {
+                return Futures.errored(new ConnectException());
+            }
+        };
+        NetworkAccess offline = network(new UnauthedCachingStorage(unreachable, cache, crypto.hasher));
+        await(() -> {
+            try {
+                FileWrapper file = UserContext.signIn(context.username, "password", mfa -> null, offline, crypto).join()
+                        .getByPath(PathUtil.get(context.username, "new.bin")).join().get();
+                return Serialize.readFully(file, crypto, offline).join().length == file.getSize();
+            } catch (Exception e) {
+                return false;
+            }
+        }, "an offline sign in to read the new file");
     }
 }
