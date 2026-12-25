@@ -6,13 +6,17 @@ import peergos.server.storage.*;
 import peergos.server.util.*;
 import peergos.shared.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.io.ipfs.*;
 import peergos.shared.storage.*;
+import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
 import peergos.shared.util.*;
 
+import java.net.*;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.function.*;
 import java.util.stream.*;
 
@@ -31,7 +35,11 @@ public class OfflinePinnerTests {
     }
 
     private static NetworkAccess network() {
-        return NetworkAccess.buildBuffered(service.storage, service.bats, service.coreNode, service.account,
+        return network(service.storage);
+    }
+
+    private static NetworkAccess network(ContentAddressedStorage storage) {
+        return NetworkAccess.buildBuffered(storage, service.bats, service.coreNode, service.account,
                 service.mutable, 0, service.social, service.controller, service.usage, service.serverMessages,
                 crypto.hasher, Arrays.asList("peergos"), false);
     }
@@ -45,7 +53,11 @@ public class OfflinePinnerTests {
     }
 
     private static List<OfflinePinner.Group> groups(FileWrapper f, UserContext context) {
-        return OfflineCaps.collect(f, "/" + context.username, context).join().stream()
+        return groups(OfflineCaps.collect(f, "/" + context.username, context).join());
+    }
+
+    private static List<OfflinePinner.Group> groups(List<OfflineCaps> caps) {
+        return caps.stream()
                 .map(g -> new OfflinePinner.Group(PublicKeyHash.fromString(g.owner), PublicKeyHash.fromString(g.writer),
                         Arrays.stream(g.caps).map(ChunkMirrorCap::fromString).collect(Collectors.toList())))
                 .collect(Collectors.toList());
@@ -174,5 +186,102 @@ public class OfflinePinnerTests {
         Files.delete(pinned.get(0));
         startApp(dir).start(200);
         await(() -> pinned.stream().allMatch(OfflinePinnerTests::whole), "the empty blocks to be fetched again");
+    }
+
+    private static Set<Cid> fragments(FileWrapper f) {
+        return f.getPointer().fileAccess.toCbor().links().stream().map(h -> (Cid) h).collect(Collectors.toSet());
+    }
+
+    private static void overwrite(UserContext context, String name) {
+        byte[] data = new byte[10_000];
+        random.nextBytes(data);
+        context.getByPath(PathUtil.get(context.username, name)).join().get()
+                .overwriteFile(AsyncReader.build(data), data.length, context.network, crypto, x -> {}).join();
+    }
+
+    private static void awaitKept(OfflinePinner pinner, FileBlockCache kept, UserContext context, String what) throws Exception {
+        Set<Cid> read = fragments(context.getByPath(PathUtil.get(context.username, "read.bin")).join().get());
+        read.addAll(fragments(context.getUserRoot().join()));
+        Set<Cid> listed = fragments(context.getByPath(PathUtil.get(context.username, "listed.bin")).join().get());
+        Assert.assertFalse(read.isEmpty() || listed.isEmpty());
+        await(() -> synced(pinner) && read.stream().allMatch(kept::hasBlock), what + " to be kept");
+        Assert.assertTrue("a file the sign in only listed is not kept", listed.stream().noneMatch(kept::hasBlock));
+    }
+
+    /** As the file with the keys of our contacts is: every sign in reads it, and it is written again later */
+    @Test
+    public void keepsLaterVersionsOfWhatASignInRead() throws Exception {
+        UserContext context = ensureSignedUp(generateUsername(random), "password", network(), crypto);
+        upload(context, "read.bin");
+        upload(context, "listed.bin");
+        Path dir = Files.createTempDirectory("offline-pins");
+        FileBlockCache kept = new FileBlockCache(dir.resolve("blocks"), Long.MAX_VALUE, false);
+
+        OfflineCaps.startRecording();
+        UserContext signedIn = UserContext.signIn(context.username, "password", mfa -> null, network(), crypto).join();
+        signedIn.getUserRoot().join().getChildren(crypto.hasher, signedIn.network).join();
+        Serialize.readFully(signedIn.getByPath(PathUtil.get(context.username, "read.bin")).join().get(),
+                crypto, signedIn.network).join();
+        OfflineLogin login = OfflineCaps.stopRecording(signedIn);
+
+        OfflinePinner first = startApp(dir);
+        first.setLogin(PublicKeyHash.fromString(login.owner), groups(Arrays.asList(login.groups)),
+                Arrays.stream(login.fragments).map(Cid::decode).collect(Collectors.toSet()));
+        awaitKept(first, kept, context, "what the sign in read");
+
+        overwrite(context, "read.bin");
+        overwrite(context, "listed.bin");
+        for (int i = 0; i < 40; i++)
+            upload(context, "more" + i + ".bin");
+        Assert.assertFalse("the home folder lists enough to have fragments", fragments(context.getUserRoot().join()).isEmpty());
+        OfflinePinner second = startApp(dir);
+        awaitKept(second, kept, context, "a later version");
+
+        FileWrapper chosen = upload(context, "chosen.bin");
+        overwrite(context, "read.bin");
+        second.add(chosen.getPointer().capability.writer, chosen.getPointer().capability.getMapKey(), groups(chosen, context));
+        awaitKept(second, kept, context, "a version as recent as the user's choice of another file");
+    }
+
+    /** The pins are only refreshed every few minutes, so an app closed soon after a change has nothing else to go on */
+    @Test
+    public void signsInFromWhatWeWrote() throws Exception {
+        BlockCache cache = new FileBlockCache(Files.createTempDirectory("offline-lru"), 100_000_000L);
+        UserContext context = ensureSignedUp(generateUsername(random), "password",
+                network(new UnauthedCachingStorage(service.storage, cache, crypto.hasher)), crypto);
+        upload(context, "new.bin");
+
+        ContentAddressedStorage unreachable = new DelegatingStorage(service.storage) {
+            @Override
+            public ContentAddressedStorage directToOrigin() {
+                return this;
+            }
+
+            @Override
+            public CompletableFuture<Optional<byte[]>> getRaw(PublicKeyHash owner, Cid hash, Optional<BatWithId> bat) {
+                return Futures.errored(new ConnectException());
+            }
+
+            @Override
+            public CompletableFuture<List<byte[]>> getChampLookup(PublicKeyHash owner, Cid root, List<ChunkMirrorCap> caps, Optional<Cid> committedRoot) {
+                return Futures.errored(new ConnectException());
+            }
+
+            @Override
+            public CompletableFuture<List<FragmentWithHash>> downloadFragments(PublicKeyHash owner, List<Cid> hashes, List<BatWithId> bats,
+                                                                               Hasher h, ProgressConsumer<Long> monitor, double spaceIncreaseFactor) {
+                return Futures.errored(new ConnectException());
+            }
+        };
+        NetworkAccess offline = network(new UnauthedCachingStorage(unreachable, cache, crypto.hasher));
+        await(() -> {
+            try {
+                FileWrapper file = UserContext.signIn(context.username, "password", mfa -> null, offline, crypto).join()
+                        .getByPath(PathUtil.get(context.username, "new.bin")).join().get();
+                return Serialize.readFully(file, crypto, offline).join().length == file.getSize();
+            } catch (Exception e) {
+                return false;
+            }
+        }, "an offline sign in to read the new file");
     }
 }

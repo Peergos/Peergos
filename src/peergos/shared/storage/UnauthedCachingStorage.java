@@ -131,7 +131,7 @@ public class UnauthedCachingStorage extends DelegatingStorage {
                                 .thenApply(ropt -> ropt.map(WriterData::fromCbor).flatMap(wd ->  wd.tree))
                                 .thenCompose(champRoot -> target.getChampLookup(owner, (Cid) champRoot.get(), missing, Optional.empty())) :
                         target.getChampLookup(owner, root, missing, Optional.empty()))
-                .thenApply(blocks -> cacheBlocks(blocks, hasher))
+                .thenApply(blocks -> cacheBlocks(blocks, false, hasher))
                 .thenApply(remote -> {
                     Collection<byte[]> cached = cache.getCached();
                     ArrayList<byte[]> res = new ArrayList<>(cached.size() + remote.size());
@@ -151,12 +151,12 @@ public class UnauthedCachingStorage extends DelegatingStorage {
         return Futures.asyncExceptionally(
                 () -> target.getChampLookup(owner, root, caps, committedRoot, hasher),
                         t -> super.getChampLookup(owner, root, caps, committedRoot, hasher)
-        ).thenApply(blocks -> cacheBlocks(blocks, hasher));
+        ).thenApply(blocks -> cacheBlocks(blocks, false, hasher));
     }
 
-    private List<byte[]> cacheBlocks(List<byte[]> blocks, Hasher hasher) {
+    private List<byte[]> cacheBlocks(List<byte[]> blocks, boolean isRaw, Hasher hasher) {
         ForkJoinPool.commonPool().execute(() -> Futures.combineAll(blocks.stream()
-                        .map(b -> hasher.hash(b, false)
+                        .map(b -> hasher.hash(b, isRaw)
                                 .thenApply(c -> new Pair<>(c, new ByteArrayWrapper(b))))
                         .collect(Collectors.toList()))
                 .thenAccept(hashed -> hashed.stream().forEach(p -> cache.put(p.left, p.right.data))));
@@ -175,6 +175,18 @@ public class UnauthedCachingStorage extends DelegatingStorage {
                         byte[] block = blocks.get(i);
                         cache.put(res.get(i), block);
                     }
+                    return res;
+                });
+    }
+
+    @Override
+    public CompletableFuture<List<Cid>> bulkCommit(PublicKeyHash owner, BulkCommit commit) {
+        return target.bulkCommit(owner, commit)
+                .thenApply(res -> {
+                    commit.writers.forEach(w -> {
+                        cacheBlocks(w.cborBlocks, false, hasher);
+                        cacheBlocks(w.rawBlocks, true, hasher);
+                    });
                     return res;
                 });
     }
