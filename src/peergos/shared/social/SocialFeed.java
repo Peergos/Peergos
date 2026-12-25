@@ -74,8 +74,9 @@ public class SocialFeed {
                         .thenApply(f -> new Pair<>(PathUtil.get(post.author).resolve(dir).resolve(postFilename), f)))
                 .thenCompose(p -> context.network.synchronizer.applyComplexComputation(context.signer.publicKeyHash,
                                 dataDir.signingPair(),
-                                (v, c) -> addToFeed(v, c, Arrays.asList(new SharedItem(p.right.readOnlyPointer(),
-                                        context.username, context.username, p.left.toString()))))
+                                (v, c) -> stored(v).thenCompose(feed -> feed.addToFeed(v, c, Arrays.asList(new SharedItem(p.right.readOnlyPointer(),
+                                        context.username, context.username, p.left.toString())))))
+                        .thenApply(f -> replaceWith(f.right))
                         .thenApply(f -> p));
     }
 
@@ -243,9 +244,11 @@ public class SocialFeed {
     @JsMethod
     public synchronized CompletableFuture<SocialFeed> update() {
         PublicKeyHash owner = context.signer.publicKeyHash;
-        return network.synchronizer.applyComplexComputation(owner, dataDir.signingPair(),
+        // read what's committed first, as another device can have changed our files since this one last looked
+        return network.synchronizer.getValue(owner, dataDir.writer())
+                .thenCompose(committed -> network.synchronizer.applyComplexComputation(owner, dataDir.signingPair(),
                 (s, c) -> {
-                    return context.getFollowingNodes()
+                    return stored(s).thenCompose(feed -> context.getFollowingNodes()
                             .thenCompose(friends -> {
                                 List<CompletableFuture<Optional<Pair<FriendSourcedTrieNode,Snapshot>>>> pointers = friends.stream()
                                         .map(f -> Futures.orTimeout(() -> f.getLatestVersion(network), 2_000)
@@ -272,12 +275,12 @@ public class SocialFeed {
                                                     .thenApply(r -> v.mergeAndOverwriteWith(r.left)),
                                             (a, b) -> b))
                                     .thenCompose(v -> Futures.combineAllInOrder(fv.left.stream()
-                                                    .map(friend -> getFriendUpdate(friend, v, network))
+                                                    .map(friend -> feed.getFriendUpdate(friend, v, network))
                                                     .collect(Collectors.toList()))
-                                            .thenCompose(updates -> mergeUpdates(v, c, updates.stream()
+                                            .thenCompose(updates -> feed.mergeUpdates(v, c, updates.stream()
                                                     .flatMap(Optional::stream)
-                                                    .collect(Collectors.toList())))));
-                }).thenApply(p -> p.right);
+                                                    .collect(Collectors.toList()))))));
+                })).thenApply(p -> replaceWith(p.right));
     }
 
     private static class Update extends Triple<String, ProcessedCaps, CapsDiff> {
@@ -356,8 +359,7 @@ public class SocialFeed {
                 }
             }
             byte[] data = bout.toByteArray();
-            return Futures.asyncExceptionally(() -> appendToFeedAndCommitState(data, newItems.size(), v2.left, c),
-                    t -> ensureFeedUptodate().thenCompose(x -> appendToFeedAndCommitState(data, newItems.size(), v2.left, c)))
+            return appendToFeedAndCommitState(data, newItems.size(), v2.left, c)
                     .thenApply(s -> new Pair<>(s, this));
         });
     }
@@ -394,14 +396,23 @@ public class SocialFeed {
         }));
     }
 
-    private CompletableFuture<Boolean> ensureFeedUptodate() {
-        return getUpdatedState(dataDir).thenApply(p -> {
-            this.dataDir = p.left;
-            this.feedSizeBytes = p.right.feedSizeBytes;
-            this.feedSizeRecords = p.right.feedSizeRecords;
-            this.lastSeenIndex = p.right.lastSeenIndex;
-            return true;
-        });
+    /** The feed as stored, for an update to work on, as another device can have changed it since we read it. What we
+     *  hold is only replaced once the update is committed, so one that fails changes nothing.
+     *
+     * @param s the version the update calling this, which has the lock on our writer, starts from
+     */
+    private CompletableFuture<SocialFeed> stored(Snapshot s) {
+        return dataDir.getUpdated(s, network).thenCompose(dir -> load(dir, context));
+    }
+
+    private synchronized SocialFeed replaceWith(SocialFeed committed) {
+        this.dataDir = committed.dataDir;
+        this.stateFile = committed.stateFile;
+        this.feedSizeBytes = committed.feedSizeBytes;
+        this.feedSizeRecords = committed.feedSizeRecords;
+        this.lastSeenIndex = committed.lastSeenIndex;
+        this.currentCapBytesProcessed = committed.currentCapBytesProcessed;
+        return this;
     }
 
     public static CompletableFuture<SocialFeed> load(FileWrapper dataDir, UserContext context) {
@@ -413,17 +424,6 @@ public class SocialFeed {
                             .thenApply(arr -> FeedState.fromCbor(CborObject.fromByteArray(arr)))
                             .thenApply(s -> new SocialFeed(dataDir, fopt.get(), s, context));
                 });
-    }
-
-    private CompletableFuture<Pair<FileWrapper, FeedState>> getUpdatedState(FileWrapper dataDir) {
-        return dataDir.getUpdated(network)
-                .thenCompose(updatedDataDir -> updatedDataDir.getChild(FEED_STATE, context.crypto.hasher, context.network)
-                .thenCompose(fopt -> {
-                    if (fopt.isEmpty())
-                        throw new IllegalStateException("Social feed state file not present!");
-                    return Serialize.readFully(fopt.get(), context.crypto, context.network)
-                            .thenApply(arr -> new Pair<>(updatedDataDir, FeedState.fromCbor(CborObject.fromByteArray(arr))));
-                }));
     }
 
     public static CompletableFuture<SocialFeed> create(UserContext c) {
