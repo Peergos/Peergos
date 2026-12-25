@@ -3,6 +3,7 @@ package peergos.shared.user;
 import peergos.shared.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.social.*;
+import peergos.shared.storage.*;
 import peergos.shared.user.fs.*;
 import peergos.shared.util.*;
 
@@ -20,6 +21,9 @@ public class FriendSourcedTrieNode implements TrieNode {
     private final Crypto crypto;
     private final List<EntryPoint> groups;
     private GroupAdder groupAdder;
+    // What we last had no space to record new shares from. Until one of us changes something it would be refused again,
+    // at every lookup
+    private volatile Snapshot refused;
 
     public FriendSourcedTrieNode(IncomingCapCache cache,
                                  String ownerName,
@@ -103,7 +107,8 @@ public class FriendSourcedTrieNode implements TrieNode {
     }
 
     public CompletableFuture<IncomingCapCache.PendingUpdate> prepareUpdate(Snapshot s, NetworkAccess network) {
-        return cache.prepareFriendUpdate(ownerName, sharedDir, groups, s, network);
+        // a copy, as an update can add a group whilst this is still reading them
+        return cache.prepareFriendUpdate(ownerName, sharedDir, new ArrayList<>(groups), s, network);
     }
 
     public CompletableFuture<Pair<Snapshot, CapsDiff>> updateIncludingGroups(Snapshot s,
@@ -172,8 +177,19 @@ public class FriendSourcedTrieNode implements TrieNode {
                 cache.signingPair(), (v, c) -> getLatestVersion(network)
                         .thenCompose(s -> updateIncludingGroups(v.mergeAndOverwriteWith(s), c, network)
                                 .thenApply(p -> p.left.mergeAndOverwriteWith(s))));
-        return Futures.asyncExceptionally(update,
-                t -> Futures.asyncExceptionally(update, t2 -> getLatestVersion(network)));
+        // Only take the write lock if they have shared something new, otherwise this would wait for an upload in flight,
+        // and all our writes and other friends' files for this friend's server
+        Supplier<CompletableFuture<Snapshot>> updateIfNew = () -> network.synchronizer.readOnlyValue(cache.owner(),
+                cache.signingPair().publicKeyHash)
+                .thenCompose(ours -> getLatestVersion(network).thenApply(ours::mergeAndOverwriteWith))
+                .thenCompose(s -> s.equals(refused) ? Futures.of(s) : prepareUpdate(s, network)
+                        .thenCompose(u -> u.isEmpty() ? Futures.of(s) : Futures.asyncExceptionally(update, t -> {
+                            if (Exceptions.getRootCause(t) instanceof StorageQuotaExceededException)
+                                refused = s;
+                            return Futures.errored(t);
+                        })));
+        return Futures.asyncExceptionally(updateIfNew,
+                t -> Futures.asyncExceptionally(updateIfNew, t2 -> getLatestVersion(network)));
     }
 
     private static String canonicalise(String path) {

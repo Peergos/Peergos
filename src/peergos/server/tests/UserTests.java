@@ -564,6 +564,32 @@ public abstract class UserTests {
         Assert.assertEquals(data.length, context.getByPath(PathUtil.get(username, "uploading.bin")).join().get().getSize());
     }
 
+    /** Opening what a friend has shared must not wait for an in-flight upload either.
+     */
+    @Test
+    public void openFriendsFolderDuringUpload() throws Exception {
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(generateUsername(), "password", network, crypto);
+        UserContext friend = PeergosNetworkUtils.ensureSignedUp(generateUsername(), "password", network, crypto);
+        PeergosNetworkUtils.friendBetweenGroups(List.of(context), List.of(friend));
+        friend.getUserRoot().join().mkdir("photos", network, false, friend.mirrorBatId(), crypto).join();
+        Path shared = PathUtil.get(friend.username, "photos");
+        friend.shareReadAccessWith(shared, Set.of(context.username)).join();
+        Assert.assertTrue(context.getByPath(shared).join().isPresent());
+
+        byte[] data = randomData(2 * Chunk.LEGACY_SIZE);
+        BlockingReader blocking = new BlockingReader(AsyncReader.build(data), Chunk.LEGACY_SIZE);
+        CompletableFuture<FileWrapper> upload = context.getUserRoot().join()
+                .uploadOrReplaceFile("uploading.bin", blocking, data.length, context.network, context.crypto,
+                        () -> false, l -> {});
+        blocking.awaitBlocked();
+        Assert.assertFalse("upload is still in flight", upload.isDone());
+
+        Assert.assertTrue(context.getByPath(shared).get(60, TimeUnit.SECONDS).isPresent());
+
+        blocking.unblock();
+        upload.join();
+    }
+
     /** Browsing and then queueing a second upload whilst a first is in flight must not stall the first.
      */
     @Test
