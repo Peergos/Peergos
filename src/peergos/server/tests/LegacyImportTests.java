@@ -104,7 +104,7 @@ public class LegacyImportTests {
     }
 
     @Test
-    public void importIsPinnedAndHappensOnce() {
+    public void eachPinIsImportedOnce() {
         RoutingReplica replica = replica();
         Multihash provider = peerId();
         Map<String, List<UserPublicKeyLink>> chains = Map.of("alice", chain("alice", provider, identityKey()));
@@ -116,7 +116,83 @@ public class LegacyImportTests {
         LegacyImport.Result res = LegacyImport.run(state, pinned, chains, KEYS, replica, crypto).get();
         Assert.assertEquals(1, res.identities);
         Assert.assertTrue(LegacyImport.run(state, pinned, chains, KEYS, replica, crypto).isEmpty());
-        assertFails(() -> LegacyImport.run(other, LegacyImport.hash(other, crypto), chains, KEYS, replica, crypto));
+        Assert.assertEquals("a later pin with nothing new changes nothing", 0,
+                LegacyImport.run(other, LegacyImport.hash(other, crypto), chains, KEYS, replica, crypto).get().identities);
+    }
+
+    private static Cid pin(RoutingReplica replica, int n, Map<String, List<UserPublicKeyLink>> chains) {
+        byte[] state = raw(new LegacyState(Cid.buildCidV1(Cid.Codec.DagCbor, Multihash.Type.sha2_256, filled(n)), List.of()));
+        Cid hash = LegacyImport.hash(state, crypto);
+        LegacyImport.run(state, hash, chains, KEYS, replica, crypto);
+        return hash;
+    }
+
+    @Test
+    public void aLaterPinCarriesAnEd25519AccountsRotationToSlhdsa() {
+        RoutingReplica replica = replica();
+        Multihash home = peerId();
+        SigningKeyPair ed = key(), slh = identityKey(), next = identityKey();
+        pin(replica, 1, Map.of("carol", chain("carol", home, ed)));
+        Subject edSubject = Subject.identity(ContentAddressedStorage.hashKey(ed.publicSigningKey));
+        Assert.assertEquals(ed.publicSigningKey, replica.identity(edSubject).get().currentKey().get());
+        IdentityInception commit = IdentityInception.build(slh, List.of(home), next.publicSigningKey, crypto.hasher).join();
+        Assert.assertEquals("not before a pin includes the rotation", Outcome.Rejected, replica.add(edSubject, commit));
+
+        SigningKeyPair dave = identityKey();
+        pin(replica, 2, Map.of("carol", chain("carol", home, ed, slh), "dave", chain("dave", home, dave)));
+        Subject slhSubject = Subject.identity(ContentAddressedStorage.hashKey(slh.publicSigningKey));
+        Assert.assertEquals(slhSubject, replica.canonical(edSubject));
+        Assert.assertEquals(slh.publicSigningKey, replica.identity(edSubject).get().currentKey().get());
+        Assert.assertEquals(2, replica.identity(slhSubject).get().legacy.get().owners.size());
+        Assert.assertTrue("a late registration", replica.identity(Subject.identity(ContentAddressedStorage.hashKey(dave.publicSigningKey))).isPresent());
+        Assert.assertEquals(Outcome.Added, replica.add(slhSubject, commit));
+        Assert.assertEquals(slhSubject, replica.canonical(edSubject));
+
+        RoutingReplica restarted = new RoutingReplica(replica.store(), new RecordValidator(crypto.hasher, WORK, WORK), WORK, WORK);
+        Assert.assertEquals(slhSubject, restarted.canonical(edSubject));
+        Assert.assertTrue(restarted.identity(edSubject).get().inception().isPresent());
+    }
+
+    @Test
+    public void aLaterPinChangesNoChainItDoesntExtendAndNoLogThatHasBegun() {
+        RoutingReplica replica = replica();
+        Multihash home = peerId();
+        SigningKeyPair ed = key(), slh = identityKey(), other = identityKey(), next = identityKey();
+        SigningKeyPair franksFirst = key(), franksSecond = key();
+        pin(replica, 1, Map.of("erin", chain("erin", home, ed, slh), "frank", chain("frank", home, franksFirst, franksSecond)));
+        Subject erin = Subject.identity(ContentAddressedStorage.hashKey(slh.publicSigningKey));
+        Assert.assertEquals(Outcome.Added, replica.add(erin,
+                IdentityInception.build(slh, List.of(home), next.publicSigningKey, crypto.hasher).join()));
+
+        SigningKeyPair franksKey = identityKey();
+        Map<String, List<UserPublicKeyLink>> rewritten = Map.of(
+                "erin", chain("erin", home, ed, slh, other),
+                "frank", chain("frank", home, franksFirst, franksKey));
+        pin(replica, 2, rewritten);
+        Assert.assertEquals("a log that has begun decides from then on", slh.publicSigningKey,
+                replica.identity(erin).get().currentKey().get());
+        Assert.assertTrue("a chain that doesn't extend the pinned one isn't taken",
+                replica.identity(Subject.identity(ContentAddressedStorage.hashKey(franksKey.publicSigningKey))).isEmpty());
+        Assert.assertEquals(franksSecond.publicSigningKey, replica.identity(Subject.identity(
+                ContentAddressedStorage.hashKey(franksFirst.publicSigningKey))).get().currentKey().get());
+    }
+
+    @Test
+    public void anAccountThatCommittedBeforeThePinIncludedItsRotationKeepsItsLog() {
+        RoutingReplica replica = replica();
+        Multihash home = peerId();
+        SigningKeyPair ed = key(), slh = identityKey(), next = identityKey();
+        pin(replica, 1, Map.of("gina", chain("gina", home, ed)));
+        Subject slhSubject = Subject.identity(ContentAddressedStorage.hashKey(slh.publicSigningKey));
+        Assert.assertEquals(Outcome.Added, replica.add(slhSubject,
+                IdentityInception.build(slh, List.of(home), next.publicSigningKey, crypto.hasher).join()));
+
+        pin(replica, 2, Map.of("gina", chain("gina", home, ed, slh)));
+        Subject edSubject = Subject.identity(ContentAddressedStorage.hashKey(ed.publicSigningKey));
+        Assert.assertEquals(slhSubject, replica.canonical(edSubject));
+        IdentityLog log = replica.identity(edSubject).get();
+        Assert.assertTrue(log.inception().isPresent());
+        Assert.assertEquals(slh.publicSigningKey, log.currentKey().get());
     }
 
     @Test
@@ -159,6 +235,21 @@ public class LegacyImportTests {
         replica.add(freshSubject, unproven.withAdmission(noWork));
         Assert.assertFalse("a new identity still needs proof of work", replica.isProven(freshSubject, false));
         routing.stop();
+    }
+
+    @Test
+    public void aLaterPinExtendsAServersRotations() {
+        RoutingReplica replica = replica();
+        Multihash a = peerId(), b = peerId(), c = peerId();
+        byte[] first = raw(new LegacyState(PKI_ROOT, List.of(new LegacyState.ServerRotation(a, b, Optional.empty()))));
+        LegacyImport.run(first, LegacyImport.hash(first, crypto), Map.of(), KEYS, replica, crypto);
+        Assert.assertEquals(List.of(a, b), replica.server(Subject.server(a)).get().legacy.get().peerIds);
+
+        byte[] later = raw(new LegacyState(Cid.buildCidV1(Cid.Codec.DagCbor, Multihash.Type.sha2_256, filled(2)), List.of(
+                new LegacyState.ServerRotation(a, b, Optional.empty()), new LegacyState.ServerRotation(b, c, Optional.empty()))));
+        LegacyImport.run(later, LegacyImport.hash(later, crypto), Map.of(), KEYS, replica, crypto);
+        Assert.assertEquals(List.of(a, b, c), replica.server(Subject.server(a)).get().legacy.get().peerIds);
+        Assert.assertEquals(Subject.server(a), replica.canonical(Subject.server(c)));
     }
 
     @Test

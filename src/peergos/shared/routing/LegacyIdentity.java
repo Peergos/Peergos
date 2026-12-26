@@ -36,6 +36,20 @@ public final class LegacyIdentity implements Cborable {
     }
 
     @Override
+    public boolean equals(Object o) {
+        if (! (o instanceof LegacyIdentity))
+            return false;
+        LegacyIdentity other = (LegacyIdentity) o;
+        return username.equals(other.username) && owners.equals(other.owners) && currentKey.equals(other.currentKey)
+                && providers.equals(other.providers);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(username, owners, currentKey, providers);
+    }
+
+    @Override
     public CborObject toCbor() {
         Map<String, Cborable> m = new TreeMap<>();
         m.put("u", new CborObject.CborString(username));

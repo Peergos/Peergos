@@ -45,8 +45,11 @@ public class JdbcRoutingStore {
     private static final String PENDING = "SELECT kind, subject FROM routingpending;";
     private static final String GET_NEXT_KEY = "SELECT private FROM routingnextkeys WHERE peerid = ?;";
     private static final String GET_LEGACY = "SELECT legacy FROM routinglegacy WHERE kind = ? AND subject = ?;";
-    private static final String PUT_LEGACY = "INSERT INTO routinglegacy (kind, subject, legacy) VALUES (?, ?, ?) ON CONFLICT DO NOTHING;";
-    private static final String PUT_ALIAS = "INSERT INTO routingaliases (kind, alias, subject) VALUES (?, ?, ?) ON CONFLICT DO NOTHING;";
+    private static final String PUT_LEGACY = "INSERT INTO routinglegacy (kind, subject, legacy) VALUES (?, ?, ?) " +
+            "ON CONFLICT (kind, subject) DO UPDATE SET legacy = excluded.legacy;";
+    private static final String DELETE_LEGACY = "DELETE FROM routinglegacy WHERE kind = ? AND subject = ?;";
+    private static final String PUT_ALIAS = "INSERT INTO routingaliases (kind, alias, subject) VALUES (?, ?, ?) " +
+            "ON CONFLICT (kind, alias) DO UPDATE SET subject = excluded.subject;";
     private static final String GET_ALIAS = "SELECT subject FROM routingaliases WHERE kind = ? AND alias = ?;";
     private static final String REMOVE_PEERS = "DELETE FROM routingpeers WHERE subject = ?;";
     private static final String PUT_PEER = "INSERT INTO routingpeers (peer, subject, keyed) VALUES (?, ?, ?) " +
@@ -558,11 +561,35 @@ public class JdbcRoutingStore {
 
     /** Stores legacy bases and their aliases, all in one transaction. */
     public void putLegacy(List<Legacy> entries) {
+        putLegacy(entries, List.of(), List.of(), Optional.empty());
+    }
+
+    /** Stores legacy bases, replacing any under the same subject, removes others, points aliases at subjects, and
+     *  records which pin this is, all in one transaction.
+     *
+     * @param aliasesOnly subjects that keep their own logs, with keys that now resolve to them
+     */
+    public void putLegacy(List<Legacy> entries, List<Subject> removed, List<Legacy> aliasesOnly, Optional<byte[]> pin) {
         try (Connection c = getConnection();
              PreparedStatement legacy = c.prepareStatement(PUT_LEGACY);
-             PreparedStatement alias = c.prepareStatement(PUT_ALIAS)) {
+             PreparedStatement delete = c.prepareStatement(DELETE_LEGACY);
+             PreparedStatement alias = c.prepareStatement(PUT_ALIAS);
+             PreparedStatement meta = c.prepareStatement(SET_META)) {
             c.setAutoCommit(false);
             try {
+                for (Subject r : removed) {
+                    delete.setInt(1, r.kind);
+                    delete.setBytes(2, r.idBytes());
+                    delete.addBatch();
+                }
+                delete.executeBatch();
+                for (Legacy e : aliasesOnly)
+                    for (Multihash a : e.aliases) {
+                        alias.setInt(1, e.subject.kind);
+                        alias.setBytes(2, new Subject(e.subject.kind, a).idBytes());
+                        alias.setBytes(3, e.subject.idBytes());
+                        alias.addBatch();
+                    }
                 for (Legacy e : entries) {
                     legacy.setInt(1, e.subject.kind);
                     legacy.setBytes(2, e.subject.idBytes());
@@ -577,6 +604,11 @@ public class JdbcRoutingStore {
                 }
                 legacy.executeBatch();
                 alias.executeBatch();
+                if (pin.isPresent()) {
+                    meta.setString(1, LegacyImport.META_KEY);
+                    meta.setBytes(2, pin.get());
+                    meta.executeUpdate();
+                }
                 c.commit();
             } catch (SQLException e) {
                 c.rollback();

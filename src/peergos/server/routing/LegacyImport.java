@@ -18,9 +18,15 @@ import java.util.*;
 import java.util.logging.*;
 import java.util.stream.*;
 
-/** Imports the PKI's final state as legacy bases, once (remove-pki §4.1). Legacy records are valid only inside
- *  the pinned state, so they are never gossiped: every node imports the same state, and anything else claiming to
- *  be legacy is not.
+/** Imports a pin of the PKI's state as legacy bases (remove-pki §4.1). Legacy records are valid only inside a
+ *  pinned state, so they are never gossiped: every node imports the same states, and anything else claiming to be
+ *  legacy is not.
+ *
+ *  Pins roll: each release may ship a later one, which only extends the last. It adds identities and servers the
+ *  PKI registered since, and carries a chain the PKI extended, as when an account still on Ed25519 rotated to
+ *  SLH-DSA at login. A chain it doesn't extend, and any identity or server whose log has begun, is left as it was.
+ *  Chains are found by their first owner, so a pin naming a username under an unrelated first key, which the PKI
+ *  never writes, would add it as a new identity: a pin is trusted as the PKI is.
  */
 public class LegacyImport {
     private static final Logger LOG = Logging.LOG();
@@ -57,7 +63,7 @@ public class LegacyImport {
         return chains;
     }
 
-    /** Imports the state if it is the pinned one and has not been imported already. */
+    /** Imports the state if it is the pinned one and is not the pin imported last. */
     public static Optional<Result> run(byte[] rawState,
                                        Cid pinned,
                                        Map<String, List<UserPublicKeyLink>> chains,
@@ -67,14 +73,13 @@ public class LegacyImport {
         JdbcRoutingStore store = replica.store();
         if (store.getMeta(META_KEY).map(v -> Arrays.equals(v, pinned.toBytes())).orElse(false))
             return Optional.empty();
-        if (store.getMeta(META_KEY).isPresent())
-            throw new IllegalStateException("A different legacy state was imported already");
         if (! hash(rawState, crypto).equals(pinned))
             throw new IllegalStateException("Legacy state does not match the pinned hash " + pinned);
         LegacyState state = LegacyState.fromCbor(CborObject.fromByteArray(rawState));
 
-        List<JdbcRoutingStore.Legacy> entries = new ArrayList<>();
-        int invalid = 0;
+        List<JdbcRoutingStore.Legacy> entries = new ArrayList<>(), aliasesOnly = new ArrayList<>();
+        List<Subject> removed = new ArrayList<>();
+        int invalid = 0, kept = 0;
         for (String username : chains.keySet().stream().sorted().collect(Collectors.toList())) {
             Optional<LegacyIdentity> identity = validate(username, chains.get(username), keys);
             if (identity.isEmpty()) {
@@ -82,19 +87,53 @@ public class LegacyImport {
                 continue;
             }
             LegacyIdentity id = identity.get();
-            entries.add(new JdbcRoutingStore.Legacy(Subject.identity(id.identity()), id, new ArrayList<>(id.owners)));
+            Subject held = replica.canonical(Subject.identity(id.owners.get(0)));
+            SubjectLog log = replica.log(held);
+            if (log.exists()) {
+                Optional<LegacyIdentity> before = ((IdentityLog) log).legacy;
+                if (log.inception().isPresent() || before.get().equals(id)) {
+                    kept++;
+                    continue;
+                }
+                if (! extends_(id.owners, before.get().owners)) {
+                    LOG.warning("A later pin doesn't extend the chain of " + username + ", so it is kept as it was");
+                    kept++;
+                    continue;
+                }
+            }
+            Subject named = Subject.identity(id.identity());
+            if (! named.equals(held) && log.exists())
+                removed.add(held);
+            // one that committed as a new identity before the pin included its rotation keeps its log
+            if (! named.equals(held) && replica.log(named).inception().isPresent())
+                aliasesOnly.add(new JdbcRoutingStore.Legacy(named, null, new ArrayList<>(id.owners)));
+            else
+                entries.add(new JdbcRoutingStore.Legacy(named, id, new ArrayList<>(id.owners)));
         }
-        int identities = entries.size();
+        int identities = entries.size() + aliasesOnly.size();
         for (LegacyServer server : servers(state, crypto)) {
-            entries.add(new JdbcRoutingStore.Legacy(Subject.server(server.first()), server, server.peerIds));
+            Subject first = Subject.server(server.first());
+            SubjectLog log = replica.log(first);
+            if (log.exists()) {
+                Optional<LegacyServer> before = ((ServerLog) log).legacy;
+                if (log.inception().isPresent() || before.isEmpty() || before.get().peerIds.equals(server.peerIds)
+                        || ! extends_(server.peerIds, before.get().peerIds)) {
+                    kept++;
+                    continue;
+                }
+            }
+            entries.add(new JdbcRoutingStore.Legacy(first, server, server.peerIds));
         }
-        store.putLegacy(entries);
-        store.setMeta(META_KEY, pinned.toBytes());
+        store.putLegacy(entries, removed, aliasesOnly, Optional.of(pinned.toBytes()));
         replica.clearCache();
-        Result res = new Result(identities, entries.size() - identities, invalid);
-        LOG.info("Imported legacy state " + pinned + ": " + res.identities + " identities, " + res.servers +
-                " server rotations, " + res.invalid + " invalid chains skipped");
+        Result res = new Result(identities, entries.size() + aliasesOnly.size() - identities, invalid);
+        LOG.info("Imported legacy state " + pinned + ": " + res.identities + " identities and " + res.servers +
+                " server rotations new or extended, " + kept + " kept as they were, " + res.invalid + " invalid chains skipped");
         return Optional.of(res);
+    }
+
+    private static <T> boolean extends_(List<T> later, List<T> earlier) {
+        return later.size() >= earlier.size() && later.subList(0, earlier.size()).equals(earlier);
     }
 
     /** The PKI's own rules for a chain: each claim signed by its owner for this username, each owner signing

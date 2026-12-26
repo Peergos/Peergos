@@ -211,8 +211,6 @@ public class RoutingService {
         try {
             byte[] raw = Files.readAllBytes(Paths.get(path.get()));
             Cid pinned = Cid.decode(hash.get());
-            if (replica.store().getMeta(LegacyImport.META_KEY).isPresent())
-                return;
             LegacyState state = LegacyState.fromCbor(peergos.shared.cbor.CborObject.fromByteArray(raw));
             PublicKeyHash pkiOwner = PublicKeyHash.fromString(a.getArg("peergos.identity.hash"));
             Multihash pki = Builder.getPkiServerId(a).bareMultihash();
