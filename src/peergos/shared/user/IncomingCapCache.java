@@ -43,7 +43,7 @@ public class IncomingCapCache {
         this.worldRoot = worldRoot;
         this.crypto = crypto;
         this.hasher = crypto.hasher;
-        this.pointerCache = new HashMap<>();
+        this.pointerCache = new ConcurrentHashMap<>();
     }
 
     public static CompletableFuture<IncomingCapCache> build(FileWrapper cacheRoot, Optional<BatId> mirrorBatId, Crypto crypto, NetworkAccess network) {
@@ -193,19 +193,26 @@ public class IncomingCapCache {
         }
     }
 
+    /** Our mirror in the given version, or as last committed if it doesn't include ours, e.g. it's from a folder of
+     *  theirs with its own writer. The world root we hold can be older, or from an update that failed.
+     */
+    private CompletableFuture<FileWrapper> getWorld(Snapshot version, NetworkAccess network) {
+        return version.asReadOnly().withWriter(owner(), worldRoot.writer(), network)
+                .thenCompose(s -> worldRoot.getUpdated(s, network).thenApply(world -> world.withVersion(s)));
+    }
+
     public CompletableFuture<Optional<FileWrapper>> getByPath(Path file,
                                                               Snapshot version,
                                                               Hasher hasher,
                                                               NetworkAccess network) {
         String finalPath = TrieNode.canonicalise(file.toString());
         List<String> elements = Arrays.asList(finalPath.split("/"));
-        Snapshot union = worldRoot.version.mergeAndOverwriteWith(version);
-        return worldRoot.getDescendentByPath(elements.get(0), union, hasher, network)
+        return getWorld(version, network).thenCompose(world -> world.getDescendentByPath(elements.get(0), hasher, network)
                 .thenCompose(dirOpt -> {
                     if (dirOpt.isEmpty())
                         return Futures.of(Optional.empty());
-                    return getByPath(dirOpt.get(), elements, 1, union, network);
-                });
+                    return getByPath(dirOpt.get(), elements, 1, world.version, network);
+                }));
     }
 
     private static String pathSuffix(List<String> path, int from) {
@@ -323,13 +330,12 @@ public class IncomingCapCache {
                                                            NetworkAccess network) {
         String finalPath = TrieNode.canonicalise(dir.toString());
         List<String> elements = Arrays.asList(finalPath.split("/"));
-        Snapshot union = worldRoot.version.mergeAndOverwriteWith(version);
-        return worldRoot.getDescendentByPath(elements.get(0), union, hasher, network)
+        return getWorld(version, network).thenCompose(world -> world.getDescendentByPath(elements.get(0), hasher, network)
                 .thenCompose(dirOpt -> {
                     if (dirOpt.isEmpty())
                         return Futures.of(Collections.emptySet());
-                    return getChildren(dirOpt.get(), elements, 1, union, hasher, network);
-                });
+                    return getChildren(dirOpt.get(), elements, 1, world.version, hasher, network);
+                }));
     }
 
     private CompletableFuture<Set<FileWrapper>> getChildren(FileWrapper mirrorDir,
@@ -388,21 +394,22 @@ public class IncomingCapCache {
      */
     public static class PendingUpdate {
         private final String friend;
-        private final PublicKeyHash writer;
-        private final MaybeMultihash latestRoot;
         private final Optional<ProcessedCaps> current;
         private final CapsDiff diff;
 
-        private PendingUpdate(String friend, PublicKeyHash writer, MaybeMultihash latestRoot, Optional<ProcessedCaps> current, CapsDiff diff) {
+        private PendingUpdate(String friend, Optional<ProcessedCaps> current, CapsDiff diff) {
             this.friend = friend;
-            this.writer = writer;
-            this.latestRoot = latestRoot;
             this.current = current;
             this.diff = diff;
         }
 
         private static PendingUpdate none(CapsDiff diff) {
-            return new PendingUpdate(null, null, null, Optional.empty(), diff);
+            return new PendingUpdate(null, Optional.empty(), diff);
+        }
+
+        /** Nothing to write */
+        public boolean isEmpty() {
+            return current.isEmpty();
         }
     }
 
@@ -412,15 +419,15 @@ public class IncomingCapCache {
                                                                             Snapshot s,
                                                                             Committer c,
                                                                             NetworkAccess network) {
-        return prepareFriendUpdate(friend, sharedDir, groups, s, network)
+        return findFriendUpdate(friend, sharedDir, groups, s, network)
                 .thenCompose(u -> applyFriendUpdate(u, s, c, network));
     }
 
-    public synchronized CompletableFuture<PendingUpdate> prepareFriendUpdate(String friend,
-                                                                             EntryPoint sharedDir,
-                                                                             List<EntryPoint> groups,
-                                                                             Snapshot s,
-                                                                             NetworkAccess network) {
+    public CompletableFuture<PendingUpdate> prepareFriendUpdate(String friend,
+                                                                EntryPoint sharedDir,
+                                                                List<EntryPoint> groups,
+                                                                Snapshot s,
+                                                                NetworkAccess network) {
         // if the friend's mutable pointer hasn't changed since our last update we can short circuit early
         PublicKeyHash writer = sharedDir.pointer.writer;
         if (! s.contains(writer))
@@ -430,6 +437,20 @@ public class IncomingCapCache {
         if (cached != null && latestRoot.equals(cached.left) && cached.right.groupDiffs.size() == groups.size())
             return Futures.of(PendingUpdate.none(cached.right));
 
+        return findFriendUpdate(friend, sharedDir, groups, s, network)
+                .thenApply(u -> {
+                    // Not when it's written, as that isn't committed yet and could still fail
+                    if (u.isEmpty())
+                        pointerCache.put(writer, new Pair<>(latestRoot, u.diff.flatten()));
+                    return u;
+                });
+    }
+
+    private CompletableFuture<PendingUpdate> findFriendUpdate(String friend,
+                                                              EntryPoint sharedDir,
+                                                              List<EntryPoint> groups,
+                                                              Snapshot s,
+                                                              NetworkAccess network) {
         return cacheRoot.getUpdated(s, network)
                 .thenCompose(root -> root.getDescendentByPath(friend + FRIEND_STATE_SUFFIX, s, hasher, network)
                         .thenCompose(stateOpt -> {
@@ -440,26 +461,20 @@ public class IncomingCapCache {
                                             Optional.of(stateOpt.get().getFileProperties().modified)));
                         }))
                 .thenCompose(state -> getCapsFrom(friend, sharedDir, groups, state.left, state.right, s, network)
-                        .thenApply(diff -> new PendingUpdate(friend, writer, latestRoot, Optional.of(state.left), diff)));
+                        .thenApply(diff -> diff.isEmpty() ?
+                                PendingUpdate.none(diff) :
+                                new PendingUpdate(friend, Optional.of(state.left), diff)));
     }
 
     public CompletableFuture<Pair<Snapshot, CapsDiff>> applyFriendUpdate(PendingUpdate u,
                                                                          Snapshot s,
                                                                          Committer c,
                                                                          NetworkAccess network) {
-        if (u.current.isEmpty())
+        if (u.isEmpty())
             return Futures.of(new Pair<>(s, u.diff));
         return addNewCapsToMirror(u.friend, u.current.get(), u.diff, s, c, network)
                 .thenCompose(p -> getAndUpdateWorldRoot(p.left, network)
-                        .thenApply(y -> p))
-                .thenApply(res -> {
-                    cacheProcessed(u.writer, u.latestRoot, res.right.flatten());
-                    return res;
-                });
-    }
-
-    private synchronized void cacheProcessed(PublicKeyHash writer, MaybeMultihash root, CapsDiff processed) {
-        pointerCache.put(writer, new Pair<>(root, processed));
+                        .thenApply(y -> p));
     }
 
     public CompletableFuture<CapsDiff> getCapsFrom(String friend,

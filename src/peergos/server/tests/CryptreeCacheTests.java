@@ -15,6 +15,7 @@ import peergos.shared.util.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
+import java.util.stream.*;
 
 public class CryptreeCacheTests {
 
@@ -58,5 +59,43 @@ public class CryptreeCacheTests {
             commits.join();
         }
         Assert.assertTrue("Some lookups were answered by the cache", fromCache > 0);
+    }
+
+    private static List<Pair<Multihash, ByteArrayWrapper>> cacheNodes(CryptreeCache cache, int nRoots, int nodesPerRoot) {
+        List<Pair<Multihash, ByteArrayWrapper>> nodes = new ArrayList<>();
+        List<Cid> roots = Stream.generate(CryptreeCacheTests::hash).limit(nRoots).collect(Collectors.toList());
+        for (int i = 0; i < nodesPerRoot; i++) {
+            for (Cid root : roots) {
+                Pair<Multihash, ByteArrayWrapper> node = new Pair<>(root, new ByteArrayWrapper(crypto.random.randomBytes(32)));
+                cache.putAbsent(node);
+                nodes.add(node);
+            }
+        }
+        return nodes;
+    }
+
+    private static long cached(CryptreeCache cache, List<Pair<Multihash, ByteArrayWrapper>> nodes) {
+        SymmetricKey key = SymmetricKey.random();
+        return nodes.stream().filter(n -> cache.get(n, key) != null).count();
+    }
+
+    /** Each friend's home and each writable share has a root of its own, and a view can go through many of them. */
+    @Test
+    public void aFewNodesOfManyRoots() {
+        CryptreeCache cache = new CryptreeCache();
+        List<Pair<Multihash, ByteArrayWrapper>> nodes = cacheNodes(cache, 100, 10);
+        Assert.assertEquals(nodes.size(), cached(cache, nodes));
+    }
+
+    /** Every commit from elsewhere gives a new root to read again, and the nodes of the old ones must not pile up. */
+    @Test
+    public void manyNodesOfManyRoots() {
+        CryptreeCache cache = new CryptreeCache();
+        List<Pair<Multihash, ByteArrayWrapper>> nodes = cacheNodes(cache, 1_000, 1);
+        nodes.addAll(cacheNodes(cache, 20, 500));
+        long kept = cached(cache, nodes);
+        Assert.assertTrue("Nodes kept: " + kept, kept <= 3_000);
+        List<Pair<Multihash, ByteArrayWrapper>> latest = nodes.subList(nodes.size() - 1_000, nodes.size());
+        Assert.assertEquals(latest.size(), cached(cache, latest));
     }
 }

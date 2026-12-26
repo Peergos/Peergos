@@ -19,7 +19,8 @@ import java.util.*;
  */
 public class CryptreeCache {
 
-    private static final int MAX_ROOTS = 4;
+    // Over all the roots, as a view can go through many, like one for each friend, with a few nodes from each
+    private static final int MAX_NODES = 3_000;
 
     private static final class Entry {
         final Optional<ByteArrayWrapper> parsedWith;
@@ -36,7 +37,7 @@ public class CryptreeCache {
     }
 
     private final int cacheSize;
-    private final LRUCache<Multihash, LRUCache<ByteArrayWrapper, Entry>> byRoot;
+    private final Map<Multihash, LRUCache<ByteArrayWrapper, Entry>> byRoot = new LinkedHashMap<>(16, 0.75f, true); // least recently used first
 
     public CryptreeCache() {
         this(1_000);
@@ -44,7 +45,6 @@ public class CryptreeCache {
 
     public CryptreeCache(int cacheSize) {
         this.cacheSize = cacheSize;
-        this.byRoot = new LRUCache<>(MAX_ROOTS);
     }
 
     private Entry entry(Pair<Multihash, ByteArrayWrapper> cacheKey, SymmetricKey key) {
@@ -82,11 +82,15 @@ public class CryptreeCache {
     }
 
     private LRUCache<ByteArrayWrapper, Entry> forRoot(Multihash root) {
-        LRUCache<ByteArrayWrapper, Entry> existing = byRoot.get(root);
-        if (existing != null)
-            return existing;
-        LRUCache<ByteArrayWrapper, Entry> fresh = new LRUCache<>(cacheSize);
-        byRoot.put(root, fresh);
-        return fresh;
+        LRUCache<ByteArrayWrapper, Entry> forRoot = byRoot.computeIfAbsent(root, r -> new LRUCache<>(cacheSize));
+        if (byRoot.values().stream().mapToInt(Map::size).sum() >= MAX_NODES) {
+            // drop a node of the root unused for longest
+            Iterator<LRUCache<ByteArrayWrapper, Entry>> roots = byRoot.values().iterator();
+            LRUCache<ByteArrayWrapper, Entry> oldest = roots.next();
+            oldest.remove(oldest.keySet().iterator().next());
+            if (oldest.isEmpty())
+                roots.remove();
+        }
+        return forRoot;
     }
 }
