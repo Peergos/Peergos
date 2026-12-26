@@ -6,6 +6,7 @@ import peergos.server.*;
 import peergos.server.routing.*;
 import peergos.server.sql.*;
 import peergos.shared.*;
+import peergos.shared.cbor.*;
 import peergos.shared.crypto.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.routing.*;
@@ -53,7 +54,7 @@ public class HttpRoutingTests {
                 conn.getOutputStream().write(payload);
                 if (conn.getResponseCode() != 200)
                     throw new IOException("HTTP " + conn.getResponseCode());
-                return CompletableFuture.completedFuture(Serialize.readFully(conn.getInputStream(), 10 * 1024 * 1024));
+                return CompletableFuture.completedFuture(Serialize.readFully(conn.getInputStream(), HttpRoutingPeer.MAX_RESPONSE));
             } catch (IOException e) {
                 return CompletableFuture.failedFuture(e);
             }
@@ -144,6 +145,67 @@ public class HttpRoutingTests {
 
         Assert.assertEquals(Outcome.Duplicate, a.peer(b).offer(xs, List.of(x)).join());
         Assert.assertEquals(1, a.peer(b).records(Subject.identity(late.identityHash())).join().size());
+    }
+
+    /** nabu's proxy refuses a body over its limit with a 502, so a full page, or batch, of SLH-DSA identities must
+     *  fit under it, and reading every page must still bring the whole log.
+     */
+    @Test
+    public void fullPagesAndBatchesFitThroughNabusProxy() throws Exception {
+        Node a = new Node(), b = new Node();
+        SigningKeyPair serverKey = key();
+        ServerInception x = ServerInception.build(serverKey, key().publicSigningKey, crypto.hasher).join().withProof(GOOD_PROOF);
+        a.replica.add(Subject.server(x.peerId()), x);
+        Multihash elsewhere = ServerKeys.peerId(key().publicSigningKey);
+        int n = 600;
+        Map<Subject, List<SignedRecord>> made = new ConcurrentHashMap<>();
+        java.util.stream.IntStream.range(0, n).parallel().forEach(i -> {
+            SigningKeyPair id = identityKey();
+            IdentityInception inc = IdentityInception.build(id, List.of(x.peerId()), identityKey().publicSigningKey, crypto.hasher).join()
+                    .withAdmission(Admission.build(id.publicSigningKey, GOOD_PROOF, serverKey.secretSigningKey).join());
+            List<SignedRecord> records = new ArrayList<>(List.of(inc));
+            if (i % 2 == 0)
+                records.add(IdentityMove.build(id, List.of(elsewhere), 1).join());
+            made.put(Subject.identity(inc.identityHash()), records);
+        });
+        a.replica.takeAll(made);
+        Assert.assertEquals(n, a.replica.store().count(Subject.IDENTITY));
+
+        io.libp2p.core.PeerId caller = io.libp2p.core.PeerId.fromBase58(x.peerId().bareMultihash().toBase58());
+        int port = ports.get(a.id);
+        Map<String, Cborable> page = new TreeMap<>();
+        page.put("k", new CborObject.CborLong(Subject.IDENTITY));
+        page.put("a", Reconciliation.Cursor.START);
+        page.put("l", new CborObject.CborLong(RoutingNode.PAGE));
+        Assert.assertEquals(200, throughNabu(port, caller, "page", CborObject.CborMap.build(page).serialize()));
+        Map<String, Cborable> batch = new TreeMap<>();
+        batch.put("s", new CborObject.CborList(new ArrayList<>(made.keySet()).subList(0, RoutingNode.FETCH_BATCH)));
+        Assert.assertEquals(200, throughNabu(port, caller, "records-of", CborObject.CborMap.build(batch).serialize()));
+
+        Reconciliation.Cursor after = Reconciliation.Cursor.START;
+        Set<Subject> seen = new HashSet<>();
+        while (true) {
+            RoutingPeer.Page p = b.peer(a).page(Subject.IDENTITY, after, RoutingNode.PAGE).join();
+            seen.addAll(p.records.keySet());
+            if (p.next.isEmpty())
+                break;
+            after = p.next.get();
+        }
+        Assert.assertEquals(made.keySet(), seen);
+    }
+
+    private static int throughNabu(int port, io.libp2p.core.PeerId caller, String method, byte[] body) throws Exception {
+        io.netty.handler.codec.http.DefaultFullHttpRequest req = new io.netty.handler.codec.http.DefaultFullHttpRequest(
+                io.netty.handler.codec.http.HttpVersion.HTTP_1_1, io.netty.handler.codec.http.HttpMethod.POST,
+                "/" + Constants.ROUTING_URL + method, io.netty.buffer.Unpooled.wrappedBuffer(body));
+        req.headers().set("Content-Length", body.length);
+        req.headers().set("Host", "localhost:" + port);
+        CompletableFuture<Integer> status = new CompletableFuture<>();
+        org.peergos.protocol.http.HttpProtocol.proxyRequest(req, new InetSocketAddress("localhost", port), content -> {
+            if (content instanceof io.netty.handler.codec.http.FullHttpResponse)
+                status.complete(((io.netty.handler.codec.http.FullHttpResponse) content).status().code());
+        }, caller);
+        return status.get(60, TimeUnit.SECONDS);
     }
 
     @Test

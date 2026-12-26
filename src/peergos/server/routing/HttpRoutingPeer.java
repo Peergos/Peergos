@@ -13,8 +13,10 @@ import java.util.stream.*;
 /** Another server's routing API, over libp2p HTTP through the local proxy. */
 public class HttpRoutingPeer implements RoutingPeer {
     private static final int TIMEOUT_MILLIS = 30_000;
-    /** A peer can send anything, so no more than a full page of records or states is read. */
-    public static final int MAX_RESPONSE = 16 * 1024 * 1024;
+    /** What nabu's p2p http proxy carries in one body, either way: its HttpObjectAggregator's limit. */
+    public static final int MAX_RESPONSE = 8 * 1024 * 1024;
+    /** The records in one answer, leaving room under MAX_RESPONSE for the framing of a thousand subjects. */
+    public static final int MAX_ANSWER_RECORD_BYTES = 6 * 1024 * 1024;
     /** Calls to one server at once: one that never answers holds this many streams until they time out, not all. */
     public static final int MAX_IN_FLIGHT = 8;
     private static final Map<Multihash, Integer> inFlight = new ConcurrentHashMap<>();
