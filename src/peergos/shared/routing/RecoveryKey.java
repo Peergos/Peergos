@@ -27,6 +27,17 @@ public class RecoveryKey {
         this.wrapKey = wrapKey;
     }
 
+    /** 12 words of 11 bits, 132 bits, as a key's commitment is public, so guesses at it are checked offline. Keys
+     *  set before this still recover.
+     */
+    public static final int MIN_WORDS = 12;
+
+    public static void requireStrong(String recoveryKey) {
+        String[] words = recoveryKey.trim().split("[-\\s]+");
+        if (words.length < MIN_WORDS || Arrays.stream(words).anyMatch(String::isEmpty))
+            throw new IllegalStateException("A recovery key must have at least " + MIN_WORDS + " words");
+    }
+
     public static CompletableFuture<RecoveryKey> derive(String recoveryKey, PublicKeyHash identity, Crypto crypto) {
         String normalised = recoveryKey.trim().toLowerCase();
         if (normalised.isEmpty())

@@ -113,7 +113,7 @@ public class RoutingDaemonTests {
             String suffix = "" + (System.currentTimeMillis() % 100_000);
             UserContext alice = UserContext.signUp("alice" + suffix, "password", "",
                     Builder.buildLocalJavaNetworkAccess(pkiArgs.getInt("port")).join(), crypto).join();
-            Assert.assertTrue(alice.commitRecoveryKey("abandon-ability-able-about-above-absent-absorb").join());
+            Assert.assertTrue(alice.commitRecoveryKey("abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident").join());
             PublicKeyHash aliceId = alice.signer.publicKeyHash;
             waitFor("the inception is admitted", () -> pkiStore.get(Subject.identity(aliceId)).stream()
                     .anyMatch(r -> r.record instanceof IdentityInception && ((IdentityInception) r.record).admission.isPresent()), 120_000);
@@ -149,7 +149,7 @@ public class RoutingDaemonTests {
             String suffix = "" + (System.currentTimeMillis() % 100_000);
             UserContext alice = UserContext.signUp("alice" + suffix, "password", "",
                     Builder.buildLocalJavaNetworkAccess(pkiArgs.getInt("port")).join(), crypto).join();
-            Assert.assertTrue(alice.commitRecoveryKey("abandon-ability-able-about-above-absent-absorb").join());
+            Assert.assertTrue(alice.commitRecoveryKey("abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident").join());
             PublicKeyHash aliceId = alice.signer.publicKeyHash;
             JdbcRoutingStore pkiStore = store(pkiArgs), nodeStore = store(nodeArgs);
             waitFor("the inception is admitted", () -> pkiStore.get(Subject.identity(aliceId)).stream()
