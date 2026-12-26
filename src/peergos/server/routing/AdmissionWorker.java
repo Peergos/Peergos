@@ -74,17 +74,13 @@ public class AdmissionWorker {
     public synchronized Outcome submit(IdentityInception inception) {
         if (! inception.admittingServer().bareMultihash().equals(peerId))
             return Outcome.Rejected;
-        Subject s = replica.canonical(Subject.identity(inception.subjectHash()));
+        Subject s = replica.canonical(Subject.identity(inception.identityHash()));
         Optional<IdentityInception> held = replica.identity(s)
                 .flatMap(IdentityLog::inception)
                 .map(v -> v.record);
         if (held.isPresent() && ! held.get().equals(inception))
             return Outcome.Rejected;
-        // a migration is taken only once admitted, which for a legacy identity costs no work
-        IdentityInception taken = inception.legacy.isPresent() && inception.admission.isEmpty() ?
-                admit(s, inception).map(r -> (IdentityInception) r).orElse(inception) :
-                inception;
-        Outcome res = replica.add(s, taken);
+        Outcome res = replica.add(s, inception);
         if (res == Outcome.Added || res == Outcome.Duplicate)
             owe(s);
         return res;

@@ -407,43 +407,21 @@ public class RoutingLogTests {
     }
 
     @Test
-    public void aMigrationIsSignedByItsLegacyEd25519KeyToo() {
-        SigningKeyPair legacy = key(), to = identityKey();
-        Multihash home = server();
-        IdentityInception migration = IdentityInception.migration(to, legacy, Arrays.asList(home), identityKey().publicSigningKey, crypto.hasher).join();
-        Assert.assertTrue(valid(migration));
-        Assert.assertEquals(ContentAddressedStorage.hashKey(legacy.publicSigningKey), migration.subjectHash());
-        Assert.assertTrue(valid(IdentityInception.fromCbor(CborObject.fromByteArray(migration.serialize()))));
-        Assert.assertFalse("signed by another legacy key", valid(new IdentityInception(migration.identity, migration.providers,
-                migration.next, migration.legacy, migration.signature,
-                Optional.of(Signing.sign(key().secretSigningKey, Signing.IDENTITY_MIGRATION, migration.body().toByteArray()).join()),
-                Optional.empty())));
-        Assert.assertFalse("without the legacy signature", valid(new IdentityInception(migration.identity, migration.providers,
-                migration.next, migration.legacy, migration.signature, Optional.empty(), Optional.empty())));
-        Assert.assertFalse("a legacy signature with nothing migrated", valid(new IdentityInception(migration.identity, migration.providers,
-                migration.next, Optional.empty(), migration.signature, migration.legacySignature, Optional.empty())));
-        Assert.assertFalse("from an SLH-DSA key, which commits itself", valid(IdentityInception.migration(to, identityKey(),
-                Arrays.asList(home), identityKey().publicSigningKey, crypto.hasher).join()));
-    }
-
-    @Test
-    public void aLegacyIdentityTakesAMigrationFromItsEd25519KeyOrAnInceptionByItsSlhdsaOne() {
+    public void aLegacyIdentityIsCommittedOnlyByTheSlhdsaKeyItsPinnedChainEndsIn() {
         SigningKeyPair ed = key(), slh = identityKey(), next = identityKey();
         Multihash home = server();
         LegacyIdentity onEd25519 = new LegacyIdentity("alice", List.of(ContentAddressedStorage.hashKey(ed.publicSigningKey)),
                 ed.publicSigningKey, List.of(home));
-        IdentityLog edLog = IdentityLog.legacy(onEd25519);
-        IdentityInception migration = IdentityInception.migration(slh, ed, Arrays.asList(home), next.publicSigningKey, crypto.hasher).join();
-        Assert.assertEquals(Outcome.Rejected, edLog.add(verified(IdentityInception.build(slh, Arrays.asList(home), next.publicSigningKey, crypto.hasher).join())).outcome);
-        Assert.assertEquals(Outcome.Rejected, edLog.add(verified(IdentityInception.migration(slh, key(), Arrays.asList(home), next.publicSigningKey, crypto.hasher).join())).outcome);
-        IdentityLog migrated = edLog.add(verified(migration)).log;
-        Assert.assertEquals(Optional.of(slh.publicSigningKey), migrated.currentKey());
+        IdentityInception bySlh = IdentityInception.build(slh, Arrays.asList(home), next.publicSigningKey, crypto.hasher).join();
+        Assert.assertEquals("one still on Ed25519 waits for a pin that rotates it", Outcome.Rejected,
+                IdentityLog.legacy(onEd25519).add(verified(bySlh)).outcome);
 
         LegacyIdentity onSlhdsa = new LegacyIdentity("bob", List.of(ContentAddressedStorage.hashKey(ed.publicSigningKey),
                 ContentAddressedStorage.hashKey(slh.publicSigningKey)), slh.publicSigningKey, List.of(home));
         IdentityLog slhLog = IdentityLog.legacy(onSlhdsa);
-        Assert.assertEquals("one already on SLH-DSA doesn't migrate", Outcome.Rejected, slhLog.add(verified(migration)).outcome);
-        Assert.assertEquals(Outcome.Added, slhLog.add(verified(IdentityInception.build(slh, Arrays.asList(home), next.publicSigningKey, crypto.hasher).join())).outcome);
+        Assert.assertEquals(Outcome.Rejected, slhLog.add(verified(IdentityInception.build(identityKey(), Arrays.asList(home),
+                next.publicSigningKey, crypto.hasher).join())).outcome);
+        Assert.assertEquals(Outcome.Added, slhLog.add(verified(bySlh)).outcome);
     }
 
     @Test
