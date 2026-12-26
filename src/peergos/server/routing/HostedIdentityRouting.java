@@ -137,6 +137,7 @@ public class HostedIdentityRouting implements IdentityRouting {
             String username = hostedUser(identity);
             if (! core.getPublicKeyHash(username).join().equals(Optional.of(identity)))
                 throw new IllegalStateException("Not the current identity key of " + username);
+            requirePinned(r, username, inception.identity);
             checkCopy(copy);
             if (! r.replica.isValid(inception))
                 throw new IllegalStateException("Invalid inception");
@@ -164,6 +165,19 @@ public class HostedIdentityRouting implements IdentityRouting {
             return Futures.of(true);
         } catch (Exception e) {
             return Futures.errored(e);
+        }
+    }
+
+    /** An account that rotated in the PKI after the last pin commits once a pin includes the rotation: then the log
+     *  names it by its new key, and its inception needs no proof of work.
+     */
+    private void requirePinned(ServerRouting r, String username, PublicSigningKey identity) {
+        List<UserPublicKeyLink> chain = core.getChain(username).join();
+        for (int i = 0; i < chain.size() - 1; i++) {
+            Optional<IdentityLog> earlier = r.replica.identity(Subject.identity(chain.get(i).owner));
+            if (earlier.isPresent() && earlier.get().isLegacy() && earlier.get().inception().isEmpty()
+                    && ! earlier.get().currentKey().equals(Optional.of(identity)))
+                throw new IllegalStateException("Your account's new key isn't in the routing log yet. Try again after your server's next update.");
         }
     }
 
