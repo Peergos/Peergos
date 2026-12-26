@@ -28,7 +28,7 @@ public class RecoveryCopy implements Cborable {
     }
 
     public static CompletableFuture<RecoveryCopy> build(UserStaticData.EntryPoints entries, PublicBoxingKey to, Crypto crypto) {
-        UserStaticData.EntryPoints withoutIdentity = entries.withIdentity(Optional.empty());
+        UserStaticData.EntryPoints withoutIdentity = entries.withoutIdentities();
         return (to instanceof HybridCurve25519MLKEMPublicKey ?
                 BoxingKeyPair.randomHybrid(crypto) :
                 Futures.of(BoxingKeyPair.randomCurve25519(crypto.random, crypto.boxer)))

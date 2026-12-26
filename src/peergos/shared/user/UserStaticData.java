@@ -112,6 +112,11 @@ public class UserStaticData implements Cborable {
             return new EntryPoints(version, entries, identity, boxer, previousIdentity);
         }
 
+        /** Without any identity key, the current one or one being replaced. */
+        public EntryPoints withoutIdentities() {
+            return new EntryPoints(version, entries, Optional.empty(), boxer, Optional.empty());
+        }
+
         public EntryPoints withEntries(List<EntryPoint> entries) {
             return new EntryPoints(version, entries, identity, boxer, previousIdentity);
         }
