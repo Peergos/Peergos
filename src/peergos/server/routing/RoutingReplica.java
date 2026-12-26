@@ -250,6 +250,15 @@ public class RoutingReplica {
                 .anyMatch(v -> Arrays.equals(v.hash, hash) && Arrays.equals(RecordType.extras(v.record).serialize(), extras));
     }
 
+    public boolean isValid(SignedRecord r) {
+        try {
+            validator.verify(r).join();
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     /** The subject's log as it would be with these records, without storing them. */
     public SubjectLog preview(Subject requested, List<SignedRecord> records) {
         Subject s = canonical(requested);

@@ -801,6 +801,34 @@ public class JdbcRoutingStore {
         }
     }
 
+    /** A commitment's wrapped key and a recovery copy, both or neither. */
+    public void putRecoveryData(byte[] identity, byte[] commitment, byte[] wrapped, long created, byte[] copy) {
+        try (Connection c = getConnection();
+             PreparedStatement key = c.prepareStatement(PUT_RECOVERY_KEY);
+             PreparedStatement insert = c.prepareStatement(ADD_RECOVERY_COPY)) {
+            c.setAutoCommit(false);
+            try {
+                key.setBytes(1, identity);
+                key.setBytes(2, commitment);
+                key.setBytes(3, wrapped);
+                key.executeUpdate();
+                insert.setBytes(1, identity);
+                insert.setLong(2, created);
+                insert.setBytes(3, copy);
+                insert.executeUpdate();
+                c.commit();
+            } catch (SQLException e) {
+                c.rollback();
+                throw e;
+            } finally {
+                c.setAutoCommit(true);
+            }
+        } catch (SQLException e) {
+            LOG.log(Level.WARNING, e.getMessage(), e);
+            throw new RuntimeException(e);
+        }
+    }
+
     public Optional<byte[]> getRecoveryKey(byte[] identity, byte[] commitment) {
         try (Connection c = getConnection();
              PreparedStatement select = c.prepareStatement(GET_RECOVERY_KEY)) {
