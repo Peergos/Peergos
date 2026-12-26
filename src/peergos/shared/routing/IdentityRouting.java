@@ -39,6 +39,11 @@ public interface IdentityRouting {
     /** Names this server as the identity's provider, after the user migrates here. */
     CompletableFuture<Boolean> move(PublicKeyHash identity, IdentityMove move);
 
+    /** The home server's approval, for the PKI, of an account's rotation from its Ed25519 identity to a new key, once
+     *  its login and second factor check here. The routing log needn't be running.
+     */
+    CompletableFuture<Approval> approveRotation(ApprovalRequest request);
+
     /** The identity's records, for a client to find its current key itself. */
     CompletableFuture<List<SignedRecord>> records(PublicKeyHash identity);
 
@@ -88,6 +93,11 @@ public interface IdentityRouting {
 
         @Override
         public CompletableFuture<Boolean> move(PublicKeyHash identity, IdentityMove move) {
+            return notRunning();
+        }
+
+        @Override
+        public CompletableFuture<Approval> approveRotation(ApprovalRequest request) {
             return notRunning();
         }
 
@@ -151,6 +161,71 @@ public interface IdentityRouting {
     }
 
     /** What the next key signs to fetch the recovery data, bound to the identity and the time against replay. */
+    /** A rotation to approve, with the user's login, as a login signs it. */
+    class ApprovalRequest implements Cborable {
+        public final String username;
+        public final PublicKeyHash newOwner;
+        public final PublicSigningKey loginKey;
+        /** The time, signed by the login key. */
+        public final byte[] auth;
+        public final Optional<MultiFactorAuthResponse> mfa;
+
+        public ApprovalRequest(String username, PublicKeyHash newOwner, PublicSigningKey loginKey, byte[] auth, Optional<MultiFactorAuthResponse> mfa) {
+            this.username = username;
+            this.newOwner = newOwner;
+            this.loginKey = loginKey;
+            this.auth = auth;
+            this.mfa = mfa;
+        }
+
+        public ApprovalRequest withAuth(byte[] auth, MultiFactorAuthResponse mfa) {
+            return new ApprovalRequest(username, newOwner, loginKey, auth, Optional.of(mfa));
+        }
+
+        @Override
+        public CborObject toCbor() {
+            SortedMap<String, Cborable> m = new TreeMap<>();
+            m.put("u", new CborObject.CborString(username));
+            m.put("o", newOwner);
+            m.put("k", loginKey);
+            m.put("a", new CborObject.CborByteArray(auth));
+            mfa.ifPresent(f -> m.put("f", f));
+            return CborObject.CborMap.build(m);
+        }
+
+        public static ApprovalRequest fromCbor(Cborable cbor) {
+            CborObject.CborMap m = RoutingCbor.map(cbor, "IdentityRouting.ApprovalRequest");
+            return new ApprovalRequest(m.getString("u"), m.get("o", PublicKeyHash::fromCbor),
+                    PublicSigningKey.fromCbor(m.get("k")), m.getByteArray("a"),
+                    m.getOptional("f", MultiFactorAuthResponse::fromCbor));
+        }
+    }
+
+    /** The approval, as the token of the PKI chain update, or a second factor to answer and ask again with. */
+    class Approval implements Cborable {
+        public final Optional<String> token;
+        public final Optional<MultiFactorAuthRequest> secondFactor;
+
+        public Approval(Optional<String> token, Optional<MultiFactorAuthRequest> secondFactor) {
+            this.token = token;
+            this.secondFactor = secondFactor;
+        }
+
+        @Override
+        public CborObject toCbor() {
+            SortedMap<String, Cborable> m = new TreeMap<>();
+            token.ifPresent(t -> m.put("t", new CborObject.CborString(t)));
+            secondFactor.ifPresent(f -> m.put("f", f));
+            return CborObject.CborMap.build(m);
+        }
+
+        public static Approval fromCbor(Cborable cbor) {
+            CborObject.CborMap m = (CborObject.CborMap) cbor;
+            return new Approval(m.getOptional("t", c -> ((CborObject.CborString) c).value),
+                    m.getOptional("f", MultiFactorAuthRequest::fromCbor));
+        }
+    }
+
     class RecoveryRequest implements Cborable {
         public final PublicKeyHash identity;
         public final long time;
@@ -256,6 +331,12 @@ public interface IdentityRouting {
         public CompletableFuture<Boolean> move(PublicKeyHash identity, IdentityMove move) {
             return poster.post(Constants.IDENTITY_ROUTING_URL + "move?identity=" + identity, move.serialize(), false)
                     .thenApply(HTTP::bool);
+        }
+
+        @Override
+        public CompletableFuture<Approval> approveRotation(ApprovalRequest request) {
+            return poster.post(Constants.IDENTITY_ROUTING_URL + "approve-rotation", request.serialize(), false)
+                    .thenApply(res -> Approval.fromCbor(CborObject.fromByteArray(res)));
         }
 
         @Override

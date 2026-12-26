@@ -49,13 +49,17 @@ public class HostedIdentityRouting implements IdentityRouting {
     private final ContentAddressedStorage storage;
     private final List<Cid> ourIds;
     private final Function<Multihash, CoreNode> remoteCore;
+    /** This server's peerid key, which approves its users' rotations for the PKI. */
+    private final Optional<SecretSigningKey> serverKey;
 
     public HostedIdentityRouting(CoreNode core,
                                  QuotaAdmin quotas,
                                  JdbcAccount account,
                                  ContentAddressedStorage storage,
                                  List<Cid> ourIds,
-                                 Function<Multihash, CoreNode> remoteCore) {
+                                 Function<Multihash, CoreNode> remoteCore,
+                                 Optional<SecretSigningKey> serverKey) {
+        this.serverKey = serverKey;
         this.core = core;
         this.quotas = quotas;
         this.account = account;
@@ -189,6 +193,24 @@ public class HostedIdentityRouting implements IdentityRouting {
     /** Signatures are randomised, so a client's retry is a different record committing to the same keys. */
     private static boolean sameCommitment(IdentityInception a, IdentityInception b) {
         return a.identity.equals(b.identity) && Arrays.equals(a.next, b.next);
+    }
+
+    @Override
+    public CompletableFuture<Approval> approveRotation(ApprovalRequest req) {
+        try {
+            SecretSigningKey key = serverKey.orElseThrow(() -> new IllegalStateException("This server can't approve rotations"));
+            if (quotas.getQuota(req.username) <= 0)
+                throw new IllegalStateException(req.username + " is not hosted on this server");
+            // as a login checks it, so only someone with the password, and any second factor, gets one
+            TimeLimited.isAllowedTime(req.auth, 24 * 3600, req.loginKey);
+            LoginResponse login = account.getEntryData(req.username, req.loginKey, req.mfa, Optional.empty()).join();
+            if (login.resp.isB())
+                return Futures.of(new Approval(Optional.empty(), Optional.of(login.resp.b())));
+            return RotationApproval.sign(req.username, req.newOwner, System.currentTimeMillis(), key)
+                    .thenApply(a -> new Approval(Optional.of(a.toToken()), Optional.empty()));
+        } catch (Exception e) {
+            return Futures.errored(e);
+        }
     }
 
     @Override

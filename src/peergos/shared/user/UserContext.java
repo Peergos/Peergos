@@ -947,7 +947,8 @@ public class UserContext {
                                             .thenCompose(x -> requireStillRotatingTo(newId, loginRoot, loginPub, loginSecret, mfa))
                                             .thenCompose(x -> UserPublicKeyLink.createChain(oldId, newId, username,
                                                     LocalDate.now().plusMonths(2), tail.claim.storageProviders))
-                                            .thenCompose(claimChain -> updateChainWithRetry(username, claimChain, "", crypto.hasher, network, x -> {}))
+                                            .thenCompose(claimChain -> rotationApproval(newId.publicKeyHash, new SigningKeyPair(loginPub, loginSecret), mfa)
+                                                    .thenCompose(approval -> updateChainWithRetry(username, claimChain, approval, crypto.hasher, network, x -> {})))
                                             .thenCompose(updated -> {
                                                 if (! updated)
                                                     throw new IllegalStateException("Couldn't register our new identity");
@@ -3418,6 +3419,35 @@ public class UserContext {
                 });
     }
 
+    /** Our home server's approval, for the PKI, of our rotation to a new identity, after our login checks there. A
+     *  server that can't give one gives none, which a PKI that doesn't ask for one doesn't need.
+     */
+    private CompletableFuture<String> rotationApproval(PublicKeyHash newOwner,
+                                                       SigningKeyPair login,
+                                                       Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa) {
+        return TimeLimitedClient.signNow(login.secretSigningKey)
+                .thenCompose(auth -> rotationApproval(new IdentityRouting.ApprovalRequest(username, newOwner,
+                        login.publicSigningKey, auth, Optional.empty()), login, mfa))
+                .exceptionally(t -> {
+                    LOG.info("Our server gave no approval of our rotation: " + t.getMessage());
+                    return "";
+                });
+    }
+
+    private CompletableFuture<String> rotationApproval(IdentityRouting.ApprovalRequest req,
+                                                       SigningKeyPair login,
+                                                       Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa) {
+        return network.identityRouting.approveRotation(req).thenCompose(approval -> {
+            if (approval.token.isPresent())
+                return Futures.of(approval.token.get());
+            if (req.mfa.isPresent())
+                throw new IllegalStateException("Server rejected second factor auth");
+            return mfa.apply(approval.secondFactor.get())
+                    .thenCompose(resp -> TimeLimitedClient.signNow(login.secretSigningKey)
+                            .thenCompose(auth -> rotationApproval(req.withAuth(auth, resp), login, mfa)));
+        });
+    }
+
     public static CompletableFuture<Boolean> updateChainWithRetry(String username,
                                                                    List<UserPublicKeyLink> claimChain,
                                                                    String token,
@@ -3634,8 +3664,9 @@ public class UserContext {
                                                                 return network.coreNode.getChain(username).thenCompose(existing -> {
                                                                     List<Multihash> storage = existing.get(existing.size() - 1).claim.storageProviders;
                                                                     return UserPublicKeyLink.createChain(signer, newIdentity, username, expiry, storage).thenCompose(claimChain ->
-                                                                                    updateChainWithRetry(username, claimChain, "", crypto.hasher, network, x -> {
-                                                                                    }))
+                                                                                    rotationApproval(newIdentity.publicKeyHash, updatedLogin.getUser(), mfa)
+                                                                                            .thenCompose(approval -> updateChainWithRetry(username, claimChain, approval, crypto.hasher, network, x -> {
+                                                                                            })))
                                                                             .thenCompose(updatedChain -> {
                                                                                 if (!updatedChain)
                                                                                     throw new IllegalStateException("Couldn't register new public keys during password change!");

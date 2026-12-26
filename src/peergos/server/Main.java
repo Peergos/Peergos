@@ -155,6 +155,7 @@ public class Main extends Builder {
                     new Command.Arg("peergos.identity.hash", "The hash of peergos user's public key, this is used to bootstrap the pki", true, PEERGOS_IDENTITY_HASH),
                     new Command.Arg("pki-node-id", "Ipfs node id of the pki node", true, PKI_NODE_IDS.get(PKI_NODE_IDS.size() - 1)),
                     new Command.Arg("pki.node.ipaddress", "IP address of the pki node", true, "172.104.157.121"),
+                    new Command.Arg("pki-require-rotation-approval", "On the pki node: take an account's rotation from an Ed25519 identity only with its home server's approval, given after its login", false, "false"),
                     ARG_IPFS_API_ADDRESS,
                     new Command.Arg("ipfs-gateway-address", "IPFS Gateway address", false, "/ip4/127.0.0.1/tcp/8080"),
                     ARG_IPFS_PROXY_TARGET,
@@ -1271,7 +1272,10 @@ public class Main extends Builder {
                     "http://localhost:" + a.getInt("port"));
             Optional<UserService.LocalAppProperties> noConfigApi = Optional.empty();
             HostedIdentityRouting identityRouting = new HostedIdentityRouting(core, userQuotas, rawAccount, localStorage,
-                    nodeIds, target -> new HTTPCoreNode(p2pHttpProxy, target));
+                    nodeIds, target -> new HTTPCoreNode(p2pHttpProxy, target),
+                    Optional.ofNullable(ipfsWrapper).flatMap(IpfsWrapper::identityKey)
+                            .filter(peergos.server.routing.ServerSigningKeys::isEd25519)
+                            .map(priv -> peergos.server.routing.ServerSigningKeys.fromLibp2p(priv, crypto.signer).secretSigningKey));
             core.resolveNamed(identityRouting::lookup);
             UserService localAPI = new UserService(cachingStorage, p2pBats, crypto, corePropagator, verifyingAccount,
                     p2pSocial, p2mMutable, storageAdmin, p2pSpaceUsage, serverMessages, identityRouting, gc, Optional.of(sync), noConfigApi,

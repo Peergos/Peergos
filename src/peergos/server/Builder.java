@@ -461,6 +461,7 @@ public class Builder {
 
             IpfsCoreNode pki = new IpfsCoreNode(pkiSigner, a.getInt("max-daily-signups"), dht, crypto, mutable,
                     account, batCave, peergosIdentity);
+            pki.requireRotationApprovals(a.getBoolean("pki-require-rotation-approval", false));
             PkiRotation.requireNotPartRotated(a, pki);
             return pki;
         } catch (Exception e) {

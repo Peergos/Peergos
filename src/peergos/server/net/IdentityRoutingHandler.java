@@ -30,7 +30,7 @@ public class IdentityRoutingHandler implements HttpHandler {
      *  proxy that sends no forwarded address, which all look local, is not limited.
      */
     public static final peergos.server.routing.RateLimits.Rate WRITES_PER_ADDRESS = new peergos.server.routing.RateLimits.Rate(30, 2_000);
-    private static final Set<String> WRITES = Set.of("commit", "copy", "recovery-data", "recover", "add-hint", "move");
+    private static final Set<String> WRITES = Set.of("commit", "copy", "recovery-data", "recover", "add-hint", "move", "approve-rotation");
 
     private final IdentityRouting routing;
     private final boolean isPublicServer;
@@ -114,6 +114,9 @@ public class IdentityRoutingHandler implements HttpHandler {
                             RecoveryCopy.WrappedKey.fromCbor(m.get("w")), RecoveryCopy.fromCbor(m.get("c"))).join());
                     break;
                 }
+                case "approve-rotation":
+                    result = routing.approveRotation(IdentityRouting.ApprovalRequest.fromCbor(body(exchange))).join();
+                    break;
                 case "copy":
                     result = new CborObject.CborBoolean(routing.addRecoveryCopy(identity(params),
                             Serialize.readFully(exchange.getRequestBody(), MAX_BODY)).join());

@@ -42,6 +42,7 @@ public class IpfsCoreNode implements CoreNode {
     private final BatCave batCave;
     private volatile SigningPrivateKeyAndPublicHash signer;
     private final int maxSignupsPerDay;
+    private volatile boolean requireRotationApprovals;
 
     private final Map<String, List<UserPublicKeyLink>> chains = new ConcurrentHashMap<>();
     private final Map<PublicKeyHash, String> reverseLookup = new ConcurrentHashMap<>();
@@ -147,7 +148,50 @@ public class IpfsCoreNode implements CoreNode {
 
     /** As we would start on another pki key, e.g. after its rotation */
     public IpfsCoreNode withSigner(SigningPrivateKeyAndPublicHash pkiSigner) {
-        return new IpfsCoreNode(pkiSigner, maxSignupsPerDay, ipfs, crypto, mutable, account, batCave, peergosIdentity);
+        IpfsCoreNode res = new IpfsCoreNode(pkiSigner, maxSignupsPerDay, ipfs, crypto, mutable, account, batCave, peergosIdentity);
+        res.requireRotationApprovals(requireRotationApprovals);
+        return res;
+    }
+
+    /** Ed25519 alone no longer proves who holds an account, so a rotation away from it needs its home server's
+     *  approval, given after the user's login there. Off until servers can give one.
+     */
+    public void requireRotationApprovals(boolean require) {
+        this.requireRotationApprovals = require;
+    }
+
+    private boolean isApprovedIfItMustBe(String username, List<UserPublicKeyLink> existing, List<UserPublicKeyLink> merged, String token) {
+        return ! requireRotationApprovals || isApproved(username, existing, merged, token, crypto.signer);
+    }
+
+    /** Whether a chain update is no rotation away from an Ed25519 identity, or one its home server approved. */
+    public static boolean isApproved(String username,
+                                     List<UserPublicKeyLink> existing,
+                                     List<UserPublicKeyLink> merged,
+                                     String token,
+                                     peergos.shared.crypto.asymmetric.curve25519.Ed25519 signer) {
+        if (existing.isEmpty())
+            return true;
+        UserPublicKeyLink last = existing.get(existing.size() - 1);
+        PublicKeyHash newOwner = merged.get(merged.size() - 1).owner;
+        if (newOwner.equals(last.owner) || ! isEd25519(last.owner))
+            return true;
+        Optional<RotationApproval> approval = RotationApproval.fromToken(token);
+        if (approval.isEmpty())
+            return false;
+        long now = System.currentTimeMillis();
+        return last.claim.storageProviders.stream()
+                .flatMap(p -> peergos.server.routing.ServerSigningKeys.fromPeerId(p.bareMultihash(), signer).stream())
+                .anyMatch(server -> approval.get().approves(username, newOwner, now, server).join());
+    }
+
+    private static boolean isEd25519(PublicKeyHash owner) {
+        try {
+            return owner.isIdentity() &&
+                    PublicSigningKey.fromCbor(CborObject.fromByteArray(owner.getHash())).type() == PublicSigningKey.Type.Ed25519;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public static CompletableFuture<byte[]> keyHash(ByteArrayWrapper username) {
@@ -588,6 +632,8 @@ public class IpfsCoreNode implements CoreNode {
             List<UserPublicKeyLink> mergedChain = UserPublicKeyLink.merge(username, existingChain, updatedChain, ipfs).get();
             if (mergedChain.equals(existingChain))
                 return Futures.of(Optional.empty());
+            if (! isApprovedIfItMustBe(username, existingChain, mergedChain, token))
+                throw new IllegalStateException("A rotation away from an Ed25519 identity needs the approval of its home server");
             CborObject.CborList mergedChainCbor = new CborObject.CborList(mergedChain.stream()
                     .map(Cborable::toCbor)
                     .collect(Collectors.toList()));
