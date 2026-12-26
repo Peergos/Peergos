@@ -3,6 +3,7 @@ package peergos.server.routing;
 import peergos.server.util.*;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.asymmetric.*;
+import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.routing.*;
 import peergos.shared.util.*;
@@ -170,6 +171,9 @@ public class RoutingReplica {
             return Outcome.Rejected;
         if (isHeld(s, record))
             return Outcome.Duplicate;
+        Optional<Outcome> clear = precheck(log(s), record);
+        if (clear.isPresent())
+            return clear.get();
         Verified<? extends SignedRecord> v;
         try {
             v = validator.verify(record).join();
@@ -248,6 +252,15 @@ public class RoutingReplica {
         byte[] extras = RecordType.extras(record).serialize();
         return log(s).held().stream()
                 .anyMatch(v -> Arrays.equals(v.hash, hash) && Arrays.equals(RecordType.extras(v.record).serialize(), extras));
+    }
+
+    static Optional<Outcome> precheck(SubjectLog log, SignedRecord r) {
+        byte[] keyHash = r instanceof Rotation ? Hash.sha256(((Rotation) r).key().serialize()) : new byte[0];
+        if (log instanceof IdentityLog)
+            return ((IdentityLog) log).records.precheck(r, keyHash);
+        if (log instanceof ServerLog)
+            return ((ServerLog) log).records.precheck(r, keyHash);
+        return Optional.empty();
     }
 
     public boolean isValid(SignedRecord r) {

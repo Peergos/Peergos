@@ -109,6 +109,30 @@ public final class RecordLog<I extends SignedRecord & Establishment, R extends S
         return new RecordLog<>(Optional.of(v), evidence, rotations, update);
     }
 
+    /** What adding a rotation or update would come to, if that is clear from the chain alone, so a record that
+     *  can't be used costs no signature check.
+     *
+     * @param keyHash the hash of a rotation's new key
+     */
+    public Optional<Outcome> precheck(SignedRecord r, byte[] keyHash) {
+        if (! (r instanceof Rotation) && ! (r instanceof Update))
+            return Optional.empty();
+        if (inception.isEmpty())
+            return Optional.of(Outcome.Unconnected);
+        PublicSigningKey from = r instanceof Rotation ? ((Rotation) r).from() : ((Update) r).key();
+        int i = chain.indexOf(from);
+        if (i < 0)
+            return Optional.of(Outcome.Unconnected);
+        boolean fromCurrent = i == chain.keys.size() - 1;
+        if (r instanceof Update)
+            return chain.frozen || ! fromCurrent ? Optional.of(Outcome.Ignored) : Optional.empty();
+        if (fromCurrent && chain.frozen)
+            return Optional.of(Outcome.Ignored);
+        if (! Arrays.equals(keyHash, chain.establishments.get(i).next()))
+            return Optional.of(Outcome.Rejected);
+        return Optional.empty();
+    }
+
     public Change<RecordLog<I, R, U>> addRotation(Verified<R> v) {
         if (inception.isEmpty())
             return unchanged(Outcome.Unconnected);
