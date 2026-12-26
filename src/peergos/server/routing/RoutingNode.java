@@ -414,7 +414,10 @@ public class RoutingNode {
         return replica.records(s, dial);
     }
 
-    /** Several subjects' records, leaving out any that can't be served, within one deadline and a bound on size. */
+    /** Several subjects' records, leaving out any that can't be served, within one deadline and a bound on size.
+     *  An answer cut short by either ends at a subject asked for, so those after the last one given were cut, not
+     *  left out.
+     */
     public Map<Subject, List<SignedRecord>> recordsOf(List<Subject> subjects) {
         Map<Subject, List<SignedRecord>> res = new LinkedHashMap<>();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(FETCH_TIMEOUT_SECONDS);
@@ -424,16 +427,30 @@ public class RoutingNode {
                 break;
             try {
                 List<SignedRecord> records = records(s);
-                for (SignedRecord r : records)
-                    bytes += r.serialize().length;
-                if (bytes > HttpRoutingPeer.MAX_RESPONSE / 2)
+                long size = size(records);
+                if (! fits(bytes, size, res.isEmpty())) {
+                    if (res.isEmpty())
+                        continue;
                     break;
+                }
+                bytes += size;
                 res.put(s, records);
             } catch (RuntimeException e) {
                 LOG.log(Level.FINE, "Couldn't serve " + s + ": " + e.getMessage());
             }
         }
         return res;
+    }
+
+    private static long size(List<SignedRecord> records) {
+        return records.stream().mapToLong(r -> r.serialize().length).sum();
+    }
+
+    /** Whether a subject's records fit in an answer: the first one whatever its size, if the transport carries it. */
+    private static boolean fits(long sofar, long size, boolean first) {
+        if (first)
+            return size <= HttpRoutingPeer.MAX_ANSWER_RECORD_BYTES + (HttpRoutingPeer.MAX_RESPONSE - HttpRoutingPeer.MAX_ANSWER_RECORD_BYTES) / 2;
+        return sofar + size <= HttpRoutingPeer.MAX_ANSWER_RECORD_BYTES;
     }
 
     /** A page of this node's log from a place in it, with the records of each subject it can serve at once. */
@@ -447,14 +464,17 @@ public class RoutingNode {
         for (JdbcRoutingStore.State st : states) {
             if (replica.servesAtOnce(st.subject)) {
                 List<SignedRecord> records = replica.records(st.subject, dial);
-                for (SignedRecord r : records)
-                    bytes += r.serialize().length;
-                res.put(st.subject, records);
+                long size = size(records);
+                if (fits(bytes, size, res.isEmpty())) {
+                    bytes += size;
+                    res.put(st.subject, records);
+                } else if (res.isEmpty())
+                    skipped++;
+                else
+                    return new RoutingPeer.Page(res, next, skipped);
             } else
                 skipped++;
             next = Optional.of(Reconciliation.Cursor.after(st.subject));
-            if (bytes > HttpRoutingPeer.MAX_RESPONSE / 2)
-                return new RoutingPeer.Page(res, next, skipped);
         }
         return new RoutingPeer.Page(res, states.size() < max ? Optional.empty() : next, skipped);
     }
@@ -1840,8 +1860,19 @@ public class RoutingNode {
                         } catch (Throwable t) {
                             LOG.log(Level.FINE, "Fetching " + subjects.size() + " subjects from " + holder.id() + " failed: " + t.getMessage());
                         }
+                        int lastGiven = -1;
+                        if (got != null)
+                            for (int j = 0; j < subjects.size(); j++)
+                                if (got.containsKey(subjects.get(j)))
+                                    lastGiven = j;
                         for (Claim c : batch) {
                             List<SignedRecord> records = got == null ? null : got.get(c.subject);
+                            if (records == null && lastGiven >= 0 && subjects.indexOf(c.subject) > lastGiven) {
+                                // cut by the answer's size or deadline: asked of the same holder again
+                                c.next--;
+                                undelivered.add(c);
+                                continue;
+                            }
                             if (records == null) {
                                 if (got != null) {
                                     budget.undelivered++;
