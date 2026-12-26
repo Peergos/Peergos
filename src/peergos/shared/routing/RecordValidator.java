@@ -27,9 +27,6 @@ public class RecordValidator {
             return Futures.errored(e);
         }
         return record.verifySignature()
-                .thenCompose(valid -> ! valid || ! (record instanceof IdentityInception) ?
-                        Futures.of(valid) :
-                        ((IdentityInception) record).verifyLegacySignature())
                 .thenCompose(valid -> {
                     if (! valid)
                         throw new IllegalStateException("Invalid signature on " + record.getClass().getSimpleName());

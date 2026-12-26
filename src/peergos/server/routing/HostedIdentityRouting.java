@@ -89,8 +89,8 @@ public class HostedIdentityRouting implements IdentityRouting {
         return username;
     }
 
-    /** Recovery data is kept by the subject an identity's log is under, so a migrated identity finds it by either
-     *  of its keys.
+    /** Recovery data is kept by the subject an identity's log is under, so a legacy identity finds it by any of
+     *  its keys.
      */
     private byte[] recoveryId(PublicKeyHash identity) {
         return ((PublicKeyHash) running().replica.canonical(Subject.identity(identity)).id).serialize();
@@ -133,8 +133,6 @@ public class HostedIdentityRouting implements IdentityRouting {
     public CompletableFuture<Boolean> commit(IdentityInception inception, RecoveryCopy.WrappedKey wrapped, RecoveryCopy copy) {
         try {
             ServerRouting r = running();
-            if (inception.legacy.isPresent())
-                throw new IllegalStateException("A migration needs the user's login");
             PublicKeyHash identity = inception.identityHash();
             String username = hostedUser(identity);
             if (! core.getPublicKeyHash(username).join().equals(Optional.of(identity)))
@@ -177,59 +175,6 @@ public class HostedIdentityRouting implements IdentityRouting {
     /** Signatures are randomised, so a client's retry is a different record committing to the same keys. */
     private static boolean sameCommitment(IdentityInception a, IdentityInception b) {
         return a.identity.equals(b.identity) && Arrays.equals(a.next, b.next);
-    }
-
-    @Override
-    public CompletableFuture<Optional<MultiFactorAuthRequest>> migrate(Migration migration) {
-        try {
-            ServerRouting r = running();
-            IdentityInception inception = migration.inception;
-            if (inception.legacy.isEmpty())
-                throw new IllegalStateException("Not a migration");
-            Subject s = r.replica.canonical(Subject.identity(inception.subjectHash()));
-            IdentityLog log = r.replica.identity(s)
-                    .filter(IdentityLog::isLegacy)
-                    .orElseThrow(() -> new IllegalStateException("Not a legacy identity"));
-            LegacyIdentity legacy = log.legacy.get();
-            if (! legacy.currentKey.equals(inception.legacy.get()))
-                throw new IllegalStateException("Not the legacy identity's current key");
-            if (! legacy.username.equals(migration.username))
-                throw new IllegalStateException("Not " + migration.username + "'s identity");
-            Subject us = r.replica.canonical(Subject.server(r.peerId));
-            if (legacy.providers.stream().noneMatch(p -> r.replica.canonical(Subject.server(p)).equals(us)))
-                throw new IllegalStateException("Only " + legacy.username + "'s own server can migrate them");
-            if (quotas.getQuota(legacy.username) <= 0)
-                throw new IllegalStateException(legacy.username + " is not hosted on this server");
-            Optional<IdentityInception> held = log.inception().map(v -> v.record);
-            if (held.isPresent()) {
-                if (sameCommitment(held.get(), inception))
-                    return Futures.of(Optional.empty());
-                throw new IllegalStateException("This identity has already migrated");
-            }
-            // as a login checks it, so only someone with the password, and any second factor, can migrate the account
-            TimeLimited.isAllowedTime(migration.auth, 24 * 3600, migration.loginKey);
-            LoginResponse login = account.getEntryData(legacy.username, migration.loginKey, migration.mfa, Optional.empty()).join();
-            if (login.resp.isB())
-                return Futures.of(Optional.of(login.resp.b()));
-            synchronized (r.admissions) {
-                Optional<IdentityInception> now = r.replica.identity(s).flatMap(IdentityLog::inception).map(v -> v.record);
-                if (now.isPresent()) {
-                    if (sameCommitment(now.get(), inception))
-                        return Futures.of(Optional.empty());
-                    throw new IllegalStateException("This identity has already migrated");
-                }
-                JdbcRoutingStore store = r.replica.store();
-                byte[] id = ((PublicKeyHash) s.id).serialize();
-                store.putRecoveryKey(id, inception.next, migration.wrapped.serialize());
-                store.addRecoveryCopy(id, System.currentTimeMillis(), migration.copy.serialize());
-                Outcome res = r.admissions.submit(inception);
-                if (res != Outcome.Added && res != Outcome.Duplicate)
-                    throw new IllegalStateException("The migration was not taken: " + res);
-            }
-            return Futures.of(Optional.empty());
-        } catch (Exception e) {
-            return Futures.errored(e);
-        }
     }
 
     @Override

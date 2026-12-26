@@ -8,11 +8,11 @@ import peergos.shared.io.ipfs.*;
 import java.util.*;
 import java.util.stream.*;
 
-/** An identity from the PKI's final state (remove-pki §4.1): its chain of owner keys, each signed over by the one
- *  before, with no commitments, and the providers its last claim names. It is named by its last owner, and every
- *  earlier owner resolves to it. If that is an SLH-DSA key, the account migrated before the PKI's end, and the key
- *  writes the first commitment, as an inception for itself; if it is still Ed25519, the account migrates by an
- *  inception for a new SLH-DSA key that names it, which one of the servers its last claim names must admit.
+/** An identity from a pin of the PKI's state (remove-pki §4.1): its chain of owner keys, each signed over by the
+ *  one before, with no commitments, and the providers its last claim names. It is named by its last owner, and every
+ *  earlier owner resolves to it. Once that is an SLH-DSA key, the key writes the first commitment, as an inception for
+ *  itself. One still on Ed25519 waits for a later pin to include its rotation to SLH-DSA, which the PKI takes only
+ *  with its home server's approval.
  */
 public final class LegacyIdentity implements Cborable {
     public final String username;
