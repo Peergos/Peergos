@@ -132,7 +132,7 @@ public class IdentityRecoveryTests {
 
         String newRecoveryKey = "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist";
         UserContext recovered = UserContext.recoverAccount(username, recoveryKey, "new-password", newRecoveryKey,
-                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+                false, Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
         Assert.assertNotEquals(thief.signer.secret, recovered.signer.secret);
         Assert.assertEquals(thief.signer.publicKeyHash, recovered.signer.publicKeyHash);
         UserTests.checkFileContents(data, recovered.getByPath(PathUtil.get(username, "secret.txt")).join().get(), recovered);
@@ -141,7 +141,7 @@ public class IdentityRecoveryTests {
         Assert.assertTrue("the thief's password no longer logs in", failed(() -> UserContext.signIn(username, "thiefs-password",
                 UserTests::noMfa, Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join()));
         Assert.assertTrue("the used recovery key no longer recovers", failed(() -> UserContext.recoverAccount(username, recoveryKey,
-                "x", "y", Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join()));
+                "x", newRecoveryKey, false, Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join()));
 
         UserContext again = UserContext.signIn(username, "new-password", UserTests::noMfa,
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
@@ -173,7 +173,7 @@ public class IdentityRecoveryTests {
 
         FriendLinkBundle.Signed before = user.network.social.getFriendLinkBundle(link.identity, link.linkId).join().get();
         UserContext recovered = UserContext.recoverAccount(username, recoveryKey, "new-password", "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist",
-                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+                false, Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
         FriendLinkBundle.Signed after = recovered.network.social.getFriendLinkBundle(link.identity, link.linkId).join().get();
         PublicSigningKey current = recovered.network.dhtClient.getSigningKey(link.identity, link.identity).join().get();
         Assert.assertFalse(before.isSignedBy(current).join());
@@ -187,6 +187,53 @@ public class IdentityRecoveryTests {
     }
 
     @Test
+    public void aRecoveryAfterAStolenPasswordLocksTheThiefOutAndKeepsFriendsShares() throws Exception {
+        String suffix = "" + (System.currentTimeMillis() % 100_000);
+        String username = "stolen" + suffix, password = "first-password";
+        String recoveryKey = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
+        UserContext user = UserContext.signUp(username, password, "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        UserContext friend = UserContext.signUp("friend" + suffix, "friend-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        PeergosNetworkUtils.friendBetweenGroups(List.of(user), List.of(friend));
+        user.getUserRoot().join().mkdir("docs", user.network, false, user.mirrorBatId(), crypto).join();
+        byte[] data = "shared with a friend".getBytes();
+        user.getByPath(PathUtil.get(username, "docs")).join().get().uploadOrReplaceFile("a.txt", AsyncReader.build(data), data.length,
+                user.network, crypto, () -> false, l -> {}).join();
+        Path shared = PathUtil.get(username, "docs", "a.txt");
+        user.shareReadAccessWith(shared, Set.of(friend.username)).join();
+        Assert.assertTrue(user.commitRecoveryKey(recoveryKey).join());
+
+        UserContext thief = UserContext.signIn(username, password, UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        FileWrapper thiefsHome = thief.getUserRoot().join();
+
+        UserContext recovered = UserContext.recoverAccount(username, recoveryKey, "new-password",
+                "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist", true,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+        Assert.assertNotEquals(thiefsHome.writer(), recovered.getUserRoot().join().writer());
+        UserTests.checkFileContents(data, recovered.getByPath(shared).join().get(), recovered);
+
+        byte[] planted = "the thief's".getBytes();
+        boolean wrote = ! failed(() -> thiefsHome.uploadOrReplaceFile("planted.txt", AsyncReader.build(planted), planted.length,
+                thief.network, crypto, () -> false, l -> {}).join());
+        UserContext again = UserContext.signIn(username, "new-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        Assert.assertFalse("the thief can't write to the home", wrote);
+        Assert.assertTrue(again.getByPath(PathUtil.get(username, "planted.txt")).join().isEmpty());
+
+        UserContext friendAgain = UserContext.signIn(friend.username, "friend-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        Assert.assertTrue("not a request to answer", friendAgain.processFollowRequests().join().isEmpty());
+        Assert.assertTrue(again.processFollowRequests().join().isEmpty());
+        Assert.assertTrue("still friends", again.getSocialState().join().getFriends().contains(friend.username));
+
+        UserContext friendLater = UserContext.signIn(friend.username, "friend-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        Optional<FileWrapper> seen = friendLater.getByPath(shared).join();
+        Assert.assertTrue("the friend takes our new sharing directory", seen.isPresent());
+        UserTests.checkFileContents(data, seen.get(), friendLater);
+    }
+
+    @Test
     public void aRetriedCommitIsTakenAndADifferentKeyIsRefused() throws Exception {
         String username = "retry" + (System.currentTimeMillis() % 100_000);
         String recoveryKey = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
@@ -196,7 +243,7 @@ public class IdentityRecoveryTests {
         Assert.assertTrue("a retry signs a new record for the same keys", user.commitRecoveryKey(recoveryKey).join());
         Assert.assertTrue(failed(() -> user.commitRecoveryKey("zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist").join()));
         UserContext.recoverAccount(username, recoveryKey, "new-password", "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist",
-                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+                false, Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
     }
 
     @Test
@@ -250,9 +297,9 @@ public class IdentityRecoveryTests {
         Assert.assertEquals(1, won.size());
         String lost = keys.stream().filter(k -> ! won.contains(k)).findFirst().get();
         Assert.assertTrue(failed(() -> UserContext.recoverAccount(username, lost, "x", won.get(0),
-                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join()));
+                false, Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join()));
         UserContext.recoverAccount(username, won.get(0), "new-password", lost,
-                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+                false, Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
     }
 
     private static String failure(Runnable r) {
