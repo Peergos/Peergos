@@ -110,9 +110,13 @@ public class RollingPinTests {
 
             Assert.assertTrue("not while the pin has the account on Ed25519",
                     failed(() -> hosted.commit(inception, wrapped, copy).join()));
-            Assert.assertFalse(hosted.status(slhHash).join().committed);
+            IdentityRouting.Status waiting = hosted.status(slhHash).join();
+            Assert.assertFalse(waiting.committed);
+            Assert.assertTrue(waiting.waitingForPin);
+            Assert.assertTrue(IdentityRouting.Status.fromCbor(waiting.toCbor()).waitingForPin);
 
             pin(routing.replica, 2, rotated);
+            Assert.assertFalse(hosted.status(slhHash).join().waitingForPin);
             Assert.assertTrue(hosted.commit(inception, wrapped, copy).join());
             Subject alice = routing.replica.canonical(Subject.identity(slhHash));
             Assert.assertEquals(alice, routing.replica.canonical(Subject.identity(ContentAddressedStorage.hashKey(ed.publicSigningKey))));

@@ -7238,7 +7238,12 @@ public class UserContext {
         if (entryPoints.isEmpty())
             return Futures.of("upgrade");
         return network.identityRouting.status(signer.publicKeyHash)
-                .thenApply(s -> ! s.running || s.server.isEmpty() ? "unavailable" : s.committed ? "set" : "unset")
+                .thenApply(s -> ! s.running || s.server.isEmpty() ? "unavailable" :
+                        s.committed ? "set" :
+                        // a login moves the identity to SLH-DSA, and then a pin of the PKI must include that
+                        signer.publicKeyHash.isEd25519() ? "rotating" :
+                        s.waitingForPin ? "waiting" :
+                        "unset")
                 .exceptionally(t -> "unavailable");
     }
 
@@ -7254,7 +7259,7 @@ public class UserContext {
         return network.identityRouting.status(signer.publicKeyHash)
                 .thenCompose(s -> s.running && s.committed && ! s.listed ?
                         isHome().thenCompose(home -> home ? publishMove() : Futures.of(false)).thenApply(x -> false) :
-                        Futures.of(s.running && ! s.committed))
+                        Futures.of(s.running && ! s.committed && ! s.waitingForPin && ! signer.publicKeyHash.isEd25519()))
                 .exceptionally(t -> false);
     }
 

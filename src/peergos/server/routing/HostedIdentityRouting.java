@@ -129,7 +129,13 @@ public class HostedIdentityRouting implements IdentityRouting {
                 Optional.empty();
         boolean listed = log.map(l -> l.providers().stream().anyMatch(p -> p.bareMultihash().equals(r.peerId.bareMultihash())))
                 .orElse(false);
-        return Futures.of(new Status(true, committed, listed, Optional.of(r.peerId), recoveryKey));
+        boolean waitingForPin = false;
+        if (! committed) {
+            try {
+                waitingForPin = ! isPinned(r, core.getUsername(identity).join(), identity);
+            } catch (Exception e) {}
+        }
+        return Futures.of(new Status(true, committed, listed, Optional.of(r.peerId), recoveryKey, waitingForPin));
     }
 
     /** The wrapped key and copy are stored only with a new inception, so replaying a public one stores nothing. */
@@ -141,7 +147,8 @@ public class HostedIdentityRouting implements IdentityRouting {
             String username = hostedUser(identity);
             if (! core.getPublicKeyHash(username).join().equals(Optional.of(identity)))
                 throw new IllegalStateException("Not the current identity key of " + username);
-            requirePinned(r, username, inception.identity);
+            if (! isPinned(r, username, identity))
+                throw new IllegalStateException("Your account's new key isn't in the routing log yet. Try again after your server's next update.");
             checkCopy(copy);
             if (! r.replica.isValid(inception))
                 throw new IllegalStateException("Invalid inception");
@@ -175,14 +182,15 @@ public class HostedIdentityRouting implements IdentityRouting {
     /** An account that rotated in the PKI after the last pin commits once a pin includes the rotation: then the log
      *  names it by its new key, and its inception needs no proof of work.
      */
-    private void requirePinned(ServerRouting r, String username, PublicSigningKey identity) {
+    private boolean isPinned(ServerRouting r, String username, PublicKeyHash identity) {
         List<UserPublicKeyLink> chain = core.getChain(username).join();
         for (int i = 0; i < chain.size() - 1; i++) {
             Optional<IdentityLog> earlier = r.replica.identity(Subject.identity(chain.get(i).owner));
             if (earlier.isPresent() && earlier.get().isLegacy() && earlier.get().inception().isEmpty()
-                    && ! earlier.get().currentKey().equals(Optional.of(identity)))
-                throw new IllegalStateException("Your account's new key isn't in the routing log yet. Try again after your server's next update.");
+                    && ! earlier.get().currentKey().map(ContentAddressedStorage::hashKey).equals(Optional.of(identity)))
+                return false;
         }
+        return true;
     }
 
     private static void checkCopy(RecoveryCopy copy) {

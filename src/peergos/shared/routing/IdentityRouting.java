@@ -146,13 +146,21 @@ public interface IdentityRouting {
         public final Optional<Multihash> server;
         /** What recovery copies are encrypted to, for the identity's current commitment. */
         public final Optional<PublicBoxingKey> recoveryKey;
+        /** The account rotated in the PKI after the last pin, so can't commit until a later pin has the rotation. */
+        public final boolean waitingForPin;
 
         public Status(boolean running, boolean committed, boolean listed, Optional<Multihash> server, Optional<PublicBoxingKey> recoveryKey) {
+            this(running, committed, listed, server, recoveryKey, false);
+        }
+
+        public Status(boolean running, boolean committed, boolean listed, Optional<Multihash> server,
+                      Optional<PublicBoxingKey> recoveryKey, boolean waitingForPin) {
             this.running = running;
             this.committed = committed;
             this.listed = listed;
             this.server = server;
             this.recoveryKey = recoveryKey;
+            this.waitingForPin = waitingForPin;
         }
 
         @Override
@@ -163,6 +171,8 @@ public interface IdentityRouting {
             m.put("l", new CborObject.CborBoolean(listed));
             server.ifPresent(s -> m.put("s", new CborObject.CborByteArray(s.toBytes())));
             recoveryKey.ifPresent(k -> m.put("k", k));
+            if (waitingForPin)
+                m.put("w", new CborObject.CborBoolean(true));
             return CborObject.CborMap.build(m);
         }
 
@@ -170,7 +180,7 @@ public interface IdentityRouting {
             CborObject.CborMap m = RoutingCbor.map(cbor, "IdentityRouting.Status");
             return new Status(m.getBoolean("r"), m.getBoolean("c"), m.getBoolean("l"),
                     m.getOptional("s", c -> Multihash.decode(((CborObject.CborByteArray) c).value)),
-                    m.getOptional("k", PublicBoxingKey::fromCbor));
+                    m.getOptional("k", PublicBoxingKey::fromCbor), m.getBoolean("w", false));
         }
     }
 
