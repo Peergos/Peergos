@@ -2143,6 +2143,29 @@ public class SyncTests {
     }
 
     @Test
+    public void timedPauseEndsByItself() throws Exception {
+        SyncRunner.StatusHolder status = new SyncRunner.StatusHolder();
+        status.pause(System.currentTimeMillis() + 300);
+        Assert.assertTrue(status.isPaused());
+        Assert.assertTrue(status.isCancelled());
+
+        Thread.sleep(400);
+        Assert.assertFalse(status.isPaused());
+        Assert.assertFalse(status.isCancelled());
+        Assert.assertEquals(0, status.getPausedUntil());
+    }
+
+    @Test
+    public void pauseDeadlineIsKeptInTheConfig() {
+        SyncConfig config = new SyncConfig(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), 32, 5, true, 1798300000000L);
+        Map<String, Object> json = (Map<String, Object>) org.peergos.util.JSONParser.parse(org.peergos.util.JSONParser.toString(config.toJson()));
+        Assert.assertEquals(1798300000000L, SyncConfig.fromJson(json).pausedUntil);
+        // a config from before timed pauses
+        json.remove("pausedUntil");
+        Assert.assertEquals(0, SyncConfig.fromJson(json).pausedUntil);
+    }
+
+    @Test
     public void syncStatusAggregation() {
         // no pairs configured => nothing to report, rather than "all good"
         Assert.assertEquals(SyncStatus.NONE, SyncStatus.aggregate(Collections.emptyList(), false, false));

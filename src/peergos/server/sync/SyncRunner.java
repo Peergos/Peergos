@@ -50,6 +50,8 @@ public interface SyncRunner {
         private final AtomicBoolean cancelled = new AtomicBoolean(false);
         // a pass clears cancelled as it aborts, so holding a pause needs its own flag
         private final AtomicBoolean paused = new AtomicBoolean(false);
+        // epoch millis at which a pause ends by itself, or 0 for one that lasts until unpause()
+        private long pausedUntil;
         private String stopReason;
 
         public synchronized void cancel() {
@@ -80,17 +82,31 @@ public interface SyncRunner {
 
         /** Stops the pass in flight and the scheduled ones until unpause(). */
         public synchronized void pause() {
+            pause(0);
+        }
+
+        /** @param until epoch millis after which the pause ends by itself, or 0 to hold it until unpause() */
+        public synchronized void pause(long until) {
+            pausedUntil = until;
             paused.set(true);
             cancel();
         }
 
         public synchronized void unpause() {
+            pausedUntil = 0;
             paused.set(false);
             resume();
         }
 
+        /** A timed pause ends here, so the runner, a trigger and the reported status all see it end together. */
         public synchronized boolean isPaused() {
+            if (paused.get() && pausedUntil > 0 && System.currentTimeMillis() >= pausedUntil)
+                unpause();
             return paused.get();
+        }
+
+        public synchronized long getPausedUntil() {
+            return pausedUntil;
         }
 
         public synchronized void setStatus(String newStatus) {
