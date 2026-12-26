@@ -6058,7 +6058,10 @@ public class UserContext {
                                     return false;
                                 })
                                 .thenCompose(y -> reaffirmFollowRequest(p, followerRoots.get(p.req.entry.get().ownerName)))
-                                .exceptionally(t -> false),
+                                .exceptionally(t -> {
+                                    LOG.log(Level.WARNING, "Couldn't reaffirm the request from " + p.req.entry.get().ownerName, t);
+                                    return false;
+                                }),
                         (a, b) -> a))
                 .thenCompose(x -> Futures.reduceAll(latestReplies.values(), true,
                         (b, p) -> rememberBackChannel(p.req).exceptionally(t -> false),
