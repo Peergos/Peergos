@@ -1,0 +1,246 @@
+package peergos.server.tests;
+
+import org.junit.*;
+import peergos.server.*;
+import peergos.server.util.*;
+import peergos.shared.*;
+import peergos.shared.user.*;
+import peergos.shared.user.fs.*;
+import peergos.shared.user.fs.cryptree.*;
+import peergos.shared.util.*;
+
+import java.nio.file.*;
+import java.util.*;
+import java.util.stream.*;
+
+public class DirTreeTests {
+    private static final Crypto crypto = Main.initCrypto();
+    private static NetworkAccess network;
+
+    @BeforeClass
+    public static void init() throws Exception {
+        Args args = UserTests.buildArgs().with("useIPFS", "false");
+        Main.PKI_INIT.main(args);
+        network = Builder.buildLocalJavaNetworkAccess(args.getInt("port")).get();
+    }
+
+    @After
+    public void reset() {
+        CryptreeNode.setMaxChildLinkPerBlob(500);
+        DirTree.setNewDirsAreTrees(false);
+    }
+
+    private static UserContext newUser() {
+        return PeergosNetworkUtils.ensureSignedUp("t" + (System.nanoTime() % 1_000_000_000L), "password", network, crypto);
+    }
+
+    private static void upload(UserContext user, String dir, Collection<String> names) {
+        List<FileWrapper.FileUploadProperties> files = names.stream()
+                .map(n -> new FileWrapper.FileUploadProperties(n, () -> AsyncReader.build(new byte[0]), 0, 0,
+                        Optional.empty(), Optional.empty(), false, false, x -> {}))
+                .collect(Collectors.toList());
+        user.getUserRoot().join().uploadSubtree(Stream.of(new FileWrapper.FolderUploadProperties(List.of(dir.split("/")), files)),
+                user.mirrorBatId(), user.network, crypto, user.getTransactionService(),
+                f -> Futures.of(true), f -> Futures.of(true), () -> true).join();
+    }
+
+    private static FileWrapper dir(UserContext user, String dir) {
+        return user.getByPath(PathUtil.get(user.username, dir)).join().get();
+    }
+
+    private static void check(UserContext user, String dirName, Set<String> expected, Random r) {
+        FileWrapper dir = dir(user, dirName);
+        Assert.assertTrue(dir.getPointer().fileAccess.isDirTree(dir.getPointer().capability.rBaseKey));
+        int size = DirTree.load(dir.getPointer().fileAccess, dir.getPointer().capability, dir.version, network)
+                .thenCompose(DirTree::verify).join();
+        Assert.assertEquals(expected.size(), size);
+        Set<String> listed = dir.getChildren(crypto.hasher, network).join().stream()
+                .map(FileWrapper::getName)
+                .collect(Collectors.toSet());
+        Assert.assertEquals(expected, listed);
+        List<String> names = new ArrayList<>(expected);
+        for (int i = 0; i < Math.min(20, names.size()); i++) {
+            String name = names.get(r.nextInt(names.size()));
+            Optional<FileWrapper> child = dir.getChild(name, crypto.hasher, network).join();
+            Assert.assertTrue(name, child.isPresent());
+            Assert.assertEquals(name, child.get().getName());
+        }
+        Assert.assertTrue(dir.getChild("absent", crypto.hasher, network).join().isEmpty());
+        Set<String> some = names.stream().limit(7).collect(Collectors.toSet());
+        Set<String> asked = new HashSet<>(some);
+        asked.add("absent");
+        Assert.assertEquals(some, dir.getChildren(asked, crypto.hasher, network, false).join().stream()
+                .map(FileWrapper::getName)
+                .collect(Collectors.toSet()));
+    }
+
+    @Test
+    public void manyChildrenInSmallNodes() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("t", network, false, user.mirrorBatId(), crypto).join();
+        Random r = new Random(7);
+        List<String> names = IntStream.range(0, 300).mapToObj(i -> "f" + i).collect(Collectors.toList());
+        Collections.shuffle(names, r);
+        Set<String> expected = new TreeSet<>();
+        for (int start = 0; start < names.size(); start += 60) {
+            List<String> batch = names.subList(start, start + 60);
+            upload(user, "t", batch);
+            expected.addAll(batch);
+            check(user, "t", expected, r);
+        }
+
+        Path dirPath = PathUtil.get(user.username, "t");
+        for (int i = 0; i < 15; i++) {
+            String from = names.get(i);
+            String to = "renamed" + i;
+            FileWrapper f = user.getByPath(dirPath.resolve(from)).join().get();
+            f.rename(to, dir(user, "t"), dirPath.resolve(from), user).join();
+            expected.remove(from);
+            expected.add(to);
+        }
+        check(user, "t", expected, r);
+
+        List<String> toDelete = new ArrayList<>(expected);
+        Collections.shuffle(toDelete, r);
+        for (String name : toDelete.subList(0, 250)) {
+            FileWrapper f = user.getByPath(dirPath.resolve(name)).join().get();
+            f.remove(dir(user, "t"), dirPath.resolve(name), user).join();
+            expected.remove(name);
+        }
+        check(user, "t", expected, r);
+
+        for (String name : new ArrayList<>(expected)) {
+            FileWrapper f = user.getByPath(dirPath.resolve(name)).join().get();
+            f.remove(dir(user, "t"), dirPath.resolve(name), user).join();
+            expected.remove(name);
+        }
+        check(user, "t", expected, r);
+
+        // freed nodes are reused
+        List<String> again = IntStream.range(0, 100).mapToObj(i -> "g" + i).collect(Collectors.toList());
+        upload(user, "t", again);
+        expected.addAll(again);
+        check(user, "t", expected, r);
+
+        // a single upload, then a subfolder, through the ordinary paths
+        dir(user, "t").uploadOrReplaceFile("single", AsyncReader.build(new byte[10]), 0, 10, network, crypto, x -> {}).join();
+        expected.add("single");
+        dir(user, "t").mkdir("sub", network, false, user.mirrorBatId(), crypto).join();
+        expected.add("sub");
+        check(user, "t", expected, r);
+
+        // deleting the whole directory removes every node
+        dir(user, "t").remove(user.getUserRoot().join(), dirPath, user).join();
+        Assert.assertTrue(user.getByPath(dirPath).join().isEmpty());
+    }
+
+    @Test
+    public void rotatingKeysKeepsTheTree() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("r", network, false, user.mirrorBatId(), crypto).join();
+        Random r = new Random(5);
+        Set<String> expected = new TreeSet<>(), nested = new TreeSet<>();
+        List<String> names = IntStream.range(0, 50).mapToObj(i -> "k" + i).collect(Collectors.toList());
+        upload(user, "r", names);
+        expected.addAll(names);
+        Path path = PathUtil.get(user.username, "r");
+        // leave freed nodes on the free list
+        for (String name : names.subList(0, 20)) {
+            user.getByPath(path.resolve(name)).join().get().remove(dir(user, "r"), path.resolve(name), user).join();
+            expected.remove(name);
+        }
+        dir(user, "r").mkdir("sub", network, false, user.mirrorBatId(), crypto).join();
+        expected.add("sub");
+        List<String> subNames = IntStream.range(0, 20).mapToObj(i -> "s" + i).collect(Collectors.toList());
+        upload(user, "r/sub", subNames);
+        nested.addAll(subNames);
+
+        AbsoluteCapability before = dir(user, "r").getPointer().capability;
+        user.unShareReadAccessWith(path, Collections.emptySet()).join();
+        Assert.assertNotEquals(before.getLocation(), dir(user, "r").getPointer().capability.getLocation());
+        check(user, "r", expected, r);
+        check(user, "r/sub", nested, r);
+
+        List<String> more = IntStream.range(0, 30).mapToObj(i -> "n" + i).collect(Collectors.toList());
+        upload(user, "r", more);
+        expected.addAll(more);
+        check(user, "r", expected, r);
+    }
+
+    private static List<AbsoluteCapability> laterChunks(FileWrapper dir) {
+        List<AbsoluteCapability> res = new ArrayList<>();
+        CryptreeNode chunk = dir.getPointer().fileAccess;
+        AbsoluteCapability cap = dir.getPointer().capability;
+        while (true) {
+            Optional<RetrievedCapability> next = chunk.getNextChunk(dir.version, cap, network, Optional.empty(), crypto.hasher).join();
+            if (next.isEmpty())
+                return res;
+            cap = next.get().capability;
+            chunk = next.get().fileAccess;
+            res.add(cap);
+        }
+    }
+
+    private static void assertGone(UserContext user, String dirName, List<AbsoluteCapability> chunks) {
+        FileWrapper dir = dir(user, dirName);
+        for (AbsoluteCapability chunk : chunks)
+            Assert.assertTrue(network.getMetadata(dir.version.get(chunk.writer), chunk).join().isEmpty());
+    }
+
+    @Test
+    public void chunkedDirsBecomeTreesWhenModified() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("u", network, false, user.mirrorBatId(), crypto).join();
+        user.getUserRoot().join().mkdir("v", network, false, user.mirrorBatId(), crypto).join();
+        Random r = new Random(11);
+        List<String> names = IntStream.range(0, 30).mapToObj(i -> "c" + i).collect(Collectors.toList());
+        upload(user, "u", names);
+        upload(user, "v", names);
+        Assert.assertFalse(dir(user, "u").getPointer().fileAccess.isDirTree(dir(user, "u").getPointer().capability.rBaseKey));
+        List<AbsoluteCapability> oldU = laterChunks(dir(user, "u"));
+        List<AbsoluteCapability> oldV = laterChunks(dir(user, "v"));
+        Assert.assertTrue(oldU.size() > 3);
+
+        DirTree.setNewDirsAreTrees(true);
+        upload(user, "u", List.of("added"));
+        Set<String> u = new TreeSet<>(names);
+        u.add("added");
+        check(user, "u", u, r);
+        assertGone(user, "u", oldU);
+
+        Path v = PathUtil.get(user.username, "v");
+        user.getByPath(v.resolve("c3")).join().get().remove(dir(user, "v"), v.resolve("c3"), user).join();
+        Set<String> vNames = new TreeSet<>(names);
+        vNames.remove("c3");
+        check(user, "v", vNames, r);
+        assertGone(user, "v", oldV);
+    }
+
+    @Test
+    public void moveIntoAndOutOfTree() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("a", network, false, user.mirrorBatId(), crypto).join();
+        user.getUserRoot().join().mkdir("b", network, false, user.mirrorBatId(), crypto).join();
+        Random r = new Random(3);
+        Set<String> a = new TreeSet<>(), b = new TreeSet<>();
+        List<String> names = IntStream.range(0, 40).mapToObj(i -> "m" + i).collect(Collectors.toList());
+        upload(user, "a", names);
+        a.addAll(names);
+        Path aPath = PathUtil.get(user.username, "a");
+        for (String name : names.subList(0, 20)) {
+            FileWrapper f = user.getByPath(aPath.resolve(name)).join().get();
+            f.moveTo(dir(user, "b"), dir(user, "a"), aPath.resolve(name), user, () -> Futures.of(true)).join();
+            a.remove(name);
+            b.add(name);
+        }
+        check(user, "a", a, r);
+        check(user, "b", b, r);
+    }
+}
