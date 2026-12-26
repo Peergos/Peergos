@@ -123,6 +123,8 @@ public class IdentityRecoveryTests {
         Assert.assertEquals("unset", user.recoveryKeyStatus().join());
         Assert.assertTrue(user.commitRecoveryKey(recoveryKey).join());
         Assert.assertEquals("set", user.recoveryKeyStatus().join());
+        Assert.assertTrue("an identity that never rotated has nothing to send for its key",
+                user.network.identityRouting.rotations(user.signer.publicKeyHash).join().isEmpty());
 
         UserContext thief = UserContext.signIn(username, password, UserTests::noMfa,
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
@@ -137,6 +139,9 @@ public class IdentityRecoveryTests {
         Assert.assertEquals(thief.signer.publicKeyHash, recovered.signer.publicKeyHash);
         UserTests.checkFileContents(data, recovered.getByPath(PathUtil.get(username, "secret.txt")).join().get(), recovered);
         Assert.assertEquals("set", recovered.recoveryKeyStatus().join());
+        List<SignedRecord> rotations = recovered.network.identityRouting.rotations(recovered.signer.publicKeyHash).join();
+        Assert.assertTrue(rotations.stream().anyMatch(r -> r instanceof IdentityRotation));
+        Assert.assertTrue(rotations.stream().allMatch(r -> r instanceof IdentityInception || r instanceof IdentityRotation));
 
         Assert.assertTrue("the thief's password no longer logs in", failed(() -> UserContext.signIn(username, "thiefs-password",
                 UserTests::noMfa, Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join()));

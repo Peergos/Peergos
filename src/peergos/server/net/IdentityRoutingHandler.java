@@ -104,7 +104,10 @@ public class IdentityRoutingHandler implements HttpHandler {
                         HttpUtil.replyErrorWithCode(exchange, 429, "Too many requests for routing records");
                         return;
                     }
-                    result = new CborObject.CborList(routing.records(identity(params)).join().stream()
+                    boolean rotationsOnly = params.containsKey("rotations");
+                    result = new CborObject.CborList((rotationsOnly ?
+                            routing.rotations(identity(params)) :
+                            routing.records(identity(params))).join().stream()
                             .map(RecordType::tag)
                             .collect(Collectors.toList()));
                     break;

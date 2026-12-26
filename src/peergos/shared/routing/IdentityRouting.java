@@ -47,6 +47,20 @@ public interface IdentityRouting {
     /** The identity's records, for a client to find its current key itself. */
     CompletableFuture<List<SignedRecord>> records(PublicKeyHash identity);
 
+    /** Only what decides the current key: nothing for an identity that never rotated, which most never do, else its
+     *  inception and rotations. */
+    default CompletableFuture<List<SignedRecord>> rotations(PublicKeyHash identity) {
+        return records(identity).thenApply(IdentityRouting::onlyRotations);
+    }
+
+    static List<SignedRecord> onlyRotations(List<SignedRecord> records) {
+        if (records.stream().noneMatch(r -> r instanceof IdentityRotation))
+            return Collections.emptyList();
+        return records.stream()
+                .filter(r -> r instanceof IdentityInception || r instanceof IdentityRotation)
+                .collect(Collectors.toList());
+    }
+
     /** Where to reach this server, for a link to carry. */
     CompletableFuture<ServerHint> hint();
 
@@ -341,7 +355,16 @@ public interface IdentityRouting {
 
         @Override
         public CompletableFuture<List<SignedRecord>> records(PublicKeyHash identity) {
-            return poster.get(Constants.IDENTITY_ROUTING_URL + "records?identity=" + identity)
+            return records("records?identity=" + identity);
+        }
+
+        @Override
+        public CompletableFuture<List<SignedRecord>> rotations(PublicKeyHash identity) {
+            return records("records?rotations=true&identity=" + identity);
+        }
+
+        private CompletableFuture<List<SignedRecord>> records(String query) {
+            return poster.get(Constants.IDENTITY_ROUTING_URL + query)
                     .thenApply(res -> ((CborObject.CborList) CborObject.fromByteArray(res)).value.stream()
                             .map(RecordType::untag)
                             .collect(Collectors.toList()));

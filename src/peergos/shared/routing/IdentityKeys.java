@@ -99,7 +99,7 @@ public interface IdentityKeys {
             if (failed != null && now - failed.left < FAILURE_MILLIS)
                 return cached != null ? Futures.of(cached.right) : Futures.errored(failed.right);
             // a home server without the routing log answers with no records, so the key in the hash is used
-            return routing.records(identity)
+            return routing.rotations(identity)
                     .thenCompose(records -> IdentityKeys.rotated(identity, records, hasher))
                     .thenApply(res -> {
                         synchronized (cache) {
