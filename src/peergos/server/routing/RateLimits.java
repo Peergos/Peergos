@@ -100,6 +100,13 @@ public class RateLimits {
             this.rate = rate;
         }
 
+        /** Takes tokens for what was already done, into debt if need be, for a cost known only afterwards. */
+        public synchronized void charge(K key, long tokens) {
+            long[] b = current(key, clock.getAsLong());
+            b[0] -= tokens;
+            buckets.put(key, b);
+        }
+
         /** Gives back tokens taken for something that was then refused. */
         public synchronized void give(K key, long tokens) {
             long[] b = buckets.get(key);

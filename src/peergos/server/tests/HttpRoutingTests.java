@@ -83,6 +83,7 @@ public class HttpRoutingTests {
         final RoutingReplica replica;
         final RoutingNode routing;
         final HttpServer server;
+        final RoutingHandler handler;
         final Set<Multihash> vouchFor = ConcurrentHashMap.newKeySet();
 
         Node() throws IOException {
@@ -97,7 +98,8 @@ public class HttpRoutingTests {
             routing = new RoutingNode(replica, crypto.hasher, System::currentTimeMillis, 100,
                     s -> AddressBucket.UNVERIFIED, peer -> new HttpRoutingPeer(peer, proxy), work);
             server = HttpServer.create(new InetSocketAddress("localhost", 0), 10);
-            server.createContext("/" + Constants.ROUTING_URL, new RoutingHandler(routing, vouchFor::contains));
+            handler = new RoutingHandler(routing, vouchFor::contains);
+            server.createContext("/" + Constants.ROUTING_URL, handler);
             server.setExecutor(Executors.newFixedThreadPool(4));
             server.start();
             ports.put(this.id, server.getAddress().getPort());
@@ -263,6 +265,20 @@ public class HttpRoutingTests {
                 new HttpRoutingPeer(a.id, new Proxy(unproven.peerId())).introduce(List.of(unproven))
                         .handle((o, t) -> t == null ? o : Outcome.Rejected).get(10, TimeUnit.SECONDS));
         Assert.assertFalse(a.replica.log(Subject.server(unproven.peerId())).exists());
+    }
+
+    @Test
+    public void recordsServedAreLimitedByTheirBytes() throws Exception {
+        Node a = new Node(), b = new Node(), c = new Node();
+        ServerInception x = ServerInception.build(key(), key().publicSigningKey, crypto.hasher).join().withProof(GOOD_PROOF);
+        Subject s = Subject.server(x.peerId());
+        a.replica.add(s, x);
+        Assert.assertEquals(1, b.peer(a).records(s).get(10, TimeUnit.SECONDS).size());
+        long share = RoutingHandler.UNPROVEN_SERVED_KIB.burst / RoutingNode.UNPROVEN_SHARE;
+        a.handler.chargeServed(b.id, share * 1024);
+        String refused = b.peer(a).records(s).handle((r, t) -> t == null ? "answered" : t.getMessage()).get(10, TimeUnit.SECONDS);
+        Assert.assertNotEquals("an unproven id past its share of bytes isn't served", "answered", refused);
+        Assert.assertEquals("another id still is", 1, c.peer(a).records(s).get(10, TimeUnit.SECONDS).size());
     }
 
     @Test

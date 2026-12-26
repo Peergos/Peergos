@@ -33,6 +33,12 @@ public class RoutingHandler implements HttpHandler {
     public static final RateLimits.Rate PAGES = new RateLimits.Rate(600, 100), UNPROVEN_PAGES = new RateLimits.Rate(60, 1_000);
     public static final RateLimits.Rate UNPROVEN_SCANS = new RateLimits.Rate(100, 1_000),
             UNPROVEN_RECORDS = new RateLimits.Rate(1_000, 50), UNPROVEN_OFFERS = new RateLimits.Rate(100, 1_000);
+    /** The bytes of records served to a caller, in KiB: a page or a batch of records is up to megabytes, so
+     *  counting calls doesn't bound the upload.
+     */
+    public static final RateLimits.Rate SERVED_KIB = new RateLimits.Rate(1024 * 1024, 1000, 32 * 1024),
+            UNPROVEN_SERVED_KIB = new RateLimits.Rate(128 * 1024, 1000, 2 * 1024);
+    private static final Set<String> SERVES_RECORDS = Set.of("records", "records-of", "page");
     /** A server introducing itself, on its own allowance: its peer id is free, but its proof of work isn't. */
     public static final RateLimits.Rate INTRODUCTIONS = new RateLimits.Rate(4, 15 * 60_000);
     public static final int MAX_INTRODUCTION = 64 * 1024, MAX_INTRODUCED = 16;
@@ -43,9 +49,9 @@ public class RoutingHandler implements HttpHandler {
     private final RoutingNode node;
     private final Predicate<Multihash> vouches;
     private final RateLimits.TokenBuckets<Multihash> scans, records, offers, unprovenScans, unprovenRecords, unprovenOffers,
-            pages, unprovenPages, introductions;
+            pages, unprovenPages, introductions, served, unprovenServed;
     /** Each unproven peer id's share of what all of them share, so one can't take it all. */
-    private final RateLimits.TokenBuckets<Multihash> scansShare, recordsShare, offersShare, pagesShare;
+    private final RateLimits.TokenBuckets<Multihash> scansShare, recordsShare, offersShare, pagesShare, servedShare;
 
     public RoutingHandler(RoutingNode node) {
         this(node, server -> false);
@@ -72,10 +78,33 @@ public class RoutingHandler implements HttpHandler {
         recordsShare = new RateLimits.TokenBuckets<>(share(UNPROVEN_RECORDS), clock);
         offersShare = new RateLimits.TokenBuckets<>(share(UNPROVEN_OFFERS), clock);
         pagesShare = new RateLimits.TokenBuckets<>(share(UNPROVEN_PAGES), clock);
+        served = new RateLimits.TokenBuckets<>(SERVED_KIB, clock);
+        unprovenServed = new RateLimits.TokenBuckets<>(UNPROVEN_SERVED_KIB, clock);
+        servedShare = new RateLimits.TokenBuckets<>(share(UNPROVEN_SERVED_KIB), clock);
     }
 
     private static RateLimits.Rate share(RateLimits.Rate pool) {
-        return new RateLimits.Rate(Math.max(1, pool.burst / RoutingNode.UNPROVEN_SHARE), pool.refillMillis * RoutingNode.UNPROVEN_SHARE);
+        int burst = Math.max(1, pool.burst / RoutingNode.UNPROVEN_SHARE);
+        if (pool.perRefill >= RoutingNode.UNPROVEN_SHARE)
+            return new RateLimits.Rate(burst, pool.refillMillis, pool.perRefill / RoutingNode.UNPROVEN_SHARE);
+        return new RateLimits.Rate(burst, pool.refillMillis * RoutingNode.UNPROVEN_SHARE);
+    }
+
+    /** Whether the caller has any of its allowance of served bytes left; what an answer costs is known only once built. */
+    public boolean mayServe(Multihash caller) {
+        if (node.isProvenServer(caller))
+            return served.has(caller);
+        return unprovenServed.has(POOL) && servedShare.has(caller);
+    }
+
+    public void chargeServed(Multihash caller, long bytes) {
+        long kib = (bytes + 1023) / 1024;
+        if (node.isProvenServer(caller)) {
+            served.charge(caller, kib);
+        } else {
+            unprovenServed.charge(POOL, kib);
+            servedShare.charge(caller, kib);
+        }
     }
 
     /** From the caller's share first, so an id past its share leaves the pool alone; a share is kept only for an id
@@ -150,8 +179,15 @@ public class RoutingHandler implements HttpHandler {
                 HttpUtil.replyErrorWithCode(exchange, 429, "Too many routing requests");
                 return;
             }
+            boolean servesRecords = SERVES_RECORDS.contains(method);
+            if (servesRecords && ! mayServe(caller.get())) {
+                HttpUtil.replyErrorWithCode(exchange, 429, "Too many routing records served");
+                return;
+            }
             Cborable res = handle(method, caller.get(), body);
             byte[] raw = res.serialize();
+            if (servesRecords)
+                chargeServed(caller.get(), raw.length);
             exchange.sendResponseHeaders(200, raw.length);
             exchange.getResponseBody().write(raw);
         } catch (Exception e) {
