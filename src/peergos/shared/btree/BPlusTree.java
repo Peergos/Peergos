@@ -88,47 +88,72 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
     }
 
     public abstract static class Node {
-        int id = -1;
-        int keyCount;
+        public int id = -1;
+        public int keyCount;
         // sized capacity + 1 so an insert can transiently overflow before splitting
-        final String[] keys;
+        public final String[] keys;
 
         Node(int capacity) {
             this.keys = new String[capacity + 1];
         }
 
-        abstract boolean isLeaf();
+        public abstract boolean isLeaf();
+
+        /** A copy that can be changed without changing this, with room for capacity entries. */
+        public abstract Node copy(int capacity);
     }
 
     public static final class LeafNode extends Node {
-        final Object[] values;
-        int prev = -1;
-        int next = -1;
+        public final Object[] values;
+        public int prev = -1;
+        public int next = -1;
 
-        LeafNode(int capacity) {
+        public LeafNode(int capacity) {
             super(capacity);
             this.values = new Object[capacity + 1];
         }
 
         @Override
-        boolean isLeaf() {
+        public boolean isLeaf() {
             return true;
+        }
+
+        @Override
+        public LeafNode copy(int capacity) {
+            LeafNode res = new LeafNode(Math.max(capacity, keyCount));
+            System.arraycopy(keys, 0, res.keys, 0, keyCount);
+            System.arraycopy(values, 0, res.values, 0, keyCount);
+            res.keyCount = keyCount;
+            res.id = id;
+            res.prev = prev;
+            res.next = next;
+            return res;
         }
     }
 
     public static final class InternalNode extends Node {
         // keyCount == child count; keys[i] <= every key in the subtree of children[i],
         // and keys[i] > every key in the subtree of children[i-1]
-        final int[] children;
+        public final int[] children;
 
-        InternalNode(int capacity) {
+        public InternalNode(int capacity) {
             super(capacity);
             this.children = new int[capacity + 1];
         }
 
         @Override
-        boolean isLeaf() {
+        public boolean isLeaf() {
             return false;
+        }
+
+        @Override
+        public InternalNode copy(int capacity) {
+            InternalNode res = new InternalNode(Math.max(capacity, keyCount));
+            System.arraycopy(keys, 0, res.keys, 0, keyCount);
+            System.arraycopy(children, 0, res.children, 0, keyCount);
+            res.keyCount = keyCount;
+            res.id = id;
+            return res;
         }
     }
 
@@ -162,7 +187,8 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
     private final int internalCapacity;
     private final int minLeafKeys;
     private final int minInternalChildren;
-    private int root;
+    // the root keeps its id for the life of the tree, so a store can keep it somewhere fixed
+    private final int root;
     private long size;
 
     /** Create a new empty tree. Capacities are max entries per leaf / max children per internal node. */
@@ -182,6 +208,11 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
 
     /** Reopen an existing tree from its root id. Counts entries by walking the leaf chain. */
     public BPlusTree(NodeStore store, int leafCapacity, int internalCapacity, int rootId) {
+        this(store, leafCapacity, internalCapacity, rootId, -1);
+    }
+
+    /** Reopen an existing tree from its root id, holding size entries, or counting them by walking the leaves if size is negative. */
+    public BPlusTree(NodeStore store, int leafCapacity, int internalCapacity, int rootId, long size) {
         if (leafCapacity < 2)
             throw new IllegalArgumentException("leafCapacity must be >= 2");
         if (internalCapacity < 3)
@@ -192,7 +223,7 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
         this.minLeafKeys = Math.max(1, leafCapacity / 4);
         this.minInternalChildren = Math.max(2, internalCapacity / 4);
         this.root = rootId;
-        this.size = computeSize();
+        this.size = size < 0 ? computeSize() : size;
     }
 
     public int rootId() {
@@ -214,7 +245,7 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
      */
 
     /** The index of the child whose subtree may contain key: the largest i with keys[i] <= key, else 0. */
-    private static int childIndex(InternalNode n, String key) {
+    public static int childIndex(InternalNode n, String key) {
         int lo = 1, hi = n.keyCount - 1, result = 0;
         while (lo <= hi) {
             int mid = (lo + hi) >>> 1;
@@ -322,7 +353,22 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
         return Math.max(minEach, Math.min(total - minEach, left));
     }
 
+    /** Move the root's contents to a new node, below a root with it as the only child, so the root can split. */
+    private Node pushDownRoot(Node rootNode, List<Step> path) {
+        Node moved = rootNode.copy(rootNode.isLeaf() ? leafCapacity : internalCapacity);
+        int movedId = store.allocate(moved);
+        InternalNode newRoot = new InternalNode(internalCapacity);
+        newRoot.keys[0] = moved.keys[0];
+        newRoot.children[0] = movedId;
+        newRoot.keyCount = 1;
+        store.write(root, newRoot);
+        path.add(new Step(newRoot, 0));
+        return moved;
+    }
+
     private void splitLeaf(LeafNode leaf, List<Step> path) {
+        if (path.isEmpty())
+            leaf = (LeafNode) pushDownRoot(leaf, path);
         int total = leaf.keyCount;
         int leftCount = splitPoint(total, 1);
         LeafNode right = new LeafNode(leafCapacity);
@@ -350,6 +396,8 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
     }
 
     private void splitInternal(InternalNode node, List<Step> path) {
+        if (path.isEmpty())
+            node = (InternalNode) pushDownRoot(node, path);
         int total = node.keyCount;
         int leftCount = splitPoint(total, 2);
         InternalNode right = new InternalNode(internalCapacity);
@@ -368,16 +416,6 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
     }
 
     private void insertIntoParent(List<Step> path, Node left, String separator, int rightId) {
-        if (path.isEmpty()) {
-            InternalNode newRoot = new InternalNode(internalCapacity);
-            newRoot.keys[0] = left.keys[0];
-            newRoot.children[0] = left.id;
-            newRoot.keys[1] = separator;
-            newRoot.children[1] = rightId;
-            newRoot.keyCount = 2;
-            root = store.allocate(newRoot);
-            return;
-        }
         Step step = path.remove(path.size() - 1);
         InternalNode parent = step.node;
         int at = step.childIndex + 1;
@@ -428,12 +466,16 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
     private void rebalanceAfterDelete(Node n, List<Step> path) {
         while (true) {
             if (path.isEmpty()) {
-                // n is the root: collapse it if it is an internal node with a single child
+                // n is the root: pull up its only child if it has just one
                 if (!n.isLeaf() && n.keyCount == 1) {
-                    InternalNode r = (InternalNode) n;
-                    int onlyChild = r.children[0];
-                    store.free(r.id);
-                    root = onlyChild;
+                    Node child = store.read(((InternalNode) n).children[0]);
+                    Node pulled = child.copy(child.isLeaf() ? leafCapacity : internalCapacity);
+                    if (pulled.isLeaf()) {
+                        ((LeafNode) pulled).prev = -1;
+                        ((LeafNode) pulled).next = -1;
+                    }
+                    store.free(child.id);
+                    store.write(root, pulled);
                 }
                 return;
             }

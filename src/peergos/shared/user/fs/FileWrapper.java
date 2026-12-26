@@ -157,6 +157,11 @@ public class FileWrapper {
         return pointer;
     }
 
+    /** Our entry in our parent: by name, as a directory tree finds it by that */
+    private NamedAbsoluteCapability linkInParent() {
+        return new NamedAbsoluteCapability(props.name, isLink() ? linkPointer.get().capability : pointer.capability);
+    }
+
     public RetrievedCapability getLinkPointer() {
         return linkPointer.get();
     }
@@ -267,7 +272,7 @@ public class FileWrapper {
                                                    Hasher hasher) {
         return getUpdated(version, network)
                 .thenCompose(fresh -> fresh.pointer.fileAccess.removeChildren(version, committer,
-                        Arrays.asList(child.isLink() ? child.linkPointer.get().capability : child.getPointer().capability),
+                        Arrays.asList(child.linkInParent()),
                         fresh.writableFilePointer(), fresh.entryWriter, network, random, hasher));
     }
 
@@ -458,10 +463,9 @@ public class FileWrapper {
         if (isReadable()) {
             Optional<SigningPrivateKeyAndPublicHash> childsEntryWriter = pointer.capability.wBaseKey
                     .map(wBase -> pointer.fileAccess.getSigner(pointer.capability.rBaseKey, wBase, entryWriter));
-            return pointer.fileAccess.getAllChildrenCapabilities(version, pointer.capability, hasher, network)
-                    .thenCompose(childCaps -> getFiles(owner(), childCaps.stream()
-                            .filter(c -> names.contains(c.name.name))
-                            .collect(Collectors.toSet()), childsEntryWriter, ownername, network, version)
+            return version.withWriter(owner(), pointer.capability.writer, network)
+                    .thenCompose(v -> pointer.fileAccess.getChildrenCapabilitiesByName(names, v, pointer.capability, hasher, network))
+                    .thenCompose(childCaps -> getFiles(owner(), childCaps, childsEntryWriter, ownername, network, version)
                             .thenCompose(p -> {
                                 if (! p.right.isEmpty()) {
                                     List<NamedAbsoluteCapability> dangling = p.right.stream()
@@ -1558,9 +1562,8 @@ public class FileWrapper {
         // so it must use the snapshot directly: withWriter() would try to re-take the lock and deadlock.
         Set<String> filenames = sortedChildren.stream().map(f -> f.filename).collect(Collectors.toSet());
         RetrievedCapability parentRc = parent.getPointer();
-        return parentRc.fileAccess.getAllChildrenCapabilitiesInSnapshot(parent.version, parentRc.capability, crypto.hasher, network)
+        return parentRc.fileAccess.getChildrenCapabilitiesByName(filenames, parent.version, parentRc.capability, crypto.hasher, network)
                 .thenCompose(caps -> network.retrieveAllMetadata(caps.stream()
-                        .filter(n -> filenames.contains(n.name.name))
                         .map(n -> n.cap)
                         .collect(Collectors.toList()), parent.version))
                 .thenApply(existing -> existing.left.stream()
@@ -2952,12 +2955,14 @@ public class FileWrapper {
                 currentProps.modified, currentProps.created, currentProps.isHidden,
                 currentProps.thumbnail, currentProps.streamSecret, currentProps.treeHash, currentProps.chunkSize);
         return nodeToUpdate.updateProperties(s, committer, us, entryWriter, newProps, userContext.network)
-                .thenCompose(updated -> parent.updateChildLinks(updated, committer,
-                        Arrays.asList(new Pair<>(us, new NamedAbsoluteCapability(newFilename, us,
-                                Optional.of(isDir),
-                                Optional.of(currentProps.mimeType),
-                                Optional.of(currentProps.created)))),
-                        userContext.network, userContext.crypto.random, userContext.crypto.hasher))
+                .thenCompose(updated -> parent.getUpdated(updated, userContext.network)
+                        .thenCompose(fresh -> fresh.pointer.fileAccess.renameChildLink(updated, committer,
+                                (WritableAbsoluteCapability) fresh.pointer.capability, fresh.signingPair(), currentProps.name, us,
+                                new NamedAbsoluteCapability(newFilename, us,
+                                        Optional.of(isDir),
+                                        Optional.of(currentProps.mimeType),
+                                        Optional.of(currentProps.created)),
+                                userContext.network, userContext.crypto.random, userContext.crypto.hasher)))
                 .thenCompose(v -> userContext.isSecretLink() ? Futures.of(v) :
                         userContext.sharedWithCache.rename(ourPath,
                                 ourPath.getParent().resolve(newFilename), v, committer, userContext.network))
@@ -3265,7 +3270,7 @@ public class FileWrapper {
                                                     // adding to the target changed the listing if it is also the parent's
                                                     .thenCompose(v3 -> parent.getUpdated(v3, net)
                                                             .thenCompose(freshParent -> freshParent.pointer.fileAccess
-                                                                    .removeChildren(v3, c, Arrays.asList(isLink() ? linkPointer.get().capability : getPointer().capability), freshParent.writableFilePointer(),
+                                                                    .removeChildren(v3, c, Arrays.asList(linkInParent()), freshParent.writableFilePointer(),
                                                                             freshParent.entryWriter, net, context.crypto.random, hasher)))
                                                     .thenCompose(v4 -> !ourFile || shared.isEmpty() ? Futures.of(v4) :
                                                             moveSharedWith(v4, c, ourPath, newPath, newName, shared, context))),
@@ -3286,7 +3291,7 @@ public class FileWrapper {
                                         .thenCompose(v2 -> v2.withWriter(owner(), parent.writer(), net)
                                                 .thenCompose(v3 -> parent.getUpdated(v3, net)
                                                         .thenCompose(freshParent -> freshParent.pointer.fileAccess
-                                                                .removeChildren(v3, c, isLink() ? Arrays.asList(linkPointer.get().capability) : Arrays.asList(getPointer().capability), freshParent.writableFilePointer(),
+                                                                .removeChildren(v3, c, Arrays.asList(linkInParent()), freshParent.writableFilePointer(),
                                                                         freshParent.entryWriter, net, context.crypto.random, hasher)))
                                                 .thenCompose(v4 -> IpfsTransaction.call(owner(),
                                                                 tid -> FileWrapper.deleteAllChunks(
@@ -3322,7 +3327,8 @@ public class FileWrapper {
         SigningPrivateKeyAndPublicHash from = parent.signingPair();
         SigningPrivateKeyAndPublicHash to = target.signingPair();
         WritableAbsoluteCapability movedCap = rootCap.withSigner(to.publicKeyHash);
-        boolean renamed = ! newName.equals(getName());
+        String oldName = getName();
+        boolean renamed = ! newName.equals(oldName);
         boolean ourFile = context.signer != null && owner.equals(context.signer.publicKeyHash);
         RelativeCapability newParentLink = new RelativeCapability(Optional.empty(),
                 target.getLocation().getMapKey(), target.writableFilePointer().bat, target.getParentKey(), Optional.empty());
@@ -3344,7 +3350,7 @@ public class FileWrapper {
                         Arrays.asList(new NamedRelativeCapability(newName, target.writableFilePointer().relativise(movedCap),
                                 Optional.of(isDirectory()), Optional.of(getFileProperties().mimeType), Optional.of(getFileProperties().created))),
                         target.writableFilePointer(), to, targetMirrorBatId, net, context.crypto))
-                .thenCompose(v7 -> parent.pointer.fileAccess.removeChildren(v7, c, Arrays.asList(rootCap),
+                .thenCompose(v7 -> parent.pointer.fileAccess.removeChildren(v7, c, Arrays.asList(new NamedAbsoluteCapability(oldName, rootCap)),
                         parent.writableFilePointer(), parent.entryWriter, net, context.crypto.random, hasher))
                 .thenCompose(v8 -> net.deleteAllChunksIfPresent(v8, c, owner, from, moved.moved, moved.movedValues, tid))
                 .thenCompose(v9 -> ! ourFile || shared.isEmpty() ? Futures.of(v9) :
@@ -3378,7 +3384,7 @@ public class FileWrapper {
         CryptreeNode.CapAndSigner newParent = new CryptreeNode.CapAndSigner(target.writableFilePointer(), to);
         RelativeCapability toTarget = new RelativeCapability(Optional.empty(), target.getLocation().getMapKey(),
                 target.writableFilePointer().bat, target.getParentKey(), Optional.empty());
-        AbsoluteCapability inParent = isLink() ? getLinkPointer().capability : getPointer().capability;
+        NamedAbsoluteCapability inParent = linkInParent();
         return v.withWriter(owner, parent.writer(), net)
                 .thenCompose(v1 -> v1.withWriter(owner, writer(), net))
                 .thenCompose(v1 -> v1.withWriter(owner, to.publicKeyHash, net))
@@ -3396,7 +3402,7 @@ public class FileWrapper {
                 .thenCompose(v3 -> parent.pointer.fileAccess.removeChildren(v3, c, Arrays.asList(inParent),
                         parent.writableFilePointer(), parent.entryWriter, net, crypto.random, crypto.hasher))
                 .thenCompose(v4 -> IpfsTransaction.call(owner,
-                        tid -> deleteAllChunks((WritableAbsoluteCapability) inParent, parent.signingPair(), tid, crypto.hasher, net, v4, c),
+                        tid -> deleteAllChunks((WritableAbsoluteCapability) inParent.cap, parent.signingPair(), tid, crypto.hasher, net, v4, c),
                         net.dhtClient))
                 .thenCompose(v5 -> context.isSecretLink() ? Futures.of(v5) :
                         context.sharedWithCache.clearSharedWith(ourPath, v5, c, net));
@@ -4165,7 +4171,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                         .thenCompose(v4 -> parent.getUpdated(v4, network)
                                                 .thenCompose(freshParent -> freshParent.pointer.fileAccess
                                                         .removeChildren(v4, c, childrenToDelete.stream()
-                                                                        .map(f -> f.isLink() ? f.linkPointer.get().capability : f.getPointer().capability)
+                                                                        .map(FileWrapper::linkInParent)
                                                                         .collect(Collectors.toList()),
                                                                 freshParent.writableFilePointer(),
                                                                 freshParent.entryWriter, network, context.crypto.random, hasher)))
@@ -4267,7 +4273,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                             signingPair(), tid, hasher, network, v1, c), network.dhtClient))
                             .thenCompose(v2 -> (writableParent ? v2.withWriter(owner(), parent.writer(), network)
                                                                  .thenCompose(v3 -> parent.getUpdated(v3, network).thenCompose(freshParent -> freshParent.pointer.fileAccess
-                                                                                    .removeChildren(v3, c, Arrays.asList(isLink() ? linkPointer.get().capability : getPointer().capability), parent.writableFilePointer(),
+                                                                                    .removeChildren(v3, c, Arrays.asList(linkInParent()), parent.writableFilePointer(),
                                                                                             parent.entryWriter, network, context.crypto.random, hasher))) :
                                     Futures.of(v2)))
                             .thenCompose(s -> context.isSecretLink() ? Futures.of(s) :

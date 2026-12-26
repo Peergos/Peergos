@@ -95,7 +95,7 @@ public class RemoveUnreachableChild {
             throw new IllegalStateException("No child named " + childName + " in " + parentPath + ". Present: "
                     + children.stream().map(c -> c.name.name).sorted().collect(Collectors.joining(", ")));
 
-        List<AbsoluteCapability> toRemove = new ArrayList<>();
+        List<NamedAbsoluteCapability> toRemove = new ArrayList<>();
         Set<PublicKeyHash> deadWriters = new LinkedHashSet<>();
         for (NamedAbsoluteCapability child : matching) {
             Optional<CryptreeNode> sameWriterNode = child.cap.writer.equals(parent.writer()) ?
@@ -104,7 +104,7 @@ public class RemoveUnreachableChild {
             if (child.cap.writer.equals(parent.writer()) && sameWriterNode.isEmpty()) {
                 System.out.println("Found " + parentPath.resolve(childName) + " in " + parentPath
                         + "'s writing space, with its metadata missing");
-                toRemove.add(child.cap);
+                toRemove.add(child);
                 continue;
             }
             PublicKeyHash childWriter = sameWriterNode.isPresent() ?
@@ -118,7 +118,7 @@ public class RemoveUnreachableChild {
                         + " still has a pointer. Delete it in the app rather than with this.");
             System.out.println("Found " + parentPath.resolve(childName) + " in writing space " + childWriter
                     + ", which has no pointer");
-            toRemove.add(child.cap);
+            toRemove.add(child);
             deadWriters.add(childWriter);
         }
 
