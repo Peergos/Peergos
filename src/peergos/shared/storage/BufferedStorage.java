@@ -25,6 +25,10 @@ public class BufferedStorage extends DelegatingStorage {
     /** Blocks taken out of the buffer for a commit that hasn't landed yet. They are still ours to serve:
      *  until the server has them, a reader that goes looking would find them in neither place. */
     private final Map<Cid, OpLog.BlockWrite> inFlight = new LinkedHashMap<>();
+    /** Why the commits that took these blocks failed. An operation still running can go on to read a block of one
+     *  refused in the background, before any commit reports it, and must fail with the refusal, rather than as
+     *  a block that is missing. */
+    private final Map<Cid, Throwable> failed = new HashMap<>();
     /** Small cbor blocks of commits that landed. An update too big for one commit goes on to read
      *  the champ nodes it has just committed, and without these each is a round trip. */
     private final LinkedHashMap<Cid, byte[]> committed = new LinkedHashMap<>(16, 0.75f, true);
@@ -411,7 +415,15 @@ public class BufferedStorage extends DelegatingStorage {
         byte[] landed = recentlyCommitted(hash);
         if (landed != null)
             return Futures.of(Optional.of(landed));
-        return target.getRaw(owner, hash, bat);
+        return target.getRaw(owner, hash, bat).thenCompose(res -> {
+            if (res.isPresent())
+                return Futures.of(res);
+            Throwable failure;
+            synchronized (storage) {
+                failure = failed.get(hash);
+            }
+            return failure != null ? Futures.errored(failure) : Futures.of(res);
+        });
     }
 
     @Override
@@ -460,9 +472,10 @@ public class BufferedStorage extends DelegatingStorage {
         }
     }
 
-    public void commitFinished(Set<Cid> claimed, boolean landed) {
+    public void commitFinished(Set<Cid> claimed, boolean landed, Optional<Throwable> failure) {
         synchronized (storage) {
             for (Cid cid : claimed) {
+                failure.ifPresent(t -> failed.put(cid, t));
                 OpLog.BlockWrite block = inFlight.remove(cid);
                 if (block == null)
                     continue;
@@ -732,6 +745,7 @@ public class BufferedStorage extends DelegatingStorage {
         synchronized (storage) {
             storage.clear();
             inFlight.clear();
+            failed.clear();
             inFlightBytes = 0;
             committed.clear();
             committedBytes = 0;

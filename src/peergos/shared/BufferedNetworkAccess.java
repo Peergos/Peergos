@@ -417,12 +417,12 @@ public class BufferedNetworkAccess extends NetworkAccess {
                     return Futures.reduceAll(sends, true, (done, send) -> send.send().thenApply(b -> done && b), (a, b) -> a && b);
                 })
                 .thenApply(x -> {
-                    finishCommit(sealed, toCommit, claimed, x, inBackground);
+                    finishCommit(sealed, toCommit, claimed, x, Optional.empty(), inBackground);
                     return commitWatcher.get();
                 }).thenApply(res::complete)
                 .exceptionally(t -> {
                     sends.forEach(OwnerCommit::abandon);
-                    finishCommit(sealed, toCommit, claimed, false, inBackground);
+                    finishCommit(sealed, toCommit, claimed, false, Optional.of(t), inBackground);
                     res.completeExceptionally(t);
                     return true;
                 });
@@ -433,9 +433,10 @@ public class BufferedNetworkAccess extends NetworkAccess {
                                            Set<PublicKeyHash> committed,
                                            Set<Cid> claimed,
                                            boolean landed,
+                                           Optional<Throwable> failure,
                                            boolean inBackground) {
         pointerBuffer.removeCommitted(sealed);
-        blockBuffer.commitFinished(claimed, landed);
+        blockBuffer.commitFinished(claimed, landed, failure);
         // the next commit collects what this leaves, once nothing unlinked is in the buffer
         if (! inBackground)
             blockBuffer.gc(pointerBuffer.getRoots(), committed);
