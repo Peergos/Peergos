@@ -8,6 +8,7 @@ import peergos.shared.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.crypto.symmetric.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.mutable.*;
 import peergos.shared.routing.*;
@@ -195,6 +196,40 @@ public class IdentityRecoveryTests {
         Assert.assertTrue(failed(() -> user.commitRecoveryKey("zoo-zone-zero-youth-young-you-yellow").join()));
         UserContext.recoverAccount(username, recoveryKey, "new-password", "zoo-zone-zero-youth-young-you-yellow",
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+    }
+
+    @Test
+    public void aCommitWithoutTheIdentitysSignatureStoresNothing() throws Exception {
+        String username = "forged" + (System.currentTimeMillis() % 100_000);
+        NetworkAccess net = Builder.buildLocalJavaNetworkAccess(port).join();
+        UserContext user = UserContext.signUp(username, "password", "", net, crypto).join();
+        PublicKeyHash identity = user.signer.publicKeyHash;
+        PublicSigningKey pub = net.dhtClient.getSigningKey(identity, identity).join().get();
+        Multihash home = net.identityRouting.status(identity).join().server.get();
+        Random r = new Random(5);
+        BoxingKeyPair any = BoxingKeyPair.randomCurve25519(crypto.random, crypto.boxer);
+        RecoveryCopy junk = RecoveryCopy.build(new UserStaticData.EntryPoints(1, List.of(), Optional.empty(), Optional.empty()),
+                any.publicBoxingKey, crypto).join();
+        for (int i = 0; i < 25; i++) {
+            byte[] next = new byte[32], sig = new byte[peergos.shared.crypto.asymmetric.slhdsa.Slhdsa.SIGNATURE_BYTES];
+            r.nextBytes(next);
+            r.nextBytes(sig);
+            IdentityInception forged = new IdentityInception(pub, List.of(home), next, sig, Optional.empty());
+            Assert.assertTrue(failed(() -> net.identityRouting.commit(forged,
+                    RecoveryCopy.WrappedKey.wrap(any, SymmetricKey.random()), junk).join()));
+        }
+
+        String recoveryKey = "abandon-ability-able-about-above-absent-absorb";
+        Assert.assertTrue(user.commitRecoveryKey(recoveryKey).join());
+        RecoveryKey derived = RecoveryKey.derive(recoveryKey, identity, crypto).join();
+        byte[] request = derived.nextIdentity.secretSigningKey.signMessage(
+                new IdentityRouting.RecoveryRequest(identity, System.currentTimeMillis()).serialize(), SigningDomain.RECOVERY_REQUEST).join();
+        IdentityRouting.RecoveryData data = net.identityRouting.recoveryData(identity, derived.nextIdentity.publicSigningKey, request).join();
+        Assert.assertEquals("only the owner's copy", 1, data.copies.size());
+        RecoveryCopy own = RecoveryCopy.build(new UserStaticData.EntryPoints(1, List.of(), Optional.empty(), Optional.empty()),
+                data.wrapped.publicKey, crypto).join();
+        Assert.assertTrue(net.identityRouting.addRecoveryCopy(identity,
+                user.signer.secret.signMessage(own.serialize(), SigningDomain.RECOVERY_COPY).join()).join());
     }
 
     @Test

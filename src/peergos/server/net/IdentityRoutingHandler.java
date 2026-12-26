@@ -26,8 +26,16 @@ public class IdentityRoutingHandler implements HttpHandler {
      */
     public static final peergos.server.routing.RateLimits.Rate RECORDS_PER_ADDRESS = new peergos.server.routing.RateLimits.Rate(120, 500);
 
+    /** Requests from one address that check a signature or store something. Rare for a user, so a client behind a
+     *  proxy that sends no forwarded address, which all look local, is not limited.
+     */
+    public static final peergos.server.routing.RateLimits.Rate WRITES_PER_ADDRESS = new peergos.server.routing.RateLimits.Rate(30, 2_000);
+    private static final Set<String> WRITES = Set.of("commit", "migrate", "copy", "recovery-data", "recover", "add-hint", "move");
+
     private final IdentityRouting routing;
     private final boolean isPublicServer;
+    private final peergos.server.routing.RateLimits.TokenBuckets<String> writeRequests =
+            new peergos.server.routing.RateLimits.TokenBuckets<>(WRITES_PER_ADDRESS, System::currentTimeMillis);
     private final peergos.server.routing.RateLimits.TokenBuckets<String> recordRequests =
             new peergos.server.routing.RateLimits.TokenBuckets<>(RECORDS_PER_ADDRESS, System::currentTimeMillis);
 
@@ -76,6 +84,13 @@ public class IdentityRoutingHandler implements HttpHandler {
             if (! HttpUtil.allowedQuery(exchange, isPublicServer)) {
                 exchange.sendResponseHeaders(405, 0);
                 return;
+            }
+            if (WRITES.contains(method)) {
+                String client = client(exchange);
+                if (! client.equals("local") && ! writeRequests.tryTake(client)) {
+                    HttpUtil.replyErrorWithCode(exchange, 429, "Too many routing requests");
+                    return;
+                }
             }
             Cborable result;
             switch (method) {

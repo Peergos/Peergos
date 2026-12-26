@@ -28,6 +28,8 @@ import java.util.stream.*;
 public class HostedIdentityRouting implements IdentityRouting {
     private static final Logger LOG = Logging.LOG();
     public static final int MAX_COPIES_PER_DAY = 20, MAX_COPIES = 1_000;
+    /** An honest copy, of a few entry points, is under 10 KiB. */
+    public static final int MAX_COPY_BYTES = 64 * 1024;
     private static final long OFFER_TIMEOUT_SECONDS = 10;
     /** Lookups on other servers, which anyone can ask for, so they aren't a way to make this server call others. */
     public static final RateLimits.Rate REMOTE_LOOKUPS = new RateLimits.Rate(120, 500);
@@ -137,28 +139,39 @@ public class HostedIdentityRouting implements IdentityRouting {
             String username = hostedUser(identity);
             if (! core.getPublicKeyHash(username).join().equals(Optional.of(identity)))
                 throw new IllegalStateException("Not the current identity key of " + username);
-            // stored before the inception is taken, so a crash cannot leave it committed without them; the lock keeps
-            // a concurrent commit of a different recovery key from storing them too
+            checkCopy(copy);
+            if (! r.replica.isValid(inception))
+                throw new IllegalStateException("Invalid inception");
+            // the lock keeps a concurrent commit of a different recovery key from storing its data too
             synchronized (r.admissions) {
                 Optional<IdentityInception> held = log(identity)
                         .flatMap(IdentityLog::inception)
                         .map(v -> v.record);
-                if (held.isPresent()) {
-                    if (sameCommitment(held.get(), inception))
-                        return Futures.of(true);
+                if (held.isPresent() && ! sameCommitment(held.get(), inception))
                     throw new IllegalStateException("This identity has already committed to a different recovery key");
+                if (held.isEmpty()) {
+                    Outcome res = r.admissions.submit(inception);
+                    if (res != Outcome.Added && res != Outcome.Duplicate)
+                        throw new IllegalStateException("The inception was not taken: " + res);
                 }
+                // stored only once the inception is taken. A retry, freshly signed, stores them if a crash came
+                // between; the held inception is public, so a replay of it must not.
+                if (held.isPresent() && held.get().equals(inception))
+                    return Futures.of(true);
+                byte[] id = recoveryId(identity);
                 JdbcRoutingStore store = r.replica.store();
-                store.putRecoveryKey(recoveryId(identity), inception.next, wrapped.serialize());
-                store.addRecoveryCopy(recoveryId(identity), System.currentTimeMillis(), copy.serialize());
-                Outcome res = r.admissions.submit(inception);
-                if (res != Outcome.Added && res != Outcome.Duplicate)
-                    throw new IllegalStateException("The inception was not taken: " + res);
+                if (store.getRecoveryKey(id, inception.next).isEmpty())
+                    store.putRecoveryData(id, inception.next, wrapped.serialize(), System.currentTimeMillis(), copy.serialize());
             }
             return Futures.of(true);
         } catch (Exception e) {
             return Futures.errored(e);
         }
+    }
+
+    private static void checkCopy(RecoveryCopy copy) {
+        if (copy.serialize().length > MAX_COPY_BYTES)
+            throw new IllegalStateException("Recovery copy too large");
     }
 
     /** Signatures are randomised, so a client's retry is a different record committing to the same keys. */
@@ -226,6 +239,7 @@ public class HostedIdentityRouting implements IdentityRouting {
             hostedUser(identity);
             byte[] raw = currentKey(identity).unsignMessage(signedCopy, SigningDomain.RECOVERY_COPY).join();
             RecoveryCopy copy = RecoveryCopy.fromCbor(CborObject.fromByteArray(raw));
+            checkCopy(copy);
             long now = System.currentTimeMillis();
             byte[] id = recoveryId(identity);
             if (store.countRecoveryCopies(id, now - 24 * 3600_000L) >= MAX_COPIES_PER_DAY
@@ -271,20 +285,23 @@ public class HostedIdentityRouting implements IdentityRouting {
             ServerRouting r = running();
             String username = hostedUser(identity);
             Subject s = Subject.identity(identity);
-            IdentityLog log = log(identity).orElseThrow(() -> new IllegalStateException("No recovery key is committed"));
-            byte[] hash = r.replica.hash(rotation);
-            if (log.held().stream().anyMatch(v -> Arrays.equals(v.hash, hash)))
-                return Futures.of(true);
-            IdentityLog after = (IdentityLog) r.replica.preview(s, List.of(rotation));
-            if (! after.currentKey().equals(Optional.of(rotation.to)) || after.isFrozen())
-                throw new IllegalStateException("Not a rotation to the committed key");
-            account.removeAllMfa(username);
-            JdbcRoutingStore store = r.replica.store();
-            store.putRecoveryKey(recoveryId(identity), rotation.next, wrapped.serialize());
-            store.addRecoveryCopy(recoveryId(identity), System.currentTimeMillis(), copy.serialize());
-            Outcome res = r.replica.add(s, rotation);
-            if (res != Outcome.Added)
-                throw new IllegalStateException("The rotation was not taken: " + res);
+            checkCopy(copy);
+            // one at a time, as two rotations from one key would freeze the identity
+            synchronized (r.admissions) {
+                IdentityLog log = log(identity).orElseThrow(() -> new IllegalStateException("No recovery key is committed"));
+                byte[] hash = r.replica.hash(rotation);
+                if (log.held().stream().anyMatch(v -> Arrays.equals(v.hash, hash)))
+                    return Futures.of(true);
+                IdentityLog after = (IdentityLog) r.replica.preview(s, List.of(rotation));
+                if (! after.currentKey().equals(Optional.of(rotation.to)) || after.isFrozen())
+                    throw new IllegalStateException("Not a rotation to the committed key");
+                Outcome res = r.replica.add(s, rotation);
+                if (res != Outcome.Added)
+                    throw new IllegalStateException("The rotation was not taken: " + res);
+                account.removeAllMfa(username);
+                r.replica.store().putRecoveryData(recoveryId(identity), rotation.next, wrapped.serialize(),
+                        System.currentTimeMillis(), copy.serialize());
+            }
             return Futures.of(true);
         } catch (Exception e) {
             return Futures.errored(e);
