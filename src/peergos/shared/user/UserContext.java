@@ -4697,6 +4697,21 @@ public class UserContext {
     /** Answer a request from an existing mutual friend. They already have everything an accept would give them, so
      *  only send the reply, which also means nothing accumulates if it has to be retried.
      */
+    /** A friend whose keys all rotated, after a recovery, sends us their new sharing directory for us, as the one we
+     *  hold no longer resolves. It must be owned by their identity, as any entry point from a friend.
+     */
+    private CompletableFuture<Boolean> adoptSharingDir(EntryPoint theirs) {
+        TrieNode held = entrie.getChildNode(theirs.ownerName);
+        if (held instanceof FriendSourcedTrieNode && ((FriendSourcedTrieNode) held).sharedDir().equals(theirs))
+            return Futures.of(true);
+        return addExternalEntryPoint(theirs)
+                .thenCompose(x -> retrieveAndAddEntryPointToTrie(entrie, theirs))
+                .thenApply(root -> {
+                    entrie = root;
+                    return true;
+                });
+    }
+
     private CompletableFuture<Boolean> reaffirmFollowRequest(FollowRequestWithCipherText request, FileWrapper ourDirForThem) {
         EntryPoint theirs = request.req.entry.get();
         EntryPoint ours = new EntryPoint(ourDirForThem.getPointer().capability.readOnly(), username);
@@ -5369,7 +5384,7 @@ public class UserContext {
     }
 
     public CompletableFuture<Snapshot> reSendAllSharesAndLinksRecursive(Path start, Snapshot in, Committer c) {
-        return sharedWithCache.getAllDescendantShares(start, in)
+        return (start.getParent() == null ? sharedWithCache.getAllShares(username, in) : sharedWithCache.getAllDescendantShares(start, in))
                 .thenCompose(toReshare -> (toReshare.isEmpty() ?
                         Futures.of(Collections.<String>emptySet()) :
                         sharingDirNames(in))
@@ -5820,7 +5835,11 @@ public class UserContext {
     private CompletableFuture<Set<String>> followingIfNeeded(List<FollowRequestWithCipherText> requests, Set<String> pendingOut) {
         if (requests.stream().allMatch(p -> pendingOut.contains(p.req.entry.get().ownerName)))
             return Futures.of(Collections.emptySet());
-        return getFollowing();
+        // with those whose entry point no longer resolves, as after all their keys rotated
+        return getFollowing().thenCompose(following -> getUserRoot()
+                .thenCompose(this::getFriendsEntryPoints)
+                .thenApply(held -> Stream.concat(following.stream(), held.stream().map(e -> e.ownerName))
+                        .collect(Collectors.toSet())));
     }
 
     private CompletableFuture<List<FollowRequestWithCipherText>> handleFollowRequests(List<FollowRequestWithCipherText> withDecrypted,
@@ -5940,7 +5959,8 @@ public class UserContext {
                         (b, p) -> replyToFollowRequest(p, false, false).exceptionally(t -> false),
                         (a, b) -> a))
                 .thenCompose(x -> Futures.reduceAll(toReaffirm, true,
-                        (b, p) -> reaffirmFollowRequest(p, followerRoots.get(p.req.entry.get().ownerName))
+                        (b, p) -> adoptSharingDir(p.req.entry.get())
+                                .thenCompose(y -> reaffirmFollowRequest(p, followerRoots.get(p.req.entry.get().ownerName)))
                                 .exceptionally(t -> false),
                         (a, b) -> a))
                 .thenCompose(x -> Futures.reduceAll(latestReplies.values(), true,
@@ -7167,6 +7187,7 @@ public class UserContext {
                                                                 String recoveryKey,
                                                                 String newPassword,
                                                                 String newRecoveryKey,
+                                                                boolean passwordStolen,
                                                                 NetworkAccess network,
                                                                 Crypto crypto,
                                                                 Consumer<String> progress) {
@@ -7202,8 +7223,85 @@ public class UserContext {
                         LOG.log(Level.WARNING, "Couldn't sign the friend links again after recovery", t);
                         return false;
                     })
-                    .thenApply(x -> context);
+                    .thenCompose(x -> passwordStolen ? context.rotateAllKeys(newPassword, progress) : Futures.of(context));
         });
+    }
+
+    /** After a recovery from a thief who had our password, and with it our home's keys: every key below our home is
+     *  replaced, as a revoke of write access does, and each old writer is taken away, as a writer's key is held
+     *  encrypted under keys the thief has, so replacing writers alone would not keep them out. Files' data keys are
+     *  only marked dirty, so the thief can still read what they could already. Then shares, links and published files
+     *  are sent again, and each friend is sent our new sharing directory for them, which their client takes in place
+     *  of the old one.
+     */
+    public CompletableFuture<UserContext> rotateAllKeys(String password, Consumer<String> progress) {
+        PublicKeyHash owner = signer.publicKeyHash;
+        Map<PublicKeyHash, PublicKeyHash> rotatedSigners = new HashMap<>();
+        Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> noMfa =
+                req -> Futures.errored(new IllegalStateException("No second factor after recovery"));
+        return getUserRoot().thenCompose(home -> getWriterQuotas(owner).thenCompose(quotas -> {
+            WritableAbsoluteCapability oldCap = home.writableFilePointer();
+            SigningPrivateKeyAndPublicHash oldSigner = home.signingPair();
+            progress.accept("Replacing every key in your drive");
+            return writeSynchronizer.applyComplexComputation(owner, signer,
+                            (s, c) -> CryptreeNode.initAndAuthoriseSigner(owner, signer, SigningKeyPair.randomWriter(crypto), network, s, c)
+                                    .thenCompose(made -> {
+                                        SigningPrivateKeyAndPublicHash newSigner = made.right;
+                                        rotatedSigners.put(oldSigner.publicKeyHash, newSigner.publicKeyHash);
+                                        WritableAbsoluteCapability newCap = new WritableAbsoluteCapability(owner, newSigner.publicKeyHash,
+                                                crypto.random.randomBytes(RelativeCapability.MAP_KEY_LENGTH), Optional.of(Bat.random(crypto.random)),
+                                                SymmetricKey.random(), SymmetricKey.random());
+                                        // the home has no parent: its writer is owned by the identity
+                                        CryptreeNode.CapAndSigner identity = new CryptreeNode.CapAndSigner(new WritableAbsoluteCapability(owner, owner,
+                                                crypto.random.randomBytes(RelativeCapability.MAP_KEY_LENGTH), Optional.empty(),
+                                                SymmetricKey.random(), SymmetricKey.random()), signer);
+                                        return home.getPointer().fileAccess.rotateAllKeys(true, new CryptreeNode.CapAndSigner(oldCap, oldSigner),
+                                                        new CryptreeNode.CapAndSigner(newCap, newSigner), identity, identity, Optional.empty(),
+                                                        Optional.empty(), mirrorBatId(), true, rotatedSigners, network, crypto, made.left, c)
+                                                .thenCompose(rotated -> IpfsTransaction.call(owner, tid -> FileWrapper.deleteAllChunks(oldCap,
+                                                        oldSigner, true, tid, crypto.hasher, network, rotated.left, c), network.dhtClient))
+                                                .thenCompose(v -> CryptreeNode.deAuthoriseSigner(owner, signer, oldSigner.publicKeyHash, network, v, c))
+                                                .thenApply(v -> new Pair<>(v, newCap));
+                                    }))
+                    .thenCompose(done -> carryOverWriterQuotas(quotas, rotatedSigners)
+                            .thenCompose(x -> replaceHomeEntryPoint(password, noMfa, oldCap, done.right)));
+        })).thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
+                .thenCompose(ctx -> ctx.sendAgainAfterRotatingAllKeys(progress).thenApply(x -> ctx));
+    }
+
+    private CompletableFuture<Boolean> sendAgainAfterRotatingAllKeys(Consumer<String> progress) {
+        progress.accept("Sending your shares and links again");
+        return getUserRoot()
+                .thenCompose(home -> writeSynchronizer.applyComplexUpdate(signer.publicKeyHash, home.signingPair(),
+                        (s, c) -> reSendAllSharesAndLinksRecursive(PathUtil.get(username), s, c)))
+                .thenCompose(x -> republish())
+                .thenCompose(x -> writeRecoveryCopy(entryPoints.get(), signer, network, crypto))
+                .thenCompose(x -> {
+                    progress.accept("Sending your friends their new folders");
+                    return sendSharingDirsAgain();
+                });
+    }
+
+    /** As a request to a friend, which their client answers as for someone it is already friends with, taking the
+     *  directory in place of the one it held. Pending, so that their answer is taken as a reply.
+     */
+    private CompletableFuture<Boolean> sendSharingDirsAgain() {
+        return getSharingFolder().thenCompose(sharing -> getFollowing().thenCompose(following -> getFollowerNames()
+                .thenCompose(followers -> Futures.reduceAll(following.stream()
+                                .filter(followers::contains)
+                                .collect(Collectors.toList()), true,
+                        (b, name) -> Futures.asyncExceptionally(() -> sharing.getChild(name, crypto.hasher, network)
+                                        .thenCompose(dir -> dir.isEmpty() ?
+                                                Futures.of(false) :
+                                                channelTo(name).thenCompose(channel -> changePendingSocialState(current -> current.withPending(name))
+                                                        .thenCompose(x -> sendOn(channel, new FollowRequest(
+                                                                Optional.of(new EntryPoint(dir.get().getPointer().capability.readOnly(), username)),
+                                                                Optional.of(SymmetricKey.random())), 3)))),
+                                t -> {
+                                    LOG.log(Level.WARNING, "Couldn't send " + name + " our new sharing directory for them", t);
+                                    return Futures.of(false);
+                                }),
+                        (a, b) -> a && b))));
     }
 
     /** Every copy that decrypts counts, newest first: one a thief wrote can add an entry point but not hide ours. */

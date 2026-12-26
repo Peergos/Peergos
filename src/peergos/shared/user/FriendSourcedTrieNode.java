@@ -34,6 +34,10 @@ public class FriendSourcedTrieNode implements TrieNode {
         this.groupAdder = groupAdder;
     }
 
+    public EntryPoint sharedDir() {
+        return sharedDir;
+    }
+
     public interface GroupAdder {
         CompletableFuture<Snapshot> add(CapabilityWithPath cap, String owner, NetworkAccess network, Snapshot s, Committer c);
     }
