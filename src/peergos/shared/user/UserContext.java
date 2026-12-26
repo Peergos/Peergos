@@ -5960,6 +5960,10 @@ public class UserContext {
                         (a, b) -> a))
                 .thenCompose(x -> Futures.reduceAll(toReaffirm, true,
                         (b, p) -> adoptSharingDir(p.req.entry.get())
+                                .exceptionally(t -> {
+                                    LOG.log(Level.WARNING, "Couldn't take the sharing directory " + p.req.entry.get().ownerName + " sent", t);
+                                    return false;
+                                })
                                 .thenCompose(y -> reaffirmFollowRequest(p, followerRoots.get(p.req.entry.get().ownerName)))
                                 .exceptionally(t -> false),
                         (a, b) -> a))

@@ -570,13 +570,11 @@ public class JdbcRoutingStore {
      * @param aliasesOnly subjects that keep their own logs, with keys that now resolve to them
      */
     public void putLegacy(List<Legacy> entries, List<Subject> removed, List<Legacy> aliasesOnly, Optional<byte[]> pin) {
-        try (Connection c = getConnection();
-             PreparedStatement legacy = c.prepareStatement(PUT_LEGACY);
-             PreparedStatement delete = c.prepareStatement(DELETE_LEGACY);
-             PreparedStatement alias = c.prepareStatement(PUT_ALIAS);
-             PreparedStatement meta = c.prepareStatement(SET_META)) {
-            c.setAutoCommit(false);
-            try {
+        transact(c -> {
+            try (PreparedStatement legacy = c.prepareStatement(PUT_LEGACY);
+                 PreparedStatement delete = c.prepareStatement(DELETE_LEGACY);
+                 PreparedStatement alias = c.prepareStatement(PUT_ALIAS);
+                 PreparedStatement meta = c.prepareStatement(SET_META)) {
                 for (Subject r : removed) {
                     delete.setInt(1, r.kind);
                     delete.setBytes(2, r.idBytes());
@@ -609,17 +607,8 @@ public class JdbcRoutingStore {
                     meta.setBytes(2, pin.get());
                     meta.executeUpdate();
                 }
-                c.commit();
-            } catch (SQLException e) {
-                c.rollback();
-                throw e;
-            } finally {
-                c.setAutoCommit(true);
             }
-        } catch (SQLException e) {
-            LOG.log(Level.WARNING, e.getMessage(), e);
-            throw new RuntimeException(e);
-        }
+        });
     }
 
     public Optional<CborObject> getLegacy(Subject s) {
@@ -821,11 +810,9 @@ public class JdbcRoutingStore {
 
     /** A commitment's wrapped key and a recovery copy, both or neither. */
     public void putRecoveryData(byte[] identity, byte[] commitment, byte[] wrapped, long created, byte[] copy) {
-        try (Connection c = getConnection();
-             PreparedStatement key = c.prepareStatement(PUT_RECOVERY_KEY);
-             PreparedStatement insert = c.prepareStatement(ADD_RECOVERY_COPY)) {
-            c.setAutoCommit(false);
-            try {
+        transact(c -> {
+            try (PreparedStatement key = c.prepareStatement(PUT_RECOVERY_KEY);
+                 PreparedStatement insert = c.prepareStatement(ADD_RECOVERY_COPY)) {
                 key.setBytes(1, identity);
                 key.setBytes(2, commitment);
                 key.setBytes(3, wrapped);
@@ -834,17 +821,8 @@ public class JdbcRoutingStore {
                 insert.setLong(2, created);
                 insert.setBytes(3, copy);
                 insert.executeUpdate();
-                c.commit();
-            } catch (SQLException e) {
-                c.rollback();
-                throw e;
-            } finally {
-                c.setAutoCommit(true);
             }
-        } catch (SQLException e) {
-            LOG.log(Level.WARNING, e.getMessage(), e);
-            throw new RuntimeException(e);
-        }
+        });
     }
 
     public Optional<byte[]> getRecoveryKey(byte[] identity, byte[] commitment) {
