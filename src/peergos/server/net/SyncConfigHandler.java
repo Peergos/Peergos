@@ -431,6 +431,8 @@ public class SyncConfigHandler implements HttpHandler {
                     p.put("msg", ps.getStatusAndTime());
                     p.put("state", ps.getStatus().name());
                     ps.getError().ifPresent(err -> p.put("error", err));
+                    if (ps.getError().filter(SyncSummary::unreachable).isPresent())
+                        p.put("unreachable", true);
                     pairs.add(p);
                     pairStates.add(ps.getStatus());
                     folders.add(ps);
@@ -452,6 +454,9 @@ public class SyncConfigHandler implements HttpHandler {
                 summary.attention.ifPresent(text -> reply.put("attention", text));
                 reply.put("tone", summary.tone);
                 error.ifPresent(err -> reply.put("error", err));
+                // the error is the missing connection, which the page waits for as the summary does
+                if (error.filter(SyncSummary::unreachable).isPresent())
+                    reply.put("unreachable", true);
                 reply.put("pairs", pairs);
                 byte[] res = JSONParser.toString(reply).getBytes(StandardCharsets.UTF_8);
                 exchange.sendResponseHeaders(200, res.length);

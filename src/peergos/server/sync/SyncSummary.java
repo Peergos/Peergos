@@ -78,7 +78,7 @@ public class SyncSummary {
 
     /** No answer from the server: no way to it, in the words a pass on android leaves or by the exception a
      *  desktop one does, or a connection that timed out or was closed before the answer came. */
-    private static boolean unreachable(String error) {
+    public static boolean unreachable(String error) {
         return error.equals(DirectorySync.UNREACHABLE) || RetryStorage.isOffline(error)
                 || error.contains("SocketTimeoutException") || error.contains("header parser received no bytes");
     }
