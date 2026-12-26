@@ -18,6 +18,7 @@ import peergos.shared.storage.*;
 
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 import java.util.function.*;
 
 public class RoutingReplicaTests {
@@ -129,6 +130,40 @@ public class RoutingReplicaTests {
         JdbcRoutingStore older = new JdbcRoutingStore(db, new SqliteCommands());
         Assert.assertEquals("a store written before summaries were kept builds them", kept, older.summary(Subject.IDENTITY, Reconciliation.Range.ALL));
         assertSumsMatch(older, Subject.IDENTITY);
+    }
+
+    @Test
+    public void aRecordTheChainCannotUseCostsNoSignatureCheck() {
+        AtomicInteger checks = new AtomicInteger();
+        RecordValidator counting = new RecordValidator(crypto.hasher, WORK, WORK) {
+            @Override
+            public <R extends SignedRecord> CompletableFuture<Verified<R>> verify(R record) {
+                checks.incrementAndGet();
+                return super.verify(record);
+            }
+        };
+        RoutingReplica replica = new RoutingReplica(store(), counting, WORK, WORK);
+        List<SigningKeyPair> keys = List.of(identityKey(), identityKey(), identityKey(), identityKey());
+        Multihash server = ServerKeys.peerId(key().publicSigningKey);
+        IdentityInception inception = IdentityInception.build(keys.get(0), List.of(server), keys.get(1).publicSigningKey, crypto.hasher).join();
+        Subject s = Subject.identity(inception.identityHash());
+        Assert.assertEquals(Outcome.Added, replica.add(s, inception));
+
+        checks.set(0);
+        IdentityRotation fromUnknown = IdentityRotation.build(keys.get(3).publicSigningKey, keys.get(1), List.of(server), keys.get(2).publicSigningKey, crypto.hasher).join();
+        Assert.assertEquals(Outcome.Unconnected, replica.add(s, fromUnknown));
+        IdentityRotation notCommitted = IdentityRotation.build(keys.get(0).publicSigningKey, keys.get(3), List.of(server), keys.get(2).publicSigningKey, crypto.hasher).join();
+        Assert.assertEquals(Outcome.Rejected, replica.add(s, notCommitted));
+        IdentityMove fromOld = IdentityMove.build(keys.get(3), List.of(server), 1).join();
+        Assert.assertEquals(Outcome.Unconnected, replica.add(s, fromOld));
+        Assert.assertEquals(0, checks.get());
+
+        IdentityRotation rotation = IdentityRotation.build(keys.get(0).publicSigningKey, keys.get(1), List.of(server), keys.get(2).publicSigningKey, crypto.hasher).join();
+        Assert.assertEquals(Outcome.Added, replica.add(s, rotation));
+        Assert.assertEquals(1, checks.get());
+        IdentityMove fromRotatedAway = IdentityMove.build(keys.get(0), List.of(server), 2).join();
+        Assert.assertEquals(Outcome.Ignored, replica.add(s, fromRotatedAway));
+        Assert.assertEquals(1, checks.get());
     }
 
     @Test
