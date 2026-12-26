@@ -188,6 +188,7 @@ public class DirectorySync {
 
         List<String> linkPaths = new ArrayList<>();
         List<Integer> opened = new ArrayList<>();
+        boolean everyLinkAnswered = true;
         for (int i = 0; i < allLinks.size(); i++) {
             try {
                 linkPaths.add(UserContext.fromSecretLinksV2(Arrays.asList(allLinks.get(i)),
@@ -196,12 +197,18 @@ public class DirectorySync {
             } catch (Exception e) {
                 // one link the server will not open must not stop the other pairs syncing
                 LOG.accept("Cannot open the link for " + allLocalDirs.get(i) + ": " + describeError(e));
-                ERROR.accept(new PairFailure(i, e));
+                PairFailure failure = new PairFailure(i, e);
+                ERROR.accept(failure);
+                everyLinkAnswered &= SecretLink.isRefused(failure);
             }
         }
         // a pair whose link would not open is still configured, so its state is not stale
         boolean everyLinkOpened = opened.size() == allLinks.size();
         boolean completeSet = everyLinkOpened && everyPair;
+        // the server answered for every pair, a refusal being an answer and that pair's own failure, so
+        // what the last pass could not do no longer stands
+        if (everyLinkAnswered)
+            ERROR.accept(null);
         if (opened.isEmpty())
             return false;
         List<String> links = pick(allLinks, opened);
@@ -385,7 +392,7 @@ public class DirectorySync {
                 }
             }
             status.setStatus(errored ? SyncStatus.ERROR : SyncStatus.SYNCED);
-            if (!errored)
+            if (! errored && everyLinkAnswered)
                 ERROR.accept(null);
             if (oneRun)
                 break;

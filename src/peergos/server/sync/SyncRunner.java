@@ -209,7 +209,12 @@ public interface SyncRunner {
                                 DirectorySync.log(msg);
                             };
                             Consumer<Throwable> errorUpdater = e -> {
-                                if (e != null) {
+                                // null says the server answered for every folder, and nothing else clears the
+                                // error: cleared as a pass starts, the status reads as up to date for as long
+                                // as that pass takes to fail
+                                if (e == null)
+                                    status.setError(null);
+                                else {
                                     // a link the server refuses for good is that folder's failure, and as on
                                     // android the folder says so: as the whole sync's, it left every folder
                                     // reading as up to date
@@ -224,7 +229,6 @@ public interface SyncRunner {
                                     DirectorySync.log(e.getMessage());
                                 }
                             };
-                            status.setError(null);
                             DirectorySync.syncDirs(links, localDirs, syncLocalDeletes, syncRemoteDeletes,
                                     maxDownloadParallelism, minFreeSpacePercent, true,
                                     root -> new LocalFileSystem(Paths.get(root), crypto.hasher),

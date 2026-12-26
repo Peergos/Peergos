@@ -96,7 +96,7 @@ public class SyncSummaryTests {
     @Test
     public void aFailureNoFolderOwns() {
         folder(SyncStatus.SYNCED, "Dir sync took 0s", null);
-        global.setError("java.net.ConnectException: Connection refused");
+        global.setError("java.io.IOException: Unexpected Error. Status code: 500");
         expect("Sync reported a problem", Optional.of("Sync reported a problem"), "error");
         global.setError(null);
         global.setStatus(SyncStatus.ERROR);
@@ -107,6 +107,34 @@ public class SyncSummaryTests {
     public void outOfReachIsWaitedFor() {
         folder(SyncStatus.SYNCED, "Dir sync took 0s", null);
         global.setError(DirectorySync.UNREACHABLE);
+        expect("Waiting for a connection", Optional.empty(), "pending");
+        // as a desktop pass words it
+        global.setError("java.net.ConnectException: Connection refused");
+        expect("Waiting for a connection", Optional.empty(), "pending");
+        // a connection gone silent, and one closed before the answer
+        global.setError("java.net.SocketTimeoutException: Socket timeout on: https://example.com/api/v0/link/get");
+        expect("Waiting for a connection", Optional.empty(), "pending");
+        global.setError("java.io.IOException: HTTP/1.1 header parser received no bytes");
+        expect("Waiting for a connection", Optional.empty(), "pending");
+    }
+
+    /** A connection that goes in the middle of a transfer leaves the failure on the folder it was in. */
+    @Test
+    public void aFolderCutOffIsWaitedFor() {
+        folder(SyncStatus.ERROR, "Syncing /home/me/Photos to+from /me/Photos", "java.net.ConnectException: Connection refused");
+        global.setError("java.net.ConnectException: Connection refused");
+        expect("Waiting for a connection", Optional.empty(), "pending");
+        // back, and not reached yet
+        global.setError(null);
+        expect("Waiting to sync", Optional.empty(), "pending");
+        folder(SyncStatus.SYNCING, "Uploaded 1 / 1 MiB of a.jpg (1/3) files synced", null);
+        expect("Syncing 2 of 2 folders, 1 of 3 files", Optional.empty(), "busy");
+    }
+
+    @Test
+    public void aFolderCutOffByADroppedConnectionIsWaitedFor() {
+        folder(SyncStatus.ERROR, "Syncing /home/me/Photos to+from /me/Photos", "java.io.IOException: HTTP/1.1 header parser received no bytes");
+        global.setError("java.net.SocketTimeoutException: Socket timeout on: https://example.com/api/v0/link/get");
         expect("Waiting for a connection", Optional.empty(), "pending");
     }
 

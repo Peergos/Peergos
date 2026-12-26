@@ -1,5 +1,7 @@
 package peergos.server.sync;
 
+import peergos.shared.storage.RetryStorage;
+
 import java.time.Instant;
 import java.time.LocalTime;
 import java.time.ZoneId;
@@ -36,7 +38,10 @@ public class SyncSummary {
         boolean pending = false;
         for (int i = 0; i < folders.size(); i++) {
             SyncStatus state = folders.get(i).getStatus();
-            if (state == SyncStatus.ERROR || folders.get(i).getError().filter(SyncSummary::failure).isPresent())
+            // the connection went while this folder was syncing: it waits to be reached again, not for the user
+            if (folders.get(i).getError().filter(SyncSummary::unreachable).isPresent())
+                pending = true;
+            else if (state == SyncStatus.ERROR || folders.get(i).getError().filter(SyncSummary::failure).isPresent())
                 failed++;
             else if (state == SyncStatus.SYNCING && syncing < 0)
                 syncing = i;
@@ -46,7 +51,7 @@ public class SyncSummary {
         // the failure no folder owns
         boolean problem = global.getError().map(SyncSummary::failure).orElse(global.getStatus() == SyncStatus.ERROR);
         // out of reach mends itself when the connection is back, so it is waited for, not flagged
-        boolean offline = failed == 0 && global.getError().filter(DirectorySync.UNREACHABLE::equals).isPresent();
+        boolean offline = failed == 0 && global.getError().filter(SyncSummary::unreachable).isPresent();
         Optional<String> attention = failed == 1 ? Optional.of("1 folder needs attention") :
                 failed > 1 ? Optional.of(failed + " folders need attention") :
                         problem && ! offline ? Optional.of("Sync reported a problem") : Optional.empty();
@@ -69,6 +74,13 @@ public class SyncSummary {
     /** A pass stopped on request leaves its interruption behind as an error, which is not one. */
     private static boolean failure(String error) {
         return ! STOPPED.matcher(error).find();
+    }
+
+    /** No answer from the server: no way to it, in the words a pass on android leaves or by the exception a
+     *  desktop one does, or a connection that timed out or was closed before the answer came. */
+    private static boolean unreachable(String error) {
+        return error.equals(DirectorySync.UNREACHABLE) || RetryStorage.isOffline(error)
+                || error.contains("SocketTimeoutException") || error.contains("header parser received no bytes");
     }
 
     private static String until(long pausedUntil, ZoneId zone) {
