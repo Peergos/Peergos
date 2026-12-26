@@ -84,7 +84,7 @@ public class SyncSummary {
     }
 
     private static String until(long pausedUntil, ZoneId zone) {
-        if (pausedUntil == 0)
+        if (pausedUntil <= 0)
             return "";
         LocalTime end = Instant.ofEpochMilli(pausedUntil).atZone(zone).toLocalTime().withSecond(0).withNano(0);
         // the only pause that ends at midnight is the one until tomorrow

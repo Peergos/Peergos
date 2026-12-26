@@ -154,6 +154,17 @@ public class SyncConfigHandler implements HttpHandler {
                 c.syncRemoteDeletes, c.allowOnMobile, c.maxDownloadParallelism, c.minFreeSpacePercent, paused, until));
     }
 
+    /** A pause that ran out is taken out of the config, for a version that reads it without the end
+     *  time. Decided from the config's own time and under the lock, so that a pause asked for in
+     *  the meantime is not undone. */
+    private synchronized boolean clearEndedPause() {
+        SyncConfig c = getUpdatedArgs();
+        if (! c.paused || c.pausedUntil <= 0 || System.currentTimeMillis() < c.pausedUntil)
+            return false;
+        setPaused(false, 0);
+        return true;
+    }
+
     /** Windows and macOS treat local paths as case insensitive, so comparing them
      *  literally would let an overlapping pair through. Drive paths always match exactly. */
     private static String localCompare(String path) {
@@ -393,7 +404,7 @@ public class SyncConfigHandler implements HttpHandler {
             } else if (action.equals("pause")) {
                 SyncRunner.StatusHolder holder = syncer.getStatusHolder();
                 // epoch millis at which the pause ends by itself; without it, it lasts until a resume
-                long until = params.containsKey("until") ? Long.parseLong(last.apply("until")) : 0;
+                long until = params.containsKey("until") ? Math.max(0, Long.parseLong(last.apply("until"))) : 0;
                 holder.pause(until);
                 setPaused(true, until);
                 // no further pass is coming, so settle the state rather than leave it SYNCING
@@ -428,6 +439,9 @@ public class SyncConfigHandler implements HttpHandler {
                 reply.put("msg", global.getStatusAndTime());
                 boolean globalError = error.isPresent() || global.getStatus() == SyncStatus.ERROR;
                 boolean paused = global.isPaused();
+                // what waited for a pause that ran out is synced now rather than at the next pass
+                if (cfg.paused && cfg.pausedUntil > 0 && ! paused && clearEndedPause())
+                    syncer.runNow();
                 reply.put("state", SyncStatus.aggregate(pairStates, globalError, paused).name());
                 reply.put("paused", paused);
                 if (paused && global.getPausedUntil() > 0)
