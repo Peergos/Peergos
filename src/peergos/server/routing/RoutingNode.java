@@ -30,7 +30,8 @@ public class RoutingNode {
      *  asked for in one call.
      */
     public static final int MAX_FETCHING_PER_PEER = 1024, FETCH_BATCH = 256;
-    public static final int UNPROVEN_CACHE = 1000, MAX_OFFERS_PER_SERVER = 1000;
+    public static final int MAX_OFFERS_PER_SERVER = 1000;
+    public static final long UNPROVEN_CACHE_BYTES = 32 * 1024 * 1024;
     /** What one peer may add to this node a day outside catch-up: at least this, and BYTES_PER_IDENTITY for each
      *  identity held, so one honest peer can bring the whole network's changes. An identity record carries a 17 KB
      *  SLH-DSA signature, so this is some thirty thousand of them.
@@ -76,7 +77,7 @@ public class RoutingNode {
     /** The state each sync peer last claimed of a subject: one per peer, so what is kept can't outgrow the peers. */
     private volatile Map<Subject, Map<Multihash, ByteArrayWrapper>> seen = Collections.synchronizedMap(new LRUCache<>(100_000));
     private final Map<Subject, Held> held = new ConcurrentHashMap<>();
-    private final Map<Subject, SubjectLog> unproven = Collections.synchronizedMap(new LRUCache<>(UNPROVEN_CACHE));
+    private final WeightedLRUCache<Subject, SubjectLog> unproven = new WeightedLRUCache<>(UNPROVEN_CACHE_BYTES, RoutingReplica::weight);
     private final Map<Multihash, AtomicInteger> fetching = new ConcurrentHashMap<>();
     private final Set<JdbcRoutingStore.State> inFlight = ConcurrentHashMap.newKeySet();
     /** Servers being fetched from whoever announced them, or named them as an admitting server. */
@@ -122,7 +123,8 @@ public class RoutingNode {
     public static final long PAST_MILLIS = 2 * 3600_000L;
     public static final int MAX_PAST = 2_000_000;
     /** Updates kept until a token is due. One not kept stays with its sender, and reconciliation brings it. */
-    public static final int MAX_HELD = 100_000;
+    public static final long MAX_HELD_BYTES = 128 * 1024 * 1024;
+    private long heldBytes;
     private final Map<Multihash, Tally> tallies = new ConcurrentHashMap<>();
     private final Map<Multihash, Integer> strikes = new ConcurrentHashMap<>();
     /** Claims an archival peer listed and then left out of an answer asking for them alone, last round. */
@@ -965,10 +967,28 @@ public class RoutingNode {
 
     /** An update that arrives before its token is kept, the newest only, and applied when the token is due. */
     private void hold(Subject s, RoutingPeer from, SignedRecord record) {
-        if (held.size() >= MAX_HELD && ! held.containsKey(s))
-            return;
-        held.merge(s, new Held(from, record, updates.nextToken(s, RecordType.of(record))), (old, update) ->
-                ((Update) update.record).counter() >= ((Update) old.record).counter() ? update : old);
+        Held update = new Held(from, record, updates.nextToken(s, RecordType.of(record)));
+        synchronized (held) {
+            Held old = held.get(s);
+            if (old == null) {
+                if (heldBytes + RoutingReplica.weight(record) > MAX_HELD_BYTES)
+                    return;
+                held.put(s, update);
+                heldBytes += RoutingReplica.weight(record);
+            } else if (((Update) record).counter() >= ((Update) old.record).counter()) {
+                held.put(s, update);
+                heldBytes += RoutingReplica.weight(record) - RoutingReplica.weight(old.record);
+            }
+        }
+    }
+
+    private boolean unhold(Subject s, Held h) {
+        synchronized (held) {
+            if (! held.remove(s, h))
+                return false;
+            heldBytes -= RoutingReplica.weight(h.record);
+            return true;
+        }
     }
 
     /** Takes the inceptions whose turn has come and the held updates whose token is due. Run periodically. */
@@ -981,8 +1001,8 @@ public class RoutingNode {
         for (Map.Entry<Subject, Held> e : new ArrayList<>(held.entrySet())) {
             if (e.getValue().due > now)
                 continue;
-            held.remove(e.getKey(), e.getValue());
-            accept(e.getValue().from, e.getKey(), List.of(e.getValue().record), false);
+            if (unhold(e.getKey(), e.getValue()))
+                accept(e.getValue().from, e.getKey(), List.of(e.getValue().record), false);
         }
         updates.prune();
     }

@@ -29,9 +29,20 @@ public class RoutingReplica {
     private final JdbcRoutingStore store;
     private final RecordValidator validator;
     private final Work identityWork, serverWork;
-    private final Map<Subject, SubjectLog> cache = Collections.synchronizedMap(new LRUCache<>(10_000));
+    /** By bytes, as a log of SLH-DSA records is 17 KB or more. */
+    public static final long MAX_CACHE_BYTES = 64 * 1024 * 1024;
+    private final WeightedLRUCache<Subject, SubjectLog> cache = new WeightedLRUCache<>(MAX_CACHE_BYTES, RoutingReplica::weight);
     private final Map<Subject, Subject> aliases = Collections.synchronizedMap(new LRUCache<>(10_000));
     private final Object[] locks = new Object[LOCKS];
+
+    /** Roughly a log's size in memory: its signatures, and a little for each body. */
+    public static long weight(SubjectLog log) {
+        return log.held().stream().mapToLong(v -> weight(v.record)).sum();
+    }
+
+    public static long weight(SignedRecord r) {
+        return r.signature.length + 512;
+    }
     /** Held shared to change one subject, and alone to store a page of them in one transaction. */
     private final java.util.concurrent.locks.ReadWriteLock pages = new java.util.concurrent.locks.ReentrantReadWriteLock();
     private final List<BiConsumer<Subject, SubjectLog>> listeners = new CopyOnWriteArrayList<>();
