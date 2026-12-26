@@ -85,7 +85,7 @@ public class IdentityRecoveryTests {
         PublicKeyHash identity = user.signer.publicKeyHash;
         Assert.assertFalse("nothing to move before the identity commits", user.publishMove().join());
 
-        Assert.assertTrue(user.commitRecoveryKey("abandon-ability-able-about-above-absent-absorb").join());
+        Assert.assertTrue(user.commitRecoveryKey("abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident").join());
         IdentityRouting routing = user.network.identityRouting;
         IdentityRouting.Status status = routing.status(identity).join();
         Assert.assertTrue("the inception names the admitting server", status.listed);
@@ -114,7 +114,7 @@ public class IdentityRecoveryTests {
     @Test
     public void theRecoveryKeyAloneTakesBackAnAccountAThiefHolds() throws Exception {
         String username = "recover" + (System.currentTimeMillis() % 100_000);
-        String password = "first-password", recoveryKey = "abandon-ability-able-about-above-absent-absorb";
+        String password = "first-password", recoveryKey = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
         UserContext user = UserContext.signUp(username, password, "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
         byte[] data = "only the owner should control this".getBytes();
         user.getUserRoot().join().uploadOrReplaceFile("secret.txt", AsyncReader.build(data), data.length,
@@ -130,7 +130,7 @@ public class IdentityRecoveryTests {
         CommittedWriterData earlier = WriterData.getWriterData(thief.signer.publicKeyHash, thief.signer.publicKeyHash,
                 thief.network.mutable, thief.network.dhtClient).join();
 
-        String newRecoveryKey = "zoo-zone-zero-youth-young-you-yellow";
+        String newRecoveryKey = "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist";
         UserContext recovered = UserContext.recoverAccount(username, recoveryKey, "new-password", newRecoveryKey,
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
         Assert.assertNotEquals(thief.signer.secret, recovered.signer.secret);
@@ -166,13 +166,13 @@ public class IdentityRecoveryTests {
     @Test
     public void friendLinksVerifyAgainstTheNewKeyAfterRecovery() throws Exception {
         String username = "relink" + (System.currentTimeMillis() % 100_000);
-        String recoveryKey = "abandon-ability-able-about-above-absent-absorb";
+        String recoveryKey = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
         UserContext user = UserContext.signUp(username, "password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
         Assert.assertTrue(user.commitRecoveryKey(recoveryKey).join());
         FriendLink link = user.createFriendLink("", Optional.empty(), 0).join();
 
         FriendLinkBundle.Signed before = user.network.social.getFriendLinkBundle(link.identity, link.linkId).join().get();
-        UserContext recovered = UserContext.recoverAccount(username, recoveryKey, "new-password", "zoo-zone-zero-youth-young-you-yellow",
+        UserContext recovered = UserContext.recoverAccount(username, recoveryKey, "new-password", "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist",
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
         FriendLinkBundle.Signed after = recovered.network.social.getFriendLinkBundle(link.identity, link.linkId).join().get();
         PublicSigningKey current = recovered.network.dhtClient.getSigningKey(link.identity, link.identity).join().get();
@@ -189,12 +189,13 @@ public class IdentityRecoveryTests {
     @Test
     public void aRetriedCommitIsTakenAndADifferentKeyIsRefused() throws Exception {
         String username = "retry" + (System.currentTimeMillis() % 100_000);
-        String recoveryKey = "abandon-ability-able-about-above-absent-absorb";
+        String recoveryKey = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
         UserContext user = UserContext.signUp(username, "password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        Assert.assertTrue("a key of 7 words is too short", failed(() -> user.commitRecoveryKey("abandon-ability-able-about-above-absent-absorb").join()));
         Assert.assertTrue(user.commitRecoveryKey(recoveryKey).join());
         Assert.assertTrue("a retry signs a new record for the same keys", user.commitRecoveryKey(recoveryKey).join());
-        Assert.assertTrue(failed(() -> user.commitRecoveryKey("zoo-zone-zero-youth-young-you-yellow").join()));
-        UserContext.recoverAccount(username, recoveryKey, "new-password", "zoo-zone-zero-youth-young-you-yellow",
+        Assert.assertTrue(failed(() -> user.commitRecoveryKey("zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist").join()));
+        UserContext.recoverAccount(username, recoveryKey, "new-password", "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist",
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
     }
 
@@ -219,7 +220,7 @@ public class IdentityRecoveryTests {
                     RecoveryCopy.WrappedKey.wrap(any, SymmetricKey.random()), junk).join()));
         }
 
-        String recoveryKey = "abandon-ability-able-about-above-absent-absorb";
+        String recoveryKey = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
         Assert.assertTrue(user.commitRecoveryKey(recoveryKey).join());
         RecoveryKey derived = RecoveryKey.derive(recoveryKey, identity, crypto).join();
         byte[] request = derived.nextIdentity.secretSigningKey.signMessage(
@@ -238,7 +239,7 @@ public class IdentityRecoveryTests {
         UserContext a = UserContext.signUp(username, "password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
         UserContext b = UserContext.signIn(username, "password", UserTests::noMfa,
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
-        List<String> keys = List.of("abandon-ability-able-about-above-absent-absorb", "zoo-zone-zero-youth-young-you-yellow");
+        List<String> keys = List.of("abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident", "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist");
         List<CompletableFuture<Boolean>> commits = List.of(a.commitRecoveryKey(keys.get(0)), b.commitRecoveryKey(keys.get(1)));
         List<String> won = new ArrayList<>();
         for (int i = 0; i < 2; i++) {
@@ -248,7 +249,7 @@ public class IdentityRecoveryTests {
         }
         Assert.assertEquals(1, won.size());
         String lost = keys.stream().filter(k -> ! won.contains(k)).findFirst().get();
-        Assert.assertTrue(failed(() -> UserContext.recoverAccount(username, lost, "x", "y",
+        Assert.assertTrue(failed(() -> UserContext.recoverAccount(username, lost, "x", won.get(0),
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join()));
         UserContext.recoverAccount(username, won.get(0), "new-password", lost,
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();

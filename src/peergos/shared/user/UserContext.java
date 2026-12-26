@@ -7187,6 +7187,11 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<Boolean> commitRecoveryKey(String recoveryKey) {
+        try {
+            RecoveryKey.requireStrong(recoveryKey);
+        } catch (Exception e) {
+            return Futures.errored(e);
+        }
         if (entryPoints.isEmpty())
             return Futures.errored(new IllegalStateException("Change your password to upgrade your account first"));
         PublicKeyHash identity = signer.publicKeyHash;
@@ -7236,6 +7241,11 @@ public class UserContext {
                                                                 NetworkAccess network,
                                                                 Crypto crypto,
                                                                 Consumer<String> progress) {
+        try {
+            RecoveryKey.requireStrong(newRecoveryKey);
+        } catch (Exception e) {
+            return Futures.errored(e);
+        }
         return network.coreNode.getPublicKeyHash(username).thenCompose(ownerOpt -> {
             PublicKeyHash owner = ownerOpt.orElseThrow(() -> new IllegalStateException("Unknown username " + username));
             progress.accept("Deriving keys from your recovery key");
