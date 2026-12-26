@@ -9,6 +9,7 @@ import peergos.shared.io.ipfs.api.JSONParser;
 import peergos.shared.mutable.MutablePointers;
 import peergos.shared.storage.ContentAddressedStorage;
 import peergos.shared.storage.RetryStorage;
+import peergos.shared.user.fs.SecretLink;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -50,6 +51,8 @@ public interface SyncRunner {
         private final AtomicBoolean cancelled = new AtomicBoolean(false);
         // a pass clears cancelled as it aborts, so holding a pause needs its own flag
         private final AtomicBoolean paused = new AtomicBoolean(false);
+        // epoch millis at which a pause ends by itself, or 0 for one that lasts until unpause()
+        private long pausedUntil;
         private String stopReason;
 
         public synchronized void cancel() {
@@ -80,17 +83,31 @@ public interface SyncRunner {
 
         /** Stops the pass in flight and the scheduled ones until unpause(). */
         public synchronized void pause() {
+            pause(0);
+        }
+
+        /** @param until epoch millis after which the pause ends by itself, or 0 to hold it until unpause() */
+        public synchronized void pause(long until) {
+            pausedUntil = until;
             paused.set(true);
             cancel();
         }
 
         public synchronized void unpause() {
+            pausedUntil = 0;
             paused.set(false);
             resume();
         }
 
+        /** A timed pause ends here, so the runner, a trigger and the reported status all see it end together. */
         public synchronized boolean isPaused() {
+            if (paused.get() && pausedUntil > 0 && System.currentTimeMillis() >= pausedUntil)
+                unpause();
             return paused.get();
+        }
+
+        public synchronized long getPausedUntil() {
+            return pausedUntil;
         }
 
         public synchronized void setStatus(String newStatus) {
@@ -192,12 +209,26 @@ public interface SyncRunner {
                                 DirectorySync.log(msg);
                             };
                             Consumer<Throwable> errorUpdater = e -> {
-                                if (e != null) {
-                                    status.setError(DirectorySync.describeError(e));
+                                // null says the server answered for every folder, and nothing else clears the
+                                // error: cleared as a pass starts, the status reads as up to date for as long
+                                // as that pass takes to fail
+                                if (e == null)
+                                    status.setError(null);
+                                else {
+                                    // a link the server refuses for good is that folder's failure, and as on
+                                    // android the folder says so: as the whole sync's, it left every folder
+                                    // reading as up to date
+                                    if (e instanceof DirectorySync.PairFailure && SecretLink.isRefused(e)) {
+                                        int pair = ((DirectorySync.PairFailure) e).pair;
+                                        PairStatus failed = new PairStatus(peergosDir,
+                                                DirectorySync.pairHash(syncConfig.remotePaths.get(pair), localDirs.get(pair)));
+                                        failed.setError(e.getMessage());
+                                        failed.setStatus(SyncStatus.ERROR);
+                                    } else
+                                        status.setError(DirectorySync.describeError(e));
                                     DirectorySync.log(e.getMessage());
                                 }
                             };
-                            status.setError(null);
                             DirectorySync.syncDirs(links, localDirs, syncLocalDeletes, syncRemoteDeletes,
                                     maxDownloadParallelism, minFreeSpacePercent, true,
                                     root -> new LocalFileSystem(Paths.get(root), crypto.hasher),
