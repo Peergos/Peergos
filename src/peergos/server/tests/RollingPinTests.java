@@ -98,7 +98,7 @@ public class RollingPinTests {
             SigningKeyPair ed = ed25519(), slh = slhdsa();
             pin(routing.replica, 1, chain(routing.peerId, ed, Optional.empty()));
             List<UserPublicKeyLink> rotated = chain(routing.peerId, ed, Optional.of(slh));
-            HostedIdentityRouting hosted = new HostedIdentityRouting(pki(rotated), hostsAlice(), null, null, List.of(), m -> null);
+            HostedIdentityRouting hosted = new HostedIdentityRouting(pki(rotated), hostsAlice(), null, null, List.of(), m -> null, Optional.empty());
             hosted.start(routing, RoutingLookup.full(routing.replica), p -> null, Optional.empty());
 
             BoxingKeyPair recovery = BoxingKeyPair.randomHybrid(crypto).join();
