@@ -6,23 +6,28 @@ import peergos.server.JavaCrypto;
 import peergos.server.Main;
 import peergos.server.sync.PairLogger;
 import peergos.server.sync.PairStatus;
+import peergos.server.sync.SyncConfig;
 import peergos.server.sync.SyncRunner;
 import peergos.server.sync.SyncStatus;
 import peergos.server.sync.SyncSummary;
 import peergos.server.util.Args;
 import peergos.shared.Crypto;
+import peergos.shared.io.ipfs.api.JSONParser;
 import peergos.shared.storage.ContentAddressedStorage;
 import peergos.shared.storage.DelegatingStorage;
 import peergos.shared.user.fs.EncryptedCapability;
 import peergos.shared.user.fs.SecretLink;
 import peergos.shared.util.Futures;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.ConnectException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.ZoneId;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -108,6 +113,18 @@ public class SyncRunnerTests {
         return new SyncRunner.ThreadBased(args, server, null, null, crypto);
     }
 
+    /** The status of the runner's one pair, found as the status reply finds it: under the local dir as the
+     *  config reads, which for a Windows path still has its backslashes doubled. */
+    private static PairStatus folder(Path peergosDir) {
+        try {
+            SyncConfig config = SyncConfig.fromJson((Map<String, Object>) JSONParser.parse(
+                    Files.readString(peergosDir.resolve("sync-config.json"))));
+            return new PairStatus(peergosDir, PairLogger.hash(config.remotePaths.get(0), config.localDirs.get(0)));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     /** Deleting the link a folder syncs through is how its sync is revoked from elsewhere, so
      *  that folder is the one to say so. */
     @Test
@@ -119,7 +136,7 @@ public class SyncRunnerTests {
         try {
             runner.start();
             // a status is read from its file once, when made
-            Supplier<PairStatus> read = () -> new PairStatus(peergosDir, PairLogger.hash("/bob/dir", localDir.toString()));
+            Supplier<PairStatus> read = () -> folder(peergosDir);
             long end = System.currentTimeMillis() + 15_000;
             while (read.get().getStatus() != SyncStatus.ERROR && System.currentTimeMillis() < end)
                 Thread.sleep(50);
@@ -159,7 +176,7 @@ public class SyncRunnerTests {
                 Assert.assertTrue("the error went away while the next pass was failing", status.getError().isPresent());
                 Thread.sleep(20);
             }
-            PairStatus folder = new PairStatus(peergosDir, PairLogger.hash("/bob/dir", localDir.toString()));
+            PairStatus folder = folder(peergosDir);
             Assert.assertEquals("Waiting for a connection", SyncSummary.of(List.of(folder), status, ZoneId.systemDefault()).headline);
         } finally {
             runner.close();
@@ -190,8 +207,7 @@ public class SyncRunnerTests {
             while (status.getError().isPresent() && System.currentTimeMillis() < end)
                 Thread.sleep(20);
             Assert.assertFalse("the outage's error outlived the server's answer", status.getError().isPresent());
-            Assert.assertEquals(SyncStatus.ERROR,
-                    new PairStatus(peergosDir, PairLogger.hash("/bob/dir", localDir.toString())).getStatus());
+            Assert.assertEquals(SyncStatus.ERROR, folder(peergosDir).getStatus());
         } finally {
             runner.close();
         }
