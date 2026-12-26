@@ -12,6 +12,7 @@ import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.login.*;
 import peergos.shared.mutable.*;
+import peergos.shared.social.*;
 import peergos.shared.storage.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
@@ -104,6 +105,23 @@ public class IdentityRotationTests {
         String laterLink = afterChange.createSecretLink("/" + laterFile, false, Optional.empty(), Optional.<Integer>empty(), "", false)
                 .join().toLinkString(afterChange.signer.publicKeyHash);
         Assert.assertArrayEquals(later, read(UserContext.fromSecretLinkV2(laterLink, () -> Futures.of(""), network.clear(), crypto).join(), laterFile));
+    }
+
+    @Test
+    public void aFriendLinkFromBeforeTheRotationStillWorks() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword();
+        UserContext user = ensureSignedUp(username, password, network.clear(), crypto);
+        FriendLink link = user.createFriendLink("from before", Optional.empty(), 0).join();
+
+        UserContext rotated = signIn(username, password, true);
+        Assert.assertNotEquals(user.signer.publicKeyHash, rotated.signer.publicKeyHash);
+
+        UserContext contact = ensureSignedUp(generateUsername(random), generatePassword(), network.clear(), crypto);
+        FriendLinkBundle bundle = contact.fetchFriendLink(link.toLink()).join();
+        Assert.assertEquals("the link leads to the new identity", rotated.signer.publicKeyHash, bundle.identity);
+        Assert.assertTrue(contact.sendFollowRequestToLink(link.toLink()).join());
+        Assert.assertEquals(1, rotated.processFollowRequests().join().size());
     }
 
     /** GC protects an open write recorded under the new identity, though it reaches the old one through the usage

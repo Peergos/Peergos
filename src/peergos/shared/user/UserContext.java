@@ -1088,7 +1088,8 @@ public class UserContext {
                                                          SigningPrivateKeyAndPublicHash newId,
                                                          Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> ownedSigners) {
         PublicKeyHash oldHash = oldId.publicKeyHash, newHash = newId.publicKeyHash;
-        return getUserRoot().thenCompose(home -> {
+        // links handed out name the old identity, whose contacts find the new one through our chain
+        return friendLinkBundlesSignedBy(newId).thenCompose(linkBundles -> getUserRoot().thenCompose(home -> {
             Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> signers = new HashMap<>(ownedSigners);
             signers.put(home.writer(), home.signingPair());
             Function<PublicKeyHash, CompletableFuture<OwnerProof>> reprove = owned -> {
@@ -1132,9 +1133,13 @@ public class UserContext {
                                                 .thenCompose(ownedRoot -> {
                                                     WriterData base = new WriterData(newHash, old.generationAlgorithm, old.publicData,
                                                             old.followRequestReceiver, Optional.of(ownedRoot), named, Optional.empty(),
-                                                            old.tree, old.secretLinks, Optional.empty(), old.friendLinks);
-                                                    return old.getOwnedKeyChamp(oldHash, network.dhtClient, crypto.hasher)
-                                                            .thenCompose(champ -> champ.applyToAllMappings(oldHash, base,
+                                                            old.tree, old.secretLinks, Optional.empty(), Optional.empty());
+                                                    return Futures.reduceAll(linkBundles, base,
+                                                                    (wd, bundle) -> wd.putFriendLink(oldHash, newId, bundle, mirrorBat, tid, network.dhtClient, crypto.hasher),
+                                                                    (a, b) -> b)
+                                                            .thenCompose(withLinks -> old.getOwnedKeyChamp(oldHash, network.dhtClient, crypto.hasher)
+                                                                    .thenApply(champ -> new Pair<>(withLinks, champ)))
+                                                            .thenCompose(start -> start.right.applyToAllMappings(oldHash, start.left,
                                                                     (nwd, p) -> p.left.equals(newHash) || abandoned.contains(p.left) ?
                                                                             Futures.of(nwd) :
                                                                             reprove.apply(p.left).thenCompose(proof ->
@@ -1144,7 +1149,7 @@ public class UserContext {
                                     })));
                         });
             });
-        });
+        }));
     }
 
     /** Whether our home has moved to a hybrid writer, but the move isn't finished: we reach it through the link its
@@ -4453,18 +4458,22 @@ public class UserContext {
     /** After a rotation every bundle is signed by a key that no longer verifies, so sign each again with the current
      *  key, into a new champ holding only the links this user keeps: any bundle a thief added is gone. */
     public CompletableFuture<Boolean> resignFriendLinks() {
-        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
-        return getFriendLinkStore().thenCompose(store -> Futures.combineAllInOrder(store.links.values().stream()
-                        .filter(e -> ! (e.kind == FriendLinkStore.Kind.LINK && e.isUsedUp()))
-                        .filter(e -> e.expiry.isEmpty() || ! e.expiry.get().isBefore(now))
-                        .map(e -> new FriendLinkBundle(signer.publicKeyHash, e.linkId, e.boxer.publicBoxingKey, e.expiry, username)
-                                .sign(signer.secret))
-                        .collect(Collectors.toList())))
+        return friendLinkBundlesSignedBy(signer)
                 .thenCompose(bundles -> changeWriterData(
                         (wd, tid) -> Futures.reduceAll(bundles, wd.withFriendLinks(Optional.empty()),
                                 (current, bundle) -> current.putFriendLink(signer, bundle, mirrorBat, tid, network.dhtClient, network.hasher),
                                 (a, b) -> b)))
                 .thenApply(x -> true);
+    }
+
+    private CompletableFuture<List<FriendLinkBundle.Signed>> friendLinkBundlesSignedBy(SigningPrivateKeyAndPublicHash identity) {
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        return getFriendLinkStore().thenCompose(store -> Futures.combineAllInOrder(store.links.values().stream()
+                .filter(e -> ! (e.kind == FriendLinkStore.Kind.LINK && e.isUsedUp()))
+                .filter(e -> e.expiry.isEmpty() || ! e.expiry.get().isBefore(now))
+                .map(e -> new FriendLinkBundle(identity.publicKeyHash, e.linkId, e.boxer.publicBoxingKey, e.expiry, username)
+                        .sign(identity.secret))
+                .collect(Collectors.toList())));
     }
 
     /** The link to hand out, with a hint of where this user's server is, for a server whose log doesn't hold us yet. */
@@ -4502,9 +4511,26 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<FriendLinkBundle> fetchFriendLink(String link) {
-        FriendLink parsed = FriendLink.fromLink(link);
-        if (parsed.identity.equals(signer.publicKeyHash))
+        FriendLink given = FriendLink.fromLink(link);
+        if (given.identity.equals(signer.publicKeyHash))
             return Futures.errored(new IllegalStateException("This is your own friend link"));
+        return currentIdentityOf(given.identity)
+                .thenCompose(current -> current.equals(signer.publicKeyHash) ?
+                        Futures.errored(new IllegalStateException("This is your own friend link")) :
+                        fetchFriendLink(new FriendLink(current, given.linkId, given.hint)));
+    }
+
+    /** A link made before its owner's identity rotated names the old identity, and their chain names the current one. */
+    private CompletableFuture<PublicKeyHash> currentIdentityOf(PublicKeyHash identity) {
+        return Futures.asyncExceptionally(() -> network.coreNode.getUsername(identity)
+                        .thenCompose(name -> network.coreNode.getChain(name))
+                        .thenApply(chain -> chain.stream().anyMatch(l -> l.owner.equals(identity)) ?
+                                chain.get(chain.size() - 1).owner :
+                                identity),
+                t -> Futures.of(identity));
+    }
+
+    private CompletableFuture<FriendLinkBundle> fetchFriendLink(FriendLink parsed) {
         return Futures.asyncExceptionally(
                 () -> network.social.getFriendLinkBundle(parsed.identity, parsed.linkId)
                         .thenApply(res -> res.orElseThrow(() -> new IllegalStateException(FRIEND_LINK_UNAVAILABLE))),

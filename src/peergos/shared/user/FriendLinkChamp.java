@@ -58,10 +58,18 @@ public class FriendLinkChamp {
                                             FriendLinkBundle.Signed bundle,
                                             Optional<BatId> mirrorBat,
                                             TransactionId tid) {
+        return put(owner.publicKeyHash, owner, bundle, mirrorBat, tid);
+    }
+
+    public CompletableFuture<Multihash> put(PublicKeyHash storageOwner,
+                                            SigningPrivateKeyAndPublicHash owner,
+                                            FriendLinkBundle.Signed bundle,
+                                            Optional<BatId> mirrorBat,
+                                            TransactionId tid) {
         return hasher.sha256(bundle.bundle.linkId)
                 .thenCompose(key -> champ.get(key)
-                        .thenCompose(existing -> ipfs.put(owner.publicKeyHash, owner, bundle.serialize(), hasher, tid)
-                                .thenCompose(valueHash -> champ.put(owner.publicKeyHash, owner, key, existing,
+                        .thenCompose(existing -> ipfs.put(storageOwner, owner, bundle.serialize(), hasher, tid)
+                                .thenCompose(valueHash -> champ.put(storageOwner, owner, key, existing,
                                         new CborObject.CborMerkleLink(valueHash), mirrorBat, tid))));
     }
 

@@ -174,11 +174,22 @@ public class WriterData implements Cborable {
                                                        TransactionId tid,
                                                        ContentAddressedStorage ipfs,
                                                        Hasher hasher) {
+        return putFriendLink(owner.publicKeyHash, owner, bundle, mirrorBat, tid, ipfs, hasher);
+    }
+
+    /** With the storage owner given, for the data of an identity still being registered under the one it replaces. */
+    public CompletableFuture<WriterData> putFriendLink(PublicKeyHash storageOwner,
+                                                       SigningPrivateKeyAndPublicHash owner,
+                                                       FriendLinkBundle.Signed bundle,
+                                                       Optional<BatWithId> mirrorBat,
+                                                       TransactionId tid,
+                                                       ContentAddressedStorage ipfs,
+                                                       Hasher hasher) {
         return (friendLinks.isEmpty() ?
-                FriendLinkChamp.createEmpty(owner.publicKeyHash, owner, mirrorBat.map(BatWithId::id), ipfs, hasher, tid)
-                        .thenCompose(root -> FriendLinkChamp.build(owner.publicKeyHash, root, mirrorBat, ipfs, hasher)) :
-                getFriendLinkChamp(owner.publicKeyHash, mirrorBat, ipfs, hasher))
-                .thenCompose(champ -> champ.put(owner, bundle, mirrorBat.map(BatWithId::id), tid))
+                FriendLinkChamp.createEmpty(storageOwner, owner, mirrorBat.map(BatWithId::id), ipfs, hasher, tid)
+                        .thenCompose(root -> FriendLinkChamp.build(storageOwner, root, mirrorBat, ipfs, hasher)) :
+                getFriendLinkChamp(storageOwner, mirrorBat, ipfs, hasher))
+                .thenCompose(champ -> champ.put(storageOwner, owner, bundle, mirrorBat.map(BatWithId::id), tid))
                 .thenApply(newRoot -> withFriendLinks(Optional.of(newRoot)));
     }
 
