@@ -4,15 +4,25 @@ import org.junit.Assert;
 import org.junit.Test;
 import peergos.server.JavaCrypto;
 import peergos.server.Main;
+import peergos.server.sync.PairLogger;
+import peergos.server.sync.PairStatus;
 import peergos.server.sync.SyncRunner;
+import peergos.server.sync.SyncStatus;
 import peergos.server.util.Args;
 import peergos.shared.Crypto;
+import peergos.shared.storage.ContentAddressedStorage;
+import peergos.shared.storage.DelegatingStorage;
+import peergos.shared.user.fs.EncryptedCapability;
+import peergos.shared.user.fs.SecretLink;
+import peergos.shared.util.Futures;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 
 /** The schedule around a pass, with no pairs configured, so no network is involved. */
 public class SyncRunnerTests {
@@ -62,6 +72,49 @@ public class SyncRunnerTests {
 
             Files.write(localDir.resolve("file.bin"), "data".getBytes(StandardCharsets.UTF_8));
             awaitPasses(runner, afterFirst + 1);
+        } finally {
+            runner.close();
+        }
+    }
+
+    /** Deleting the link a folder syncs through is how its sync is revoked from elsewhere, so
+     *  that folder is the one to say so. */
+    @Test
+    public void aRefusedLinkMarksItsFolder() throws Exception {
+        Path peergosDir = Files.createTempDirectory("peergos-sync-runner");
+        Path localDir = Files.createTempDirectory("peergos-sync-runner-local");
+        Files.write(peergosDir.resolve("sync-config.json"),
+                ("{\"pairs\":[{\"localpath\":\"" + localDir.toString().replace("\\", "\\\\")
+                        + "\",\"remotepath\":\"/bob/dir\","
+                        + "\"link\":\"secret/z59vuwzfFDorjWRiEtcEu6BQWWsLYCAJpmkAcVkuV8P5b4ykYwm1NE6/8057131#moCvfdkPxWLb\","
+                        + "\"syncLocalDeletes\":true,\"syncRemoteDeletes\":true}],\"maxParallelism\":32,\"minPercentFreeSpace\":5}")
+                        .getBytes(StandardCharsets.UTF_8));
+        Args args = Args.parse(new String[]{
+                "-" + Main.PEERGOS_PATH, peergosDir.toString(),
+                "-sync-watch-local-dirs", "false"}, Optional.empty(), false);
+        ContentAddressedStorage refusing = new DelegatingStorage(null) {
+            @Override
+            public ContentAddressedStorage directToOrigin() {
+                return this;
+            }
+
+            @Override
+            public CompletableFuture<EncryptedCapability> getSecretLink(SecretLink link) {
+                return Futures.errored(new IllegalStateException("No secret link present!"));
+            }
+        };
+        SyncRunner.ThreadBased runner = new SyncRunner.ThreadBased(args, refusing, null, null, crypto);
+        try {
+            runner.start();
+            // a status is read from its file once, when made
+            Supplier<PairStatus> read = () -> new PairStatus(peergosDir, PairLogger.hash("/bob/dir", localDir.toString()));
+            long end = System.currentTimeMillis() + 15_000;
+            while (read.get().getStatus() != SyncStatus.ERROR && System.currentTimeMillis() < end)
+                Thread.sleep(50);
+            PairStatus folder = read.get();
+            Assert.assertEquals(SyncStatus.ERROR, folder.getStatus());
+            Assert.assertTrue(folder.getError().get(), folder.getError().get().contains("No secret link present!"));
+            Assert.assertEquals(Optional.empty(), runner.getStatusHolder().getError());
         } finally {
             runner.close();
         }

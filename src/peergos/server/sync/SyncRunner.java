@@ -9,6 +9,7 @@ import peergos.shared.io.ipfs.api.JSONParser;
 import peergos.shared.mutable.MutablePointers;
 import peergos.shared.storage.ContentAddressedStorage;
 import peergos.shared.storage.RetryStorage;
+import peergos.shared.user.fs.SecretLink;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -209,7 +210,17 @@ public interface SyncRunner {
                             };
                             Consumer<Throwable> errorUpdater = e -> {
                                 if (e != null) {
-                                    status.setError(DirectorySync.describeError(e));
+                                    // a link the server refuses for good is that folder's failure, and as on
+                                    // android the folder says so: as the whole sync's, it left every folder
+                                    // reading as up to date
+                                    if (e instanceof DirectorySync.PairFailure && SecretLink.isRefused(e)) {
+                                        int pair = ((DirectorySync.PairFailure) e).pair;
+                                        PairStatus failed = new PairStatus(peergosDir,
+                                                DirectorySync.pairHash(syncConfig.remotePaths.get(pair), localDirs.get(pair)));
+                                        failed.setError(e.getMessage());
+                                        failed.setStatus(SyncStatus.ERROR);
+                                    } else
+                                        status.setError(DirectorySync.describeError(e));
                                     DirectorySync.log(e.getMessage());
                                 }
                             };
