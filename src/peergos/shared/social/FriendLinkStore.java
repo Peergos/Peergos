@@ -97,6 +97,11 @@ public class FriendLinkStore implements Cborable {
         }
 
         @JsIgnore
+        public Entry withBoxer(BoxingKeyPair replacement) {
+            return new Entry(linkId, replacement, kind, label, created, expiry, maxUses, uses, peer, seen);
+        }
+
+        @JsIgnore
         public Entry use(byte[] requestHash) {
             List<ByteArrayWrapper> updated = new ArrayList<>(seen);
             updated.add(new ByteArrayWrapper(requestHash));
@@ -220,6 +225,13 @@ public class FriendLinkStore implements Cborable {
 
     public Optional<Entry> get(byte[] linkId) {
         return Optional.ofNullable(links.get(new ByteArrayWrapper(linkId)));
+    }
+
+    /** Each link keeps its id, so where it is given out, with a new keypair */
+    public FriendLinkStore withBoxers(Map<ByteArrayWrapper, BoxingKeyPair> replacements) {
+        Map<ByteArrayWrapper, Entry> updated = new HashMap<>(links);
+        replacements.forEach((id, boxer) -> updated.computeIfPresent(id, (k, e) -> e.withBoxer(boxer)));
+        return new FriendLinkStore(updated, backChannels, introductions, introductionsOff);
     }
 
     public FriendLinkStore with(Entry e) {

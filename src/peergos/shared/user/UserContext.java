@@ -649,38 +649,43 @@ public class UserContext {
         return getFollowRequests().thenCompose(followReqs -> {
             if (! followReqs.isEmpty())
                 return Futures.of(false);
-            return WriterData.getWriterData(this.signer.publicKeyHash, this.signer.publicKeyHash, network.mutable, network.dhtClient).thenCompose(cwd -> {
-                SecretGenerationAlgorithm algorithm = cwd.props.flatMap(wd -> wd.generationAlgorithm)
-                        .orElseThrow(() -> new IllegalStateException("No login algorithm specified in user data!"));
+            return Futures.asyncExceptionally(() -> BoxingKeyPair.randomHybrid(crypto)
+                            .thenCompose(newBoxer -> replaceBoxer(password, mfa, newBoxer))
+                            .thenApply(x -> true),
+                    t -> {
+                        if (! LOGIN_DATA_CHANGED.equals(Exceptions.getRootCause(t).getMessage()))
+                            return Futures.errored(t);
+                        LOG.info("Not upgrading our boxing key this login, as our login data changed meanwhile");
+                        return Futures.of(false);
+                    });
+        });
+    }
 
-                return UserUtil.generateUser(username, password, crypto, algorithm)
-                        .thenCompose(generatedCredentials -> {
-                            WriterData userData = cwd.props.get();
-                            boolean legacyAccount = userData.staticData.isPresent();
-                            SymmetricKey loginRoot = generatedCredentials.getRoot();
-                            PublicSigningKey loginPub = generatedCredentials.getUser().publicSigningKey;
-                            SecretSigningKey loginSecret = generatedCredentials.getUser().secretSigningKey;
-                            return (legacyAccount ?
-                                    Futures.of(new Pair<>(userData.staticData.get(), userData.staticData.get())) :
-                                    getLoginData(username, loginPub, loginSecret, loginRoot, mfa, false, false, network))
-                                    .thenCompose(entryData -> Futures.asyncExceptionally(() -> BoxingKeyPair.randomHybrid(crypto)
-                                            .thenCompose(newBoxer -> writeSynchronizer.applyComplexUpdate(signer.publicKeyHash, signer,
-                                                    (s, c) -> IpfsTransaction.call(signer.publicKeyHash,
-                                                            tid -> updateBoxerAndCommit(s, username, newBoxer, entryData.left,
-                                                                    loginPub, signer, loginRoot, c, crypto, network, tid), network.dhtClient))
-                                                    .thenCompose(x -> legacyAccount ?
-                                                            Futures.of(false) :
-                                                            writeRecoveryCopy(entryData.left.getData(loginRoot).withBoxer(newBoxer), signer, network, crypto)))
-                                            .thenApply(x -> true),
-                                            t -> {
-                                                if (! LOGIN_DATA_CHANGED.equals(Exceptions.getRootCause(t).getMessage()))
-                                                    return Futures.errored(t);
-                                                LOG.info("Not upgrading our boxing key this login, as our login data changed meanwhile");
-                                                return Futures.of(false);
-                                            })
-                                    );
-                        });
-            });
+    /** Our social keypair, in our login data, with its public key in our WriterData and the recovery copy */
+    private CompletableFuture<Boolean> replaceBoxer(String password,
+                                                    Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                    BoxingKeyPair newBoxer) {
+        return WriterData.getWriterData(this.signer.publicKeyHash, this.signer.publicKeyHash, network.mutable, network.dhtClient).thenCompose(cwd -> {
+            SecretGenerationAlgorithm algorithm = cwd.props.flatMap(wd -> wd.generationAlgorithm)
+                    .orElseThrow(() -> new IllegalStateException("No login algorithm specified in user data!"));
+            return UserUtil.generateUser(username, password, crypto, algorithm)
+                    .thenCompose(generatedCredentials -> {
+                        WriterData userData = cwd.props.get();
+                        boolean legacyAccount = userData.staticData.isPresent();
+                        SymmetricKey loginRoot = generatedCredentials.getRoot();
+                        PublicSigningKey loginPub = generatedCredentials.getUser().publicSigningKey;
+                        SecretSigningKey loginSecret = generatedCredentials.getUser().secretSigningKey;
+                        return (legacyAccount ?
+                                Futures.of(new Pair<>(userData.staticData.get(), userData.staticData.get())) :
+                                getLoginData(username, loginPub, loginSecret, loginRoot, mfa, false, false, network))
+                                .thenCompose(entryData -> writeSynchronizer.applyComplexUpdate(signer.publicKeyHash, signer,
+                                                (s, c) -> IpfsTransaction.call(signer.publicKeyHash,
+                                                        tid -> updateBoxerAndCommit(s, username, newBoxer, entryData.left,
+                                                                loginPub, signer, loginRoot, c, crypto, network, tid), network.dhtClient))
+                                        .thenCompose(x -> legacyAccount ?
+                                                Futures.of(false) :
+                                                writeRecoveryCopy(entryData.left.getData(loginRoot).withBoxer(newBoxer), signer, network, crypto)));
+                    });
         });
     }
 
@@ -5831,15 +5836,19 @@ public class UserContext {
                 .thenApply(opts -> opts.stream().flatMap(Optional::stream).collect(Collectors.toList()));
     }
 
-    // only needed for requests which aren't replies
-    private CompletableFuture<Set<String>> followingIfNeeded(List<FollowRequestWithCipherText> requests, Set<String> pendingOut) {
-        if (requests.stream().allMatch(p -> pendingOut.contains(p.req.entry.get().ownerName)))
-            return Futures.of(Collections.emptySet());
-        // with those whose entry point no longer resolves, as after all their keys rotated
+    /** Those we follow, with those whose entry point no longer resolves, as after all their keys rotated */
+    private CompletableFuture<Set<String>> getFollowingOrHeld() {
         return getFollowing().thenCompose(following -> getUserRoot()
                 .thenCompose(this::getFriendsEntryPoints)
                 .thenApply(held -> Stream.concat(following.stream(), held.stream().map(e -> e.ownerName))
                         .collect(Collectors.toSet())));
+    }
+
+    // only needed for requests which aren't replies
+    private CompletableFuture<Set<String>> followingIfNeeded(List<FollowRequestWithCipherText> requests, Set<String> pendingOut) {
+        if (requests.stream().allMatch(p -> pendingOut.contains(p.req.entry.get().ownerName)))
+            return Futures.of(Collections.emptySet());
+        return getFollowingOrHeld();
     }
 
     private CompletableFuture<List<FollowRequestWithCipherText>> handleFollowRequests(List<FollowRequestWithCipherText> withDecrypted,
@@ -5853,6 +5862,7 @@ public class UserContext {
         Map<String, FollowRequestWithCipherText> initial = new LinkedHashMap<>();
         List<FollowRequestWithCipherText> toDiscard = new ArrayList<>();
         List<FollowRequestWithCipherText> toReaffirm = new ArrayList<>();
+        List<FollowRequestWithCipherText> toAdopt = new ArrayList<>();
         List<FollowRequestWithCipherText> toReject = new ArrayList<>();
         for (FollowRequestWithCipherText p : withDecrypted) {
             String from = p.req.entry.get().ownerName;
@@ -5873,6 +5883,11 @@ public class UserContext {
             // an initial request always has a key and an entry point, so this is an unauthenticated
             // reply to a request we are no longer waiting on
             boolean replyShaped = p.req.key.isEmpty() || p.req.entry.get().pointer.isNull();
+            // or the new sharing directory of someone we follow, whose keys all rotated after a recovery
+            if (replyShaped && ! p.req.entry.get().pointer.isNull() && following.contains(from)) {
+                toAdopt.add(p);
+                continue;
+            }
             if (replyShaped) {
                 toDiscard.add(p);
                 continue;
@@ -5957,6 +5972,15 @@ public class UserContext {
                         (a, b) -> a)
                 .thenCompose(x -> Futures.reduceAll(toReject, true,
                         (b, p) -> replyToFollowRequest(p, false, false).exceptionally(t -> false),
+                        (a, b) -> a))
+                .thenCompose(x -> Futures.reduceAll(toAdopt, true,
+                        (b, p) -> adoptSharingDir(p.req.entry.get())
+                                .exceptionally(t -> {
+                                    LOG.log(Level.WARNING, "Couldn't take the sharing directory " + p.req.entry.get().ownerName + " sent", t);
+                                    return false;
+                                })
+                                .thenCompose(y -> discardFollowRequest(p.cipher))
+                                .exceptionally(t -> false),
                         (a, b) -> a))
                 .thenCompose(x -> Futures.reduceAll(toReaffirm, true,
                         (b, p) -> adoptSharingDir(p.req.entry.get())
@@ -6053,7 +6077,7 @@ public class UserContext {
                                                                                   Set<String> pendingOut) {
         if (opened.stream().noneMatch(p -> p.req.linked.isPresent()))
             return Futures.of(opened);
-        return getFollowing().thenCompose(following -> {
+        return getFollowingOrHeld().thenCompose(following -> {
             List<FollowRequestWithCipherText> keep = new ArrayList<>();
             List<FollowRequestWithCipherText> offers = new ArrayList<>();
             List<FollowRequest> toRemember = new ArrayList<>();
@@ -7270,7 +7294,35 @@ public class UserContext {
                     .thenCompose(done -> carryOverWriterQuotas(quotas, rotatedSigners)
                             .thenCompose(x -> replaceHomeEntryPoint(password, noMfa, oldCap, done.right)));
         })).thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
+                .thenCompose(ctx -> ctx.replaceSocialKeys(password, noMfa, progress))
+                .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
                 .thenCompose(ctx -> ctx.sendAgainAfterRotatingAllKeys(progress).thenApply(x -> ctx));
+    }
+
+    /** The thief read our social keypair and every friend link's from our home, so with them could read what contacts
+     *  send us. Each is replaced, links keeping their ids, and their bundles signed again. What was sent to the old
+     *  keys and not yet read is answered first, as it can't be read after.
+     */
+    private CompletableFuture<Boolean> replaceSocialKeys(String password,
+                                                         Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                         Consumer<String> progress) {
+        progress.accept("Replacing your social keys");
+        return processFollowRequests()
+                .thenApply(x -> true)
+                .exceptionally(t -> {
+                    LOG.log(Level.WARNING, "Couldn't read what was sent to our old social keys", t);
+                    return false;
+                })
+                .thenCompose(x -> getFriendLinkStore())
+                .thenCompose(store -> Futures.combineAllInOrder(store.links.keySet().stream()
+                        .map(id -> BoxingKeyPair.randomHybrid(crypto).thenApply(k -> new Pair<>(id, k)))
+                        .collect(Collectors.toList())))
+                .thenCompose(fresh -> changeFriendLinkStore(store -> store.withBoxers(fresh.stream()
+                        .collect(Collectors.toMap(p -> p.left, p -> p.right)))))
+                .thenCompose(x -> resignFriendLinks())
+                // last, as it writes our WriterData by way of our login data, which this context won't see
+                .thenCompose(x -> BoxingKeyPair.randomHybrid(crypto))
+                .thenCompose(newBoxer -> replaceBoxer(password, mfa, newBoxer));
     }
 
     private CompletableFuture<Boolean> sendAgainAfterRotatingAllKeys(Consumer<String> progress) {
@@ -7281,31 +7333,40 @@ public class UserContext {
                 .thenCompose(x -> republish())
                 .thenCompose(x -> writeRecoveryCopy(entryPoints.get(), signer, network, crypto))
                 .thenCompose(x -> {
-                    progress.accept("Sending your friends their new folders");
-                    return sendSharingDirsAgain();
+                    progress.accept("Sending your contacts your new keys");
+                    return tellContactsOurNewKeys();
                 });
     }
 
-    /** As a request to a friend, which their client answers as for someone it is already friends with, taking the
-     *  directory in place of the one it held. Pending, so that their answer is taken as a reply.
+    /** Signed, so each contact takes our reply link's new keypair as their way back to us. A follower is sent our new
+     *  sharing directory for them, which their client takes in place of the one that no longer resolves; anyone else
+     *  an offer of the back-channel alone.
      */
-    private CompletableFuture<Boolean> sendSharingDirsAgain() {
+    private CompletableFuture<Boolean> tellContactsOurNewKeys() {
         return getSharingFolder().thenCompose(sharing -> getFollowing().thenCompose(following -> getFollowerNames()
-                .thenCompose(followers -> Futures.reduceAll(following.stream()
-                                .filter(followers::contains)
-                                .collect(Collectors.toList()), true,
-                        (b, name) -> Futures.asyncExceptionally(() -> sharing.getChild(name, crypto.hasher, network)
-                                        .thenCompose(dir -> dir.isEmpty() ?
-                                                Futures.of(false) :
-                                                channelTo(name).thenCompose(channel -> changePendingSocialState(current -> current.withPending(name))
-                                                        .thenCompose(x -> sendOn(channel, new FollowRequest(
-                                                                Optional.of(new EntryPoint(dir.get().getPointer().capability.readOnly(), username)),
-                                                                Optional.of(SymmetricKey.random())), 3)))),
-                                t -> {
-                                    LOG.log(Level.WARNING, "Couldn't send " + name + " our new sharing directory for them", t);
-                                    return Futures.of(false);
-                                }),
-                        (a, b) -> a && b))));
+                .thenCompose(followers -> getBlocked().thenCompose(blocked -> {
+                    Set<String> contacts = new TreeSet<>(following);
+                    contacts.addAll(followers);
+                    contacts.removeAll(blocked);
+                    contacts.remove(username);
+                    return Futures.reduceAll(contacts, true,
+                            (b, name) -> Futures.asyncExceptionally(() -> (followers.contains(name) ?
+                                            sharing.getChild(name, crypto.hasher, network)
+                                                    .thenApply(dir -> dir.map(d -> new FollowRequest(
+                                                            Optional.of(new EntryPoint(d.getPointer().capability.readOnly(), username)),
+                                                            Optional.empty()))) :
+                                            Futures.of(Optional.<FollowRequest>empty()))
+                                            .thenCompose(req -> channelTo(name).thenCompose(channel ->
+                                                    // only an offer may go signed over a legacy receiver
+                                                    req.isPresent() && channel.linkId.isEmpty() ?
+                                                            sendOn(channel, req.get(), 3).thenCompose(x -> sendSigned(channel, FollowRequest.backChannelOffer(username))) :
+                                                            sendSigned(channel, req.orElseGet(() -> FollowRequest.backChannelOffer(username))))),
+                                    t -> {
+                                        LOG.log(Level.WARNING, "Couldn't send " + name + " our new keys", t);
+                                        return Futures.of(false);
+                                    }),
+                            (a, b) -> a && b);
+                }))));
     }
 
     /** Every copy that decrypts counts, newest first: one a thief wrote can add an entry point but not hide ours. */

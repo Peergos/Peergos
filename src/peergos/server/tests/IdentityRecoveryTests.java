@@ -194,12 +194,19 @@ public class IdentityRecoveryTests {
         UserContext user = UserContext.signUp(username, password, "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
         UserContext friend = UserContext.signUp("friend" + suffix, "friend-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
         PeergosNetworkUtils.friendBetweenGroups(List.of(user), List.of(friend));
+        UserContext follower = UserContext.signUp("follower" + suffix, "follower-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        follower.sendInitialFollowRequest(username).join();
+        for (FollowRequestWithCipherText req : user.processFollowRequests().join())
+            user.sendReplyFollowRequest(req, true, false).join();
+        follower.processFollowRequests().join();
         user.getUserRoot().join().mkdir("docs", user.network, false, user.mirrorBatId(), crypto).join();
         byte[] data = "shared with a friend".getBytes();
         user.getByPath(PathUtil.get(username, "docs")).join().get().uploadOrReplaceFile("a.txt", AsyncReader.build(data), data.length,
                 user.network, crypto, () -> false, l -> {}).join();
         Path shared = PathUtil.get(username, "docs", "a.txt");
-        user.shareReadAccessWith(shared, Set.of(friend.username)).join();
+        user.shareReadAccessWith(shared, Set.of(friend.username, follower.username)).join();
+        FriendLink link = user.createFriendLink("anyone", Optional.empty(), 0).join();
+        PublicBoxingKey oldLinkKey = friend.fetchFriendLink(link.toLink()).join().boxer;
         Assert.assertTrue(user.commitRecoveryKey(recoveryKey).join());
 
         UserContext thief = UserContext.signIn(username, password, UserTests::noMfa,
@@ -225,12 +232,29 @@ public class IdentityRecoveryTests {
         Assert.assertTrue("not a request to answer", friendAgain.processFollowRequests().join().isEmpty());
         Assert.assertTrue(again.processFollowRequests().join().isEmpty());
         Assert.assertTrue("still friends", again.getSocialState().join().getFriends().contains(friend.username));
+        Assert.assertEquals("the friend's way back to us is our reply link's new keypair",
+                again.getFriendLinkStore().join().replyLinkFor(friend.signer.publicKeyHash).get().boxer.publicBoxingKey,
+                friendAgain.getFriendLinkStore().join().backChannel(again.signer.publicKeyHash).get().boxer);
+
+        Assert.assertNotEquals("the link's keypair is new", oldLinkKey, friendAgain.fetchFriendLink(link.toLink()).join().boxer);
+        UserContext newcomer = UserContext.signUp("newcomer" + suffix, "newcomer-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        Assert.assertTrue(newcomer.sendFollowRequestToLink(link.toLink()).join());
+        Assert.assertEquals("a request to the link reads with its new key", 1, again.processFollowRequests().join().size());
 
         UserContext friendLater = UserContext.signIn(friend.username, "friend-password", UserTests::noMfa,
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
         Optional<FileWrapper> seen = friendLater.getByPath(shared).join();
         Assert.assertTrue("the friend takes our new sharing directory", seen.isPresent());
         UserTests.checkFileContents(data, seen.get(), friendLater);
+
+        UserContext followerAgain = UserContext.signIn(follower.username, "follower-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        Assert.assertTrue("nothing for a follower to answer", followerAgain.processFollowRequests().join().isEmpty());
+        UserContext followerLater = UserContext.signIn(follower.username, "follower-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        Optional<FileWrapper> followerSees = followerLater.getByPath(shared).join();
+        Assert.assertTrue("a follower who isn't a friend takes our new sharing directory too", followerSees.isPresent());
+        UserTests.checkFileContents(data, followerSees.get(), followerLater);
     }
 
     @Test
