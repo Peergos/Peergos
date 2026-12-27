@@ -316,6 +316,12 @@ public class UserContext {
                                         .thenCompose(finished -> finished ?
                                                 signIn(username, password, mfa, false, forceProxy, network, crypto, t -> {}) :
                                                 Futures.of(ctx)))))
+                .thenCompose(ctx -> ctx.restoreDroppedFriendLinks()
+                        .exceptionally(t -> {
+                            LOG.log(Level.WARNING, "Couldn't restore our friend links", t);
+                            return false;
+                        })
+                        .thenApply(x -> ctx))
                 .thenApply(ctx -> {
                     // in the background, as rotating the keys of a large folder is slow
                     ctx.deleteExpiredSecretLinks().exceptionally(t -> {
@@ -4466,11 +4472,31 @@ public class UserContext {
                 .thenApply(x -> true);
     }
 
-    private CompletableFuture<List<FriendLinkBundle.Signed>> friendLinkBundlesSignedBy(SigningPrivateKeyAndPublicHash identity) {
+    /** A client that predates friend links drops their champ from our WriterData when it writes it, as at a password
+     *  change, but leaves the store in our home, from which they are signed again.
+     *
+     * @return whether any were restored
+     */
+    private CompletableFuture<Boolean> restoreDroppedFriendLinks() {
+        if (signer == null || entryPoints.isEmpty())
+            return Futures.of(false);
+        return WriterData.getWriterData(signer.publicKeyHash, signer.publicKeyHash, network.mutable, network.dhtClient)
+                .thenCompose(cwd -> cwd.props.get().friendLinks.isPresent() ?
+                        Futures.of(false) :
+                        getFriendLinkStore().thenCompose(store -> liveLinks(store).findAny().isEmpty() ?
+                                Futures.of(false) :
+                                resignFriendLinks()));
+    }
+
+    private static Stream<FriendLinkStore.Entry> liveLinks(FriendLinkStore store) {
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
-        return getFriendLinkStore().thenCompose(store -> Futures.combineAllInOrder(store.links.values().stream()
+        return store.links.values().stream()
                 .filter(e -> ! (e.kind == FriendLinkStore.Kind.LINK && e.isUsedUp()))
-                .filter(e -> e.expiry.isEmpty() || ! e.expiry.get().isBefore(now))
+                .filter(e -> e.expiry.isEmpty() || ! e.expiry.get().isBefore(now));
+    }
+
+    private CompletableFuture<List<FriendLinkBundle.Signed>> friendLinkBundlesSignedBy(SigningPrivateKeyAndPublicHash identity) {
+        return getFriendLinkStore().thenCompose(store -> Futures.combineAllInOrder(liveLinks(store)
                 .map(e -> new FriendLinkBundle(identity.publicKeyHash, e.linkId, e.boxer.publicBoxingKey, e.expiry, username)
                         .sign(identity.secret))
                 .collect(Collectors.toList())));

@@ -281,6 +281,22 @@ public class FriendLinkTests {
     }
 
     @Test
+    public void linksAClientThatPredatesThemDroppedComeBackAtTheNextLogin() {
+        UserContext alice = signUp("fda");
+        UserContext bob = signUp("fdb");
+        FriendLink link = alice.createFriendLink("for bob", Optional.empty(), 0).join();
+        // what such a client writes, as at a password change: our WriterData without the champ
+        alice.network.synchronizer.applyUpdate(alice.signer.publicKeyHash, alice.signer,
+                (wd, tid) -> Futures.of(wd.withFriendLinks(Optional.empty()))).join();
+        Assert.assertTrue("the link is gone", failed(() -> bob.fetchFriendLink(link.toLink()).join()));
+
+        login(alice);
+        Assert.assertEquals(alice.signer.publicKeyHash, bob.fetchFriendLink(link.toLink()).join().identity);
+        Assert.assertTrue(bob.sendFollowRequestToLink(link.toLink()).join());
+        Assert.assertEquals(1, login(alice).processFollowRequests().join().size());
+    }
+
+    @Test
     public void anOfferThatDidntArriveIsMadeAgain() {
         UserContext alice = signUp("fra");
         UserContext bob = signUp("frb");
