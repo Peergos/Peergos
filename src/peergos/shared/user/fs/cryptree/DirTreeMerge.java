@@ -41,6 +41,11 @@ public class DirTreeMerge {
         edits.put(new Pair<>(writer, new ByteArrayWrapper(mapKey)), new Edit(dir, random));
     }
 
+    /** Forget every directory edited, whose capabilities this holds. A merge after this fails as a conflict. */
+    public static synchronized void clear() {
+        edits.clear();
+    }
+
     private static synchronized Optional<Edit> lookup(PublicKeyHash writer, ByteArrayWrapper mapKey) {
         return Optional.ofNullable(edits.get(new Pair<>(writer, mapKey)));
     }
