@@ -629,6 +629,17 @@ public class DirTree {
         });
     }
 
+    /** An unpaired surrogate is written as '?', so the name would be stored where it doesn't sort. */
+    private static void checkEncodable(String name) {
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (Character.isHighSurrogate(c) && i + 1 < name.length() && Character.isLowSurrogate(name.charAt(i + 1)))
+                i++;
+            else if (Character.isSurrogate(c))
+                throw new IllegalArgumentException("Illegal file name: it has half a UTF-16 surrogate pair");
+        }
+    }
+
     public CompletableFuture<Snapshot> add(Snapshot base,
                                            Committer committer,
                                            List<NamedRelativeCapability> children,
@@ -637,6 +648,7 @@ public class DirTree {
                                            SafeRandom random,
                                                Hasher hasher) {
         List<String> names = children.stream().map(c -> c.name.name).collect(Collectors.toList());
+        names.forEach(DirTree::checkEncodable);
         return prefetch(names)
                 .thenCompose(x -> run(t -> {
                     List<String> conflicts = names.stream()
@@ -756,6 +768,7 @@ public class DirTree {
                                               SafeRandom random,
                                                Hasher hasher) {
         String newName = renamed.name.name;
+        checkEncodable(newName);
         return prefetch(Arrays.asList(oldName, newName))
                 .thenCompose(x -> run(t -> {
                     NamedRelativeCapability existing = t.get(oldName);

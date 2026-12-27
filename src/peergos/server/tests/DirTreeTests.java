@@ -397,4 +397,30 @@ public class DirTreeTests {
         Assert.assertNotEquals(before.getLocation(), moved.getPointer().capability.getLocation());
         Assert.assertEquals(names.size(), names(again, "m").size());
     }
+
+    /** Half a surrogate pair is written as '?', which sorts elsewhere, so such a name is refused. */
+    @Test
+    public void nameWithHalfASurrogatePairIsRefused() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("h", network, false, user.mirrorBatId(), crypto).join();
+        List<String> names = IntStream.range(0, 6).mapToObj(i -> "m" + i).collect(Collectors.toList());
+        upload(user, "h", names);
+        String half = String.valueOf((char) 0xD83D);
+        try {
+            upload(user, "h", List.of(half + "s"));
+            Assert.fail("A name with half a surrogate pair should be refused");
+        } catch (Exception expected) {}
+        Path path = PathUtil.get(user.username, "h");
+        FileWrapper child = user.getByPath(path.resolve("m2")).join().get();
+        try {
+            child.rename("r" + half, dir(user, "h"), path.resolve("m2"), user).join();
+            Assert.fail("A rename to a name with half a surrogate pair should be refused");
+        } catch (Exception expected) {}
+        upload(user, "h", List.of("a" + new String(Character.toChars(0x1F600))));
+        Set<String> expected = new TreeSet<>(names);
+        expected.add("a" + new String(Character.toChars(0x1F600)));
+        check(signIn(user.username), "h", expected, new Random(6));
+    }
 }
