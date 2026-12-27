@@ -19,6 +19,7 @@ import peergos.server.webdav.MountConfig;
 import peergos.server.space.*;
 import peergos.server.routing.*;
 import peergos.shared.routing.IdentityRouting;
+import peergos.shared.routing.IdentityKeys;
 import peergos.server.sql.*;
 import peergos.server.storage.admin.*;
 import peergos.server.storage.auth.*;
@@ -1093,6 +1094,9 @@ public class Main extends Builder {
 
             boolean allowNonLocalLinks = a.getBoolean("allow-external-secret-links", "localhost".equals(listeningHost));
             DeletableContentAddressedStorage localStorage = new SecretLinkStorage(localStorageForLinks, localPointers, linkCounts, allowNonLocalLinks, userQuotas, batStore, hasher);
+            boolean routingHasRun = RoutingService.hasRun(a);
+            if (routingHasRun)
+                localStorage.setIdentityKeys(IdentityKeys.NOT_READY);
 
             CoreNode pkiCore = buildCorenode(a, localStorage, transactions, rawPointers, localPointers, proxingMutable,
                     rawSocial, usageStore, userQuotas, rawAccount, batStore, account, linkCounts, crypto);
@@ -1317,13 +1321,16 @@ public class Main extends Builder {
             p2pAPI.initAndStart(p2pAPIAddress, nodeIds, Optional.empty(), publicHostname, blockstoreDomains, frameDomains, appSubdomains,
                     a.getBoolean("include-csp", true), basicAuth, webroot, Optional.empty(), useWebAssetCache, isPublicServer, maxConnectionQueue, handlerThreads);
             try {
-                RoutingService.start(a, Optional.ofNullable(ipfsWrapper).flatMap(IpfsWrapper::identityKey),
+                Optional<RoutingService> started = RoutingService.start(a, Optional.ofNullable(ipfsWrapper).flatMap(IpfsWrapper::identityKey),
                         Optional.ofNullable(ipfsWrapper).flatMap(IpfsWrapper::reachability),
                         () -> ipfsWrapper == null ? List.of() : ipfsWrapper.heldRelays(),
                         (peer, addrs) -> ipfsWrapper == null ? Futures.of(Optional.empty()) : ipfsWrapper.reach(peer, addrs), ids, crypto, sqlCommands, getDBConnector(a, RoutingService.ARG_ROUTING_SQL_FILE.name, dbConnectionPool),
                         // its own poster, so routing calls to slow servers can't hold the streams the rest of p2p needs
-                        localStorageForLinks, buildP2pHttpProxy(a))
-                        .ifPresent(routing -> {
+                        localStorageForLinks, buildP2pHttpProxy(a));
+                if (started.isEmpty() && routingHasRun)
+                    throw new IllegalStateException("The routing log has run on this server, so it must run: without it an identity's " +
+                            "key from before a rotation would verify again. Check -" + RoutingService.ARG_ROUTING_LOG.name + " and the log above.");
+                started.ifPresent(routing -> {
                             p2pAPI.startRoutingApi(new RoutingHandler(routing.node, server -> Optional.ofNullable(ipfsWrapper)
                                     .flatMap(IpfsWrapper::relays)
                                     .map(r -> r.vouchesFor(server))
@@ -1340,6 +1347,14 @@ public class Main extends Builder {
                     RoutingService.exportLegacy(a, ContentAddressedStorage.hashKey(PublicSigningKey.fromByteArray(
                             Files.readAllBytes(a.fromPeergosDir("pki.public.key.path")))), localPointers, localStorageForLinks, crypto);
             } catch (Exception e) {
+                if (routingHasRun) {
+                    Logging.LOG().log(Level.SEVERE, "The routing log did not start: " + e.getMessage(), e);
+                    localAPI.stop();
+                    p2pAPI.stop();
+                    if (ipfsWrapper != null)
+                        ipfsWrapper.stop();
+                    throw new IllegalStateException("The routing log did not start: " + e.getMessage(), e);
+                }
                 Logging.LOG().log(Level.WARNING, "The routing log did not start: " + e.getMessage(), e);
             }
 

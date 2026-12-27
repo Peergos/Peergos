@@ -16,6 +16,7 @@ import peergos.shared.mutable.*;
 import peergos.shared.routing.*;
 import peergos.shared.user.*;
 
+import java.io.*;
 import java.nio.file.*;
 import java.sql.Connection;
 import java.util.*;
@@ -93,6 +94,25 @@ public class RoutingService {
         this.lookup = lookup;
         this.syncPeers = syncPeers;
         this.timers = timers;
+    }
+
+    private static final String RAN_MARKER = "routing-log-has-run";
+
+    /** Once the log has run here this server may hold identities that rotated away from a stolen key, which only the
+     *  log knows of: without it, the key in each identity's hash would verify again.
+     */
+    public static boolean hasRun(Args a) {
+        return Files.exists(a.getPeergosDir().resolve(RAN_MARKER));
+    }
+
+    private static void markRun(Args a) {
+        try {
+            Path marker = a.getPeergosDir().resolve(RAN_MARKER);
+            if (! Files.exists(marker))
+                Files.write(marker, new byte[0]);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     public static Optional<RoutingService> start(Args a,
@@ -192,6 +212,7 @@ public class RoutingService {
         LOG.info("Routing log started for " + server.peerId + (light ?
                 " as a light server asking " + peers.size() + " full nodes" :
                 " with " + node.syncPeers().size() + " sync peers"));
+        markRun(a);
         return Optional.of(new RoutingService(server, node, lookup, syncPeers, List.of(timer, ticker, addressTimer, peerTimer)));
     }
 

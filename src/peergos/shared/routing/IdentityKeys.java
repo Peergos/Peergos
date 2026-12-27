@@ -21,6 +21,9 @@ public interface IdentityKeys {
 
     IdentityKeys INLINE = identity -> Futures.of(Optional.empty());
 
+    /** Until the routing log is ready, on a server where it has run: nothing verifies. */
+    IdentityKeys NOT_READY = identity -> Futures.errored(new IllegalStateException("The routing log isn't running yet"));
+
     /** Only a rotation in the log from the key the hash names counts, so a legacy identity whose PKI key changed
      *  still verifies its old data with the key in each hash. A frozen identity verifies nothing.
      */
