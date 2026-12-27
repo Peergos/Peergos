@@ -209,9 +209,39 @@ public class DirTree {
     public static CompletableFuture<DirTree> load(CryptreeNode root, AbsoluteCapability cap, Snapshot version, NetworkAccess network) {
         byte[] secret = root.getBaseBlock(cap.rBaseKey).treeSecret
                 .orElseThrow(() -> new IllegalStateException("Not a directory tree"));
-        return root.getLinkedData(cap.owner, cap.rBaseKey, CryptreeNode.ChildrenLinks::fromCbor, network.hasher, network, x -> {})
-                .thenApply(links -> new DirTree(root, cap, secret, links.tree
-                        .orElseThrow(() -> new IllegalStateException("Directory tree root has no tree node")), version, network));
+        return nodeData(root, cap, network)
+                .thenApply(data -> new DirTree(root, cap, secret, data, version, network));
+    }
+
+    // a node's children are a block of their own, fetched again on every read without this
+    private static final Map<Pair<Multihash, ByteArrayWrapper>, NodeData> decoded = new LRUCache<>(128);
+
+    public static void clearNodeCache() {
+        synchronized (decoded) {
+            decoded.clear();
+        }
+    }
+
+    private static CompletableFuture<NodeData> nodeData(CryptreeNode node, AbsoluteCapability cap, NetworkAccess network) {
+        Optional<Pair<Multihash, ByteArrayWrapper>> key = node.committedHash().toOptional()
+                .map(h -> new Pair<>(h, new ByteArrayWrapper(cap.rBaseKey.serialize())));
+        if (key.isPresent()) {
+            synchronized (decoded) {
+                NodeData cached = decoded.get(key.get());
+                if (cached != null)
+                    return Futures.of(cached);
+            }
+        }
+        return node.getLinkedData(cap.owner, cap.rBaseKey, CryptreeNode.ChildrenLinks::fromCbor, network.hasher, network, x -> {})
+                .thenApply(links -> {
+                    NodeData data = links.tree.orElseThrow(() -> new IllegalStateException("Not a directory tree node"));
+                    key.ifPresent(k -> {
+                        synchronized (decoded) {
+                            decoded.put(k, data);
+                        }
+                    });
+                    return data;
+                });
     }
 
     public static CompletableFuture<CryptreeNode.DirAndChildren> createEmptyRoot(SymmetricKey rBaseKey,
@@ -379,15 +409,12 @@ public class DirTree {
                                     throw new IllegalStateException("Missing directory tree nodes, found " +
                                             found.left.size() + " of " + missing.size());
                                 return Futures.combineAll(found.left.stream()
-                                        .map(rc -> rc.fileAccess.getLinkedData(cap.owner, cap.rBaseKey,
-                                                        CryptreeNode.ChildrenLinks::fromCbor, network.hasher, network, x -> {})
-                                                .thenApply(links -> {
+                                        .map(rc -> nodeData(rc.fileAccess, rc.capability, network)
+                                                .thenApply(data -> {
                                                     int id = idByMapKey.get(new ByteArrayWrapper(rc.capability.getMapKey()));
                                                     synchronized (nodes) {
                                                         raw.put(id, rc.fileAccess);
-                                                        nodes.put(id, links.tree
-                                                                .orElseThrow(() -> new IllegalStateException("Directory tree node " + id + " has no tree node"))
-                                                                .toNode(id));
+                                                        nodes.put(id, data.toNode(id));
                                                     }
                                                     return true;
                                                 }))

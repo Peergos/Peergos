@@ -116,6 +116,7 @@ public class DirBench {
     record Session(String username, String password, URL url, Crypto crypto, Path dir) {
         Dir open() {
             try {
+                DirTree.clearNodeCache();
                 NetworkAccess slow = Builder.buildJavaNetworkAccess(url, false, Optional.empty(), Optional.empty()).get();
                 UserContext ctx = UserContext.signIn(username, password, UserTests::noMfa, slow, crypto).join();
                 return new Dir(ctx, ctx.getByPath(dir).join().orElseThrow());
@@ -142,7 +143,11 @@ public class DirBench {
             Dir d = session.open();
             long requests = proxy.requests.get();
             long start = System.nanoTime();
+            proxy.log = Boolean.getBoolean("bench.log");
+            if (proxy.log)
+                System.out.println("--- " + name);
             task.apply(d);
+            proxy.log = false;
             long ms = (System.nanoTime() - start) / 1_000_000;
             String line = String.format("%-28s %9d ms %7d requests", name, ms, proxy.requests.get() - requests);
             System.out.println(line);

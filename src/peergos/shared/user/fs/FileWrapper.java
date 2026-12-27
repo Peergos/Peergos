@@ -2943,13 +2943,13 @@ public class FileWrapper {
         return network.synchronizer.applyComplexUpdate(owner(), signer,
                 // the parent's listing is written too, and a folder that kept its own writer can be in it with no link
                 (initial, committer) -> initial.withWriter(owner(), parent.writer(), network).thenCompose(s -> parent.getUpdated(s, network)
-                        .thenCompose(freshParent -> freshParent.getChild(freshParent.version.mergeAndOverwriteWith(s), newFilename, network)
-                                .thenCompose(existing -> {
-                                    if (existing.isPresent())
+                        .thenCompose(freshParent -> freshParent.getChildren(new HashSet<>(Arrays.asList(oldName, newFilename)), network.hasher, network, true)
+                                .thenCompose(found -> {
+                                    if (found.stream().anyMatch(f -> f.getName().equals(newFilename)))
                                         throw new IllegalStateException("Cannot rename, child already exists with name: " + newFilename);
-                                    return freshParent.getChild(freshParent.version.mergeAndOverwriteWith(s), oldName, network);
-                                })
-                                .thenCompose(freshUs -> {
+                                    Optional<FileWrapper> freshUs = found.stream()
+                                            .filter(f -> f.getName().equals(oldName))
+                                            .findFirst();
                                     if (freshUs.isEmpty())
                                         throw new IllegalStateException("Cannot rename " + oldName + ", it is no longer in its folder");
                                     return freshUs.get().renameIn(s, committer, newFilename, freshParent, ourPath, isLink, userContext);

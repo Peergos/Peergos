@@ -976,7 +976,10 @@ public class NetworkAccess {
                     + " with " + metadata.toCbor().links().size() + " fragments");
             byte[] metaBlob = metadata.serialize();
             CommittedWriterData version = current.get(writer);
-            return dhtClient.put(owner, writer, metaBlob, hasher, tid)
+            return (metadata.committedHash().isPresent() ?
+                    Futures.of(true) :
+                    prefetchChampPaths(owner, writer.publicKeyHash, version, Collections.singletonList(mapKey)))
+                    .thenCompose(x -> dhtClient.put(owner, writer, metaBlob, hasher, tid))
                     .thenCompose(blobHash -> tree.put(version.props.get(), owner, writer, mapKey,
                             metadata.committedHash(), blobHash, tid)
                             .thenCompose(wd -> committer.commit(owner, writer, wd, version, tid)
@@ -1020,7 +1023,11 @@ public class NetworkAccess {
         if (! current.versions.containsKey(writer.publicKeyHash))
             throw new IllegalStateException("Trying to commit to incorrect writer!");
         CommittedWriterData version = current.get(writer);
-        CompletableFuture<WriterData> res = Futures.of(version.props.get());
+        CompletableFuture<WriterData> res = prefetchChampPaths(owner, writer.publicKeyHash, version, chunks.stream()
+                .filter(c -> ! c.right.committedHash().isPresent())
+                .map(c -> c.left)
+                .collect(Collectors.toList()))
+                .thenApply(x -> version.props.get());
         for (Pair<byte[], CryptreeNode> chunk : chunks)
             res = res.thenCompose(wd -> dhtClient.put(owner, writer, chunk.right.serialize(), hasher, tid)
                     .thenCompose(blobHash -> (chunk.right.committedHash().isPresent() ?
@@ -1034,6 +1041,68 @@ public class NetworkAccess {
                             Futures.of(wd)));
         return res.thenCompose(wd -> committer.commit(owner, writer, wd, version, tid))
                 .thenApply(committed -> current.withVersion(writer.publicKeyHash, committed.get(writer)));
+    }
+
+    /** Fetch in one call the champ nodes on the paths to those keys whose nodes aren't held locally, rather than a
+     *  level at a time while writing to them. */
+    private CompletableFuture<Boolean> prefetchChampPaths(PublicKeyHash owner,
+                                                          PublicKeyHash writer,
+                                                          CommittedWriterData version,
+                                                          List<byte[]> mapKeys) {
+        if (mapKeys.isEmpty() || version.props.isEmpty() || version.props.get().tree.isEmpty())
+            return Futures.of(true);
+        Cid root = (Cid) version.props.get().tree.get();
+        BlockCache local = new BlockCache() {
+            @Override
+            public CompletableFuture<Boolean> put(Cid hash, byte[] data) {
+                return Futures.of(true);
+            }
+
+            @Override
+            public CompletableFuture<Optional<byte[]>> get(Cid hash) {
+                return Futures.of(dhtClient.getLocal(hash));
+            }
+
+            @Override
+            public boolean hasBlock(Cid hash) {
+                return dhtClient.getLocal(hash).isPresent();
+            }
+
+            @Override
+            public CompletableFuture<Boolean> clear() {
+                throw new IllegalStateException("Unimplemented!");
+            }
+
+            @Override
+            public long getMaxSize() {
+                return 0;
+            }
+
+            @Override
+            public void setMaxSize(long maxSizeBytes) {}
+        };
+        ContentAddressedStorage localOnly = new LocalOnlyStorage(local,
+                () -> Futures.errored(new IllegalStateException("Block not held locally")), hasher);
+        return Futures.combineAllInOrder(mapKeys.stream()
+                        .map(key -> Futures.asyncExceptionally(
+                                () -> ChampWrapper.create(owner, root, Optional.empty(), x -> Futures.of(x.data), localOnly, hasher,
+                                                c -> (CborObject.CborMerkleLink) c)
+                                        .thenCompose(t -> t.get(key))
+                                        .thenApply(x -> Optional.<byte[]>empty()),
+                                t -> Futures.of(Optional.of(key))))
+                        .collect(Collectors.toList()))
+                .thenCompose(missing -> {
+                    List<ChunkMirrorCap> caps = missing.stream()
+                            .filter(Optional::isPresent)
+                            .map(key -> new ChunkMirrorCap(key.get(), Optional.empty()))
+                            .collect(Collectors.toList());
+                    if (caps.isEmpty())
+                        return Futures.of(true);
+                    return getLastCommittedRoot(writer, version)
+                            .thenCompose(committed -> dhtClient.getChampLookup(owner, root, caps, committed))
+                            .thenApply(x -> true);
+                })
+                .exceptionally(t -> true);
     }
 
     private CompletableFuture<MaybeMultihash> getIfTreePresent(WriterData wd, PublicKeyHash owner, PublicKeyHash writer, byte[] mapKey) {
