@@ -281,6 +281,26 @@ public class FriendLinkTests {
     }
 
     @Test
+    public void anOfferThatDidntArriveIsMadeAgain() {
+        UserContext alice = signUp("fra");
+        UserContext bob = signUp("frb");
+        PeergosNetworkUtils.friendBetweenGroups(Arrays.asList(alice), Arrays.asList(bob));
+        NetworkAccess refusing = Builder.buildLocalJavaNetworkAccess(port).join().withSocial(social ->
+                (SocialNetwork) java.lang.reflect.Proxy.newProxyInstance(SocialNetwork.class.getClassLoader(),
+                        new Class<?>[]{SocialNetwork.class}, (proxy, method, args) -> method.getName().equals("sendFollowRequest") ?
+                                Futures.errored(new IllegalStateException("Request too large")) :
+                                method.invoke(social, args)));
+        UserContext offline = UserContext.signIn(alice.username, "password", UserTests::noMfa, refusing, crypto).join();
+        Assert.assertEquals(Integer.valueOf(0), offline.offerBackChannels().join());
+
+        UserContext nextLogin = login(alice);
+        Assert.assertEquals("made again", Integer.valueOf(1), nextLogin.offerBackChannels().join());
+        Assert.assertEquals("and not after it arrived", Integer.valueOf(0), nextLogin.offerBackChannels().join());
+        bob.processFollowRequests().join();
+        Assert.assertTrue(bob.getFriendLinkStore().join().backChannel(alice.signer.publicKeyHash).isPresent());
+    }
+
+    @Test
     public void anIntroductionTravelsWithAReshareAndLabelsTheRequest() {
         UserContext alice = signUp("fia");
         UserContext bob = signUp("fib");

@@ -4835,13 +4835,18 @@ public class UserContext {
                         .thenCompose(intro -> req.sign(new FollowRequest.Linked(channel.identity, channel.linkId,
                                 signer.publicKeyHash, ours.boxer.publicBoxingKey, ours.linkId, username, intro), signer.secret)))
                 .thenCompose(signed -> BlindFollowRequest.build(channel.boxer, signed, channel.linkId, crypto))
-                .thenCompose(blind -> network.social.sendFollowRequest(channel.identity, blind.serialize()));
+                .thenCompose(blind -> network.social.sendFollowRequest(channel.identity, blind.serialize()))
+                .thenCompose(sent -> ! sent || rejection ? Futures.of(sent) : getFriendLinkStore()
+                        .thenCompose(store -> store.offered.contains(channel.identity) ?
+                                Futures.of(store) :
+                                changeFriendLinkStore(s -> s.withOffered(channel.identity)))
+                        .thenApply(x -> true));
     }
 
     /** Gives each contact we have never sent anything signed a reply link of ours, and our introduction unless they
      *  are turned off, over their back-channel if they gave us one, or else their legacy receiver, so everything after
-     *  goes over friend links. A contact on a server
-     *  that predates friend links can't take an offer, and is offered again next time. Until the PKI is retired.
+     *  goes over friend links. One that doesn't arrive, as to a server that predates friend links, is made again next
+     *  time. Until the PKI is retired.
      *
      * @return how many contacts were offered one
      */
@@ -4855,7 +4860,8 @@ public class UserContext {
                     contacts.remove(username);
                     return Futures.reduceAll(contacts, 0,
                             (n, name) -> network.coreNode.getPublicKeyHash(name)
-                                    .thenCompose(id -> id.isEmpty() || (store.replyLinkFor(id.get()).isPresent() &&
+                                    .thenCompose(id -> id.isEmpty() || (store.offered.contains(id.get()) &&
+                                            store.replyLinkFor(id.get()).isPresent() &&
                                             (store.introductionsOff || store.introductionFor(id.get()).isPresent())) ?
                                             Futures.of(n) :
                                             channelTo(name)

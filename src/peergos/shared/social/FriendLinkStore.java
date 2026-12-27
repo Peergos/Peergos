@@ -174,15 +174,32 @@ public class FriendLinkStore implements Cborable {
     // contacts' introductions, to pass on with anything of theirs we share
     public final Map<PublicKeyHash, FriendLink> introductions;
     public final boolean introductionsOff;
+    /** Contacts a signed message of ours, carrying our reply link, reached: an offer that failed is made again. */
+    public final Set<PublicKeyHash> offered;
 
     public FriendLinkStore(Map<ByteArrayWrapper, Entry> links,
                            Map<PublicKeyHash, BackChannel> backChannels,
                            Map<PublicKeyHash, FriendLink> introductions,
                            boolean introductionsOff) {
+        this(links, backChannels, introductions, introductionsOff, Collections.emptySet());
+    }
+
+    public FriendLinkStore(Map<ByteArrayWrapper, Entry> links,
+                           Map<PublicKeyHash, BackChannel> backChannels,
+                           Map<PublicKeyHash, FriendLink> introductions,
+                           boolean introductionsOff,
+                           Set<PublicKeyHash> offered) {
         this.links = Collections.unmodifiableMap(links);
         this.backChannels = Collections.unmodifiableMap(backChannels);
         this.introductions = Collections.unmodifiableMap(introductions);
         this.introductionsOff = introductionsOff;
+        this.offered = Collections.unmodifiableSet(offered);
+    }
+
+    public FriendLinkStore withOffered(PublicKeyHash contact) {
+        Set<PublicKeyHash> updated = new HashSet<>(offered);
+        updated.add(contact);
+        return new FriendLinkStore(links, backChannels, introductions, introductionsOff, updated);
     }
 
     public static FriendLinkStore empty() {
@@ -192,11 +209,11 @@ public class FriendLinkStore implements Cborable {
     public FriendLinkStore withIntroductionFrom(PublicKeyHash contact, FriendLink introduction) {
         Map<PublicKeyHash, FriendLink> updated = new HashMap<>(introductions);
         updated.put(contact, introduction);
-        return new FriendLinkStore(links, backChannels, updated, introductionsOff);
+        return new FriendLinkStore(links, backChannels, updated, introductionsOff, offered);
     }
 
     public FriendLinkStore withIntroductionsOff(boolean off) {
-        return new FriendLinkStore(links, backChannels, introductions, off);
+        return new FriendLinkStore(links, backChannels, introductions, off, offered);
     }
 
     /** The introduction we gave a contact to pass on. */
@@ -213,7 +230,7 @@ public class FriendLinkStore implements Cborable {
     public FriendLinkStore withBackChannel(PublicKeyHash contact, BackChannel channel) {
         Map<PublicKeyHash, BackChannel> updated = new HashMap<>(backChannels);
         updated.put(contact, channel);
-        return new FriendLinkStore(links, updated, introductions, introductionsOff);
+        return new FriendLinkStore(links, updated, introductions, introductionsOff, offered);
     }
 
     /** Our reply link for a contact, which their requests and replies arrive on. */
@@ -231,19 +248,19 @@ public class FriendLinkStore implements Cborable {
     public FriendLinkStore withBoxers(Map<ByteArrayWrapper, BoxingKeyPair> replacements) {
         Map<ByteArrayWrapper, Entry> updated = new HashMap<>(links);
         replacements.forEach((id, boxer) -> updated.computeIfPresent(id, (k, e) -> e.withBoxer(boxer)));
-        return new FriendLinkStore(updated, backChannels, introductions, introductionsOff);
+        return new FriendLinkStore(updated, backChannels, introductions, introductionsOff, offered);
     }
 
     public FriendLinkStore with(Entry e) {
         Map<ByteArrayWrapper, Entry> updated = new HashMap<>(links);
         updated.put(new ByteArrayWrapper(e.linkId), e);
-        return new FriendLinkStore(updated, backChannels, introductions, introductionsOff);
+        return new FriendLinkStore(updated, backChannels, introductions, introductionsOff, offered);
     }
 
     public FriendLinkStore without(byte[] linkId) {
         Map<ByteArrayWrapper, Entry> updated = new HashMap<>(links);
         updated.remove(new ByteArrayWrapper(linkId));
-        return new FriendLinkStore(updated, backChannels, introductions, introductionsOff);
+        return new FriendLinkStore(updated, backChannels, introductions, introductionsOff, offered);
     }
 
     public List<Entry> ofKind(Kind kind) {
@@ -269,6 +286,10 @@ public class FriendLinkStore implements Cborable {
                 .collect(Collectors.toList())));
         if (introductionsOff)
             m.put("o", new CborObject.CborBoolean(true));
+        if (! offered.isEmpty())
+            m.put("f", new CborObject.CborList(offered.stream()
+                    .sorted(Comparator.comparing(PublicKeyHash::toString))
+                    .collect(Collectors.toList())));
         return CborObject.CborMap.build(m);
     }
 
@@ -284,6 +305,9 @@ public class FriendLinkStore implements Cborable {
         if (m.containsKey("i"))
             for (CborObject.CborList pair : m.getList("i", c -> (CborObject.CborList) c))
                 introductions.put(PublicKeyHash.fromCbor(pair.value.get(0)), FriendLink.fromCbor(pair.value.get(1)));
-        return new FriendLinkStore(links, backChannels, introductions, m.getBoolean("o", false));
+        Set<PublicKeyHash> offered = m.containsKey("f") ?
+                new HashSet<>(m.getList("f", PublicKeyHash::fromCbor)) :
+                new HashSet<>();
+        return new FriendLinkStore(links, backChannels, introductions, m.getBoolean("o", false), offered);
     }
 }

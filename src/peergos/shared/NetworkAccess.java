@@ -151,6 +151,11 @@ public class NetworkAccess {
                 new NamedLogin.Messages(serverMessager, named), identityRouting, hasher, usernames, cache, isJavascript);
     }
 
+    public NetworkAccess withSocial(Function<SocialNetwork, SocialNetwork> wrapper) {
+        return new NetworkAccess(coreNode, account, wrapper.apply(social), dhtClient, batCave, batCache, mutable, tree, synchronizer,
+                instanceAdmin, spaceUsage, serverMessager, identityRouting, hasher, usernames, cache, isJavascript);
+    }
+
     public NetworkAccess withCorenode(CoreNode newCore) {
         return new NetworkAccess(newCore, account, social, dhtClient, batCave, batCache, mutable, tree, synchronizer, instanceAdmin,
                 spaceUsage, serverMessager, identityRouting, hasher, usernames, cache, isJavascript);
