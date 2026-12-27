@@ -6579,10 +6579,8 @@ public class UserContext {
                                                                      PublicKeyHash owner,
                                                                      PublicKeyHash writer) {
         return mutable.getPointer(owner, writer)
-                .thenCompose(casOpt -> ipfs.getSigningKey(owner, writer)
-                        .thenCompose(signer -> casOpt.map(raw -> signer.get().unsignMessage(raw, SigningDomain.POINTER)
-                                        .thenApply(unsigned -> PointerUpdate.fromCbor(CborObject.fromByteArray(unsigned))))
-                                .orElse(Futures.of(PointerUpdate.empty()))));
+                .thenCompose(casOpt -> casOpt.map(raw -> MutablePointers.parsePointerTarget(raw, owner, writer, ipfs))
+                        .orElse(Futures.of(PointerUpdate.empty())));
     }
 
     private static CompletableFuture<Pair<PointerUpdate, CborObject>> getWriterDataCbor(ContentAddressedStorage ipfs,
@@ -7606,9 +7604,9 @@ public class UserContext {
 
     private static CompletableFuture<UserStaticData.EntryPoints> restoreEntryPoints(List<RecoveryCopy> copies, BoxingKeyPair recovery) {
         List<CompletableFuture<Optional<UserStaticData.EntryPoints>>> decrypted = copies.stream()
-                .map(c -> c.decrypt(recovery)
-                        .thenApply(Optional::of)
-                        .exceptionally(t -> Optional.empty()))
+                // a copy for another recovery key, or a thief's, fails before any future exists
+                .map(c -> Futures.asyncExceptionally(() -> c.decrypt(recovery).thenApply(Optional::of),
+                        t -> Futures.of(Optional.<UserStaticData.EntryPoints>empty())))
                 .collect(Collectors.toList());
         return Futures.combineAllInOrder(decrypted).thenApply(all -> {
             List<UserStaticData.EntryPoints> valid = all.stream()

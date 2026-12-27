@@ -81,11 +81,23 @@ public class HostedIdentityRouting implements IdentityRouting {
     /** Before the log is synced, an identity it lacks may have rotated elsewhere, so only one hosted here, which
      *  rotates only through this server, is taken as never rotated. */
     public IdentityKeys keys(RoutingLookup lookup) {
-        return identity -> {
-            Optional<IdentityLog> log = lookup.identity(identity);
-            if (log.isEmpty() && ! lookup.isSynced() && ! hostedHere(identity))
-                return Futures.errored(new IllegalStateException(RoutingNode.NOT_SYNCED));
-            return Futures.of(log.flatMap(l -> IdentityKeys.rotated(identity, l)));
+        return new IdentityKeys() {
+            @Override
+            public CompletableFuture<Optional<PublicSigningKey>> rotated(PublicKeyHash identity) {
+                return chain(identity).thenApply(keys -> keys.isEmpty() ? Optional.empty() : Optional.of(keys.get(keys.size() - 1)));
+            }
+
+            @Override
+            public CompletableFuture<List<PublicSigningKey>> chain(PublicKeyHash identity) {
+                Optional<IdentityLog> log = lookup.identity(identity);
+                if (log.isEmpty() && ! lookup.isSynced() && ! hostedHere(identity))
+                    return Futures.errored(new IllegalStateException(RoutingNode.NOT_SYNCED));
+                try {
+                    return Futures.of(log.map(l -> IdentityKeys.chain(identity, l)).orElse(Collections.emptyList()));
+                } catch (Exception e) {
+                    return Futures.errored(e);
+                }
+            }
         };
     }
 

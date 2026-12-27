@@ -753,10 +753,7 @@ public class GarbageCollector {
                                                      PublicKeyHash writerHash,
                                                      byte[] signedRawCas,
                                                      DeletableContentAddressedStorage storage) {
-        PublicSigningKey writer = getWithBackoff(() -> storage.getSigningKey(owner, writerHash).join().get());
-        byte[] bothHashes = writer.unsignMessage(signedRawCas, SigningDomain.POINTER).join();
-        PointerUpdate cas = PointerUpdate.fromCbor(CborObject.fromByteArray(bothHashes));
-        return cas.updated;
+        return getWithBackoff(() -> MutablePointers.parsePointerTarget(signedRawCas, owner, writerHash, storage).join()).updated;
     }
 
     private static boolean markReachable(PublicKeyHash owner,

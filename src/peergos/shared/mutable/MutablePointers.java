@@ -74,32 +74,46 @@ public interface MutablePointers {
                                                                PublicKeyHash writerKeyHash,
                                                                ContentAddressedStorage ipfs) {
         return ipfs.getSigningKey(owner, writerKeyHash)
-                .thenCompose(writerOpt -> priorKey(owner, writerKeyHash, ipfs)
+                .thenCompose(writerOpt -> priorKeys(owner, writerKeyHash, ipfs)
                         .thenCompose(prior -> writerOpt.map(writerKey -> unsignStored(pointerCas, writerKey, prior)
                                         .thenApply(signed -> PointerUpdate.fromCbor(CborObject.fromByteArray(signed))))
                                 .orElse(Futures.of(PointerUpdate.empty()))));
     }
 
-    /** For an identity's own pointer, the key in its hash, which signed what was stored before it rotated. */
-    static CompletableFuture<Optional<PublicSigningKey>> priorKey(PublicKeyHash owner, PublicKeyHash writer, ContentAddressedStorage ipfs) {
-        return owner.equals(writer) ? ipfs.getInlineSigningKey(owner, writer) : Futures.of(Optional.empty());
+    /** For an identity's own pointer, every key it had before its current one, newest first, the key in its hash
+     *  last: one of them signed what was stored before its latest rotation.
+     */
+    static CompletableFuture<List<PublicSigningKey>> priorKeys(PublicKeyHash owner, PublicKeyHash writer, ContentAddressedStorage ipfs) {
+        if (! owner.equals(writer))
+            return Futures.of(Collections.emptyList());
+        return ipfs.identityKeys().chain(owner).thenCompose(chain -> ipfs.getInlineSigningKey(owner, writer).thenApply(inline -> {
+            List<PublicSigningKey> res = new ArrayList<>();
+            for (int i = chain.size() - 2; i >= 0; i--)
+                res.add(chain.get(i));
+            inline.filter(k -> ! res.contains(k)).ifPresent(res::add);
+            return res;
+        }));
     }
 
     /** A stored pointer was checked when it was written, which for an identity that has rotated since was against
-     *  its key from before, so either key reads it. Only a new update must be signed by the current key.
+     *  its key of the time, so any of its keys reads it. Only a new update must be signed by the current key.
      */
-    static CompletableFuture<byte[]> unsignStored(byte[] signed, PublicSigningKey key, Optional<PublicSigningKey> prior) {
-        if (prior.isEmpty() || prior.get().equals(key))
-            return key.unsignMessage(signed, SigningDomain.POINTER);
-        return Futures.asyncExceptionally(() -> key.unsignMessage(signed, SigningDomain.POINTER), t -> prior.get().unsignMessage(signed, SigningDomain.POINTER));
+    static CompletableFuture<byte[]> unsignStored(byte[] signed, PublicSigningKey key, List<PublicSigningKey> prior) {
+        CompletableFuture<byte[]> res = key.unsignMessage(signed, SigningDomain.POINTER);
+        for (PublicSigningKey p : prior)
+            if (! p.equals(key)) {
+                CompletableFuture<byte[]> before = res;
+                res = Futures.asyncExceptionally(() -> before, t -> p.unsignMessage(signed, SigningDomain.POINTER));
+            }
+        return res;
     }
 
     static CompletableFuture<Boolean> isValidUpdate(PublicSigningKey writerKey, Optional<byte[]> current, byte[] writerSignedBtreeRootHash) {
-        return isValidUpdate(writerKey, Optional.empty(), current, writerSignedBtreeRootHash);
+        return isValidUpdate(writerKey, Collections.emptyList(), current, writerSignedBtreeRootHash);
     }
 
     static CompletableFuture<Boolean> isValidUpdate(PublicSigningKey writerKey,
-                                                    Optional<PublicSigningKey> priorKey,
+                                                    List<PublicSigningKey> priorKey,
                                                     Optional<byte[]> current,
                                                     byte[] writerSignedBtreeRootHash) {
         return writerKey.unsignMessage(writerSignedBtreeRootHash, SigningDomain.POINTER).thenCompose(bothHashes -> {
@@ -112,11 +126,11 @@ public interface MutablePointers {
                                                     Optional<byte[]> current,
                                                     MaybeMultihash claimedCurrentHash,
                                                     Optional<Long> newSequence) {
-        return isValidUpdate(writerKey, Optional.empty(), current, claimedCurrentHash, newSequence);
+        return isValidUpdate(writerKey, Collections.emptyList(), current, claimedCurrentHash, newSequence);
     }
 
     static CompletableFuture<Boolean> isValidUpdate(PublicSigningKey writerKey,
-                                                    Optional<PublicSigningKey> priorKey,
+                                                    List<PublicSigningKey> priorKey,
                                                     Optional<byte[]> current,
                                                     MaybeMultihash claimedCurrentHash,
                                                     Optional<Long> newSequence) {

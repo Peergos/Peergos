@@ -19,6 +19,13 @@ public interface IdentityKeys {
     /** The current key if this identity has rotated away from the key inside its hash. */
     CompletableFuture<Optional<PublicSigningKey>> rotated(PublicKeyHash identity);
 
+    /** Every key a rotated identity has had, oldest first and the current last; empty if it never rotated. A pointer
+     *  stored before a rotation was checked against the key of its time, so any of these reads it.
+     */
+    default CompletableFuture<List<PublicSigningKey>> chain(PublicKeyHash identity) {
+        return rotated(identity).thenApply(r -> Collections.emptyList());
+    }
+
     IdentityKeys INLINE = identity -> Futures.of(Optional.empty());
 
     /** Until the routing log is ready, on a server where it has run: nothing verifies. */
@@ -28,16 +35,21 @@ public interface IdentityKeys {
      *  still verifies its old data with the key in each hash. A frozen identity verifies nothing.
      */
     static Optional<PublicSigningKey> rotated(PublicKeyHash identity, IdentityLog log) {
+        List<PublicSigningKey> keys = chain(identity, log);
+        return keys.isEmpty() ? Optional.empty() : Optional.of(keys.get(keys.size() - 1));
+    }
+
+    static List<PublicSigningKey> chain(PublicKeyHash identity, IdentityLog log) {
         if (log.inception().isEmpty())
-            return Optional.empty();
+            return Collections.emptyList();
         List<PublicSigningKey> keys = log.records.chain.keys;
         if (! ContentAddressedStorage.hashKey(keys.get(0)).equals(identity))
-            return Optional.empty();
+            return Collections.emptyList();
         if (log.isFrozen())
             throw new Frozen(identity);
         if (keys.size() < 2)
-            return Optional.empty();
-        return log.records.chain.current();
+            return Collections.emptyList();
+        return keys;
     }
 
     class Frozen extends IllegalStateException {
@@ -48,6 +60,11 @@ public interface IdentityKeys {
 
     /** The same from an identity's records, checked here rather than trusted from whoever supplied them. */
     static CompletableFuture<Optional<PublicSigningKey>> rotated(PublicKeyHash identity, List<SignedRecord> records, Hasher hasher) {
+        return chain(identity, records, hasher)
+                .thenApply(keys -> keys.isEmpty() ? Optional.empty() : Optional.of(keys.get(keys.size() - 1)));
+    }
+
+    static CompletableFuture<List<PublicSigningKey>> chain(PublicKeyHash identity, List<SignedRecord> records, Hasher hasher) {
         Work unchecked = (subject, proof) -> Futures.of(true);
         RecordValidator validator = new RecordValidator(hasher, unchecked, unchecked);
         List<CompletableFuture<Verified<SignedRecord>>> verified = records.stream()
@@ -59,7 +76,7 @@ public interface IdentityKeys {
             IdentityLog log = IdentityLog.empty(identity);
             for (Verified<SignedRecord> v : vs)
                 log = log.add(v).log;
-            return rotated(identity, log);
+            return chain(identity, log);
         });
     }
 
@@ -75,7 +92,7 @@ public interface IdentityKeys {
         private final IdentityRouting routing;
         private final Hasher hasher;
         private final LongSupplier clock;
-        private final Map<PublicKeyHash, Pair<Long, Optional<PublicSigningKey>>> cache = new LRUCache<>(1_000);
+        private final Map<PublicKeyHash, Pair<Long, List<PublicSigningKey>>> cache = new LRUCache<>(1_000);
         private final Map<PublicKeyHash, Pair<Long, Throwable>> failures = new LRUCache<>(1_000);
 
         public Verifying(IdentityRouting routing, Hasher hasher) {
@@ -90,7 +107,12 @@ public interface IdentityKeys {
 
         @Override
         public CompletableFuture<Optional<PublicSigningKey>> rotated(PublicKeyHash identity) {
-            Pair<Long, Optional<PublicSigningKey>> cached;
+            return chain(identity).thenApply(keys -> keys.isEmpty() ? Optional.empty() : Optional.of(keys.get(keys.size() - 1)));
+        }
+
+        @Override
+        public CompletableFuture<List<PublicSigningKey>> chain(PublicKeyHash identity) {
+            Pair<Long, List<PublicSigningKey>> cached;
             Pair<Long, Throwable> failed;
             synchronized (cache) {
                 cached = cache.get(identity);
@@ -103,7 +125,7 @@ public interface IdentityKeys {
                 return cached != null ? Futures.of(cached.right) : Futures.errored(failed.right);
             // a home server without the routing log answers with no records, so the key in the hash is used
             return routing.rotations(identity)
-                    .thenCompose(records -> IdentityKeys.rotated(identity, records, hasher))
+                    .thenCompose(records -> IdentityKeys.chain(identity, records, hasher))
                     .thenApply(res -> {
                         synchronized (cache) {
                             cache.put(identity, new Pair<>(now, res));
@@ -143,6 +165,11 @@ public interface IdentityKeys {
         @Override
         public CompletableFuture<Optional<PublicSigningKey>> rotated(PublicKeyHash identity) {
             return target.rotated(identity);
+        }
+
+        @Override
+        public CompletableFuture<List<PublicSigningKey>> chain(PublicKeyHash identity) {
+            return target.chain(identity);
         }
     }
 }

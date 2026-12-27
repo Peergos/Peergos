@@ -390,7 +390,8 @@ public class BulkCommitStorage extends DelegatingStorage {
                             Optional.of(new PointerCasException(MaybeMultihash.empty(), Optional.empty(), claimed.original)) :
                             Optional.empty());
                 return writerKey(owner, writer)
-                        .thenCompose(key -> key.unsignMessage(current.get(), SigningDomain.POINTER))
+                        .thenCompose(key -> MutablePointers.priorKeys(owner, writer, target)
+                                .thenCompose(prior -> MutablePointers.unsignStored(current.get(), key, prior)))
                         .thenApply(msg -> PointerUpdate.fromCbor(CborObject.fromByteArray(msg)))
                         .thenApply(now -> now.updated.equals(claimed.original) ?
                                 Optional.empty() :

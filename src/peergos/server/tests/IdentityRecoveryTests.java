@@ -172,6 +172,44 @@ public class IdentityRecoveryTests {
     }
 
     @Test
+    public void aRecoveryKeyRecoversAgainPastACopyThatDoesntOpenAndAfterAWrite() throws Exception {
+        String username = "twice" + (System.currentTimeMillis() % 100_000);
+        String keyA = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
+        String keyB = "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist";
+        String keyC = "cabin-cable-cactus-cage-cake-call-calm-camera-camp-canal-cancel-candy";
+        UserContext user = UserContext.signUp(username, "first-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        byte[] data = "before".getBytes();
+        user.getUserRoot().join().uploadOrReplaceFile("a.txt", AsyncReader.build(data), data.length,
+                user.network, crypto, () -> false, l -> {}).join();
+        Assert.assertTrue(user.commitRecoveryKey(keyA).join());
+        PublicKeyHash owner = user.signer.publicKeyHash;
+
+        // a thief with the password adds a copy the owner's recovery keypair can't open
+        RecoveryCopy junk = RecoveryCopy.build(new UserStaticData.EntryPoints(1, List.of(), Optional.empty(),
+                        Optional.of(BoxingKeyPair.randomHybrid(crypto).join())),
+                BoxingKeyPair.randomHybrid(crypto).join().publicBoxingKey, crypto).join();
+        Assert.assertTrue(user.network.identityRouting.addRecoveryCopy(owner,
+                user.signer.secret.signMessage(junk.serialize(), SigningDomain.RECOVERY_COPY).join()).join());
+
+        UserContext first = UserContext.recoverAccount(username, keyA, "second-password", keyB, false,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+        byte[] more = "between".getBytes();
+        first.getUserRoot().join().uploadOrReplaceFile("b.txt", AsyncReader.build(more), more.length,
+                first.network, crypto, () -> false, l -> {}).join();
+
+        // the copies made for key A stay on the server and don't open with key B's keypair
+        UserContext second = UserContext.recoverAccount(username, keyB, "third-password", keyC, false,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+        Assert.assertEquals(owner, second.signer.publicKeyHash);
+        UserTests.checkFileContents(data, second.getByPath(PathUtil.get(username, "a.txt")).join().get(), second);
+        UserTests.checkFileContents(more, second.getByPath(PathUtil.get(username, "b.txt")).join().get(), second);
+
+        UserContext again = UserContext.signIn(username, "third-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        UserTests.checkFileContents(more, again.getByPath(PathUtil.get(username, "b.txt")).join().get(), again);
+    }
+
+    @Test
     public void aFullRecoveryKeepsOnlyThePeergosAccountsPkiKeyOfItsNamedKeys() {
         PublicKeyHash pki = ContentAddressedStorage.hashKey(SigningKeyPair.random(crypto.random, crypto.signer).publicSigningKey);
         Assert.assertTrue(UserContext.keepsNamedKey("peergos", "pki", pki, Set.of()));
