@@ -3998,7 +3998,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
 
                             boolean normalFile = ! chunk.isDirectory() && streamSecret.isPresent() && props.hasSupportedChunkSize();
                             if (normalFile)
-                                return deleteFileChunks(props.streamSecret.get(), props.chunkCount(), currentCap, ourSigner, tid, hasher, network, current, committer)
+                                return deleteFileChunks(props.streamSecret.get(), props.chunkCount(), currentCap, chunk.committedHash(), ourSigner, tid, hasher, network, current, committer)
                                         .thenCompose(s -> removeSigningKeys ?
                                                 removeSigningKey(ourSigner, signer, currentCap.owner, network, s, committer) :
                                                 Futures.of(s));
@@ -4118,8 +4118,25 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                                 NetworkAccess network,
                                                                 Snapshot current,
                                                                 Committer c) {
+        return deleteFileChunks(streamSecret, nChunks, startCap, MaybeMultihash.empty(), ourSigner, tid, hasher, network, current, c);
+    }
+
+    /** @param startValue the champ value of the first chunk, if known, which saves looking it up */
+    public static CompletableFuture<Snapshot> deleteFileChunks(byte[] streamSecret,
+                                                                int nChunks,
+                                                                WritableAbsoluteCapability startCap,
+                                                                MaybeMultihash startValue,
+                                                                SigningPrivateKeyAndPublicHash ourSigner,
+                                                                TransactionId tid,
+                                                                Hasher hasher,
+                                                                NetworkAccess network,
+                                                                Snapshot current,
+                                                                Committer c) {
+        Map<ByteArrayWrapper, MaybeMultihash> known = startValue.isPresent() ?
+                Collections.singletonMap(new ByteArrayWrapper(startCap.getMapKey()), startValue) :
+                Collections.emptyMap();
         return getAllChunkLocations(startCap.getMapKey(), startCap.bat, streamSecret, nChunks, hasher)
-                .thenCompose(labels -> network.deleteAllChunksIfPresent(current, c, startCap.owner, ourSigner, labels, tid));
+                .thenCompose(labels -> network.deleteAllChunksIfPresent(current, c, startCap.owner, ourSigner, labels, known, tid));
     }
 
     private static CompletableFuture<Snapshot> copyChunks(List<Pair<byte[], Optional<Bat>>> labels,

@@ -171,14 +171,13 @@ public class BufferedStorage extends DelegatingStorage {
 
             @Override
             public CompletableFuture<Optional<byte[]>> get(Cid hash) {
-                return Futures.of(Optional.ofNullable(buffered(hash))
-                        .map(b -> b.block)
+                return Futures.of(getLocal(hash)
                         .or(() -> Optional.ofNullable(localCache.get(hash))));
             }
 
             @Override
             public boolean hasBlock(Cid hash) {
-                return buffered(hash) != null || localCache.containsKey(hash);
+                return getLocal(hash).isPresent() || localCache.containsKey(hash);
             }
 
             @Override
@@ -229,14 +228,13 @@ public class BufferedStorage extends DelegatingStorage {
 
             @Override
             public CompletableFuture<Optional<byte[]>> get(Cid hash) {
-                return Futures.of(Optional.ofNullable(buffered(hash))
-                        .map(b -> b.block)
+                return Futures.of(getLocal(hash)
                         .or(() -> Optional.ofNullable(localCache.get(hash))));
             }
 
             @Override
             public boolean hasBlock(Cid hash) {
-                return buffered(hash) != null || localCache.containsKey(hash);
+                return getLocal(hash).isPresent() || localCache.containsKey(hash);
             }
 
             @Override
