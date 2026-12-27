@@ -37,7 +37,7 @@ public class IdentityKeysTests {
         IdentityRouting routing() {
             return (IdentityRouting) java.lang.reflect.Proxy.newProxyInstance(IdentityRouting.class.getClassLoader(), new Class[]{IdentityRouting.class},
                     (proxy, method, args) -> {
-                        if (method.getName().equals("records")) {
+                        if (method.getName().equals("records") || method.getName().equals("rotations")) {
                             asked.incrementAndGet();
                             return records.<CompletableFuture<List<SignedRecord>>>map(Futures::of)
                                     .orElseGet(() -> Futures.errored(new IllegalStateException("Too many requests")));
