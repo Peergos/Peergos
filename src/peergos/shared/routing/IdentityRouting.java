@@ -331,7 +331,7 @@ public interface IdentityRouting {
                     .exceptionally(t -> {
                         if (notFound(t))
                             return false;
-                        throw t instanceof CompletionException ? (CompletionException) t : new CompletionException(t);
+                        throw t instanceof RuntimeException ? (RuntimeException) t : new RuntimeException(t);
                     });
         }
 
