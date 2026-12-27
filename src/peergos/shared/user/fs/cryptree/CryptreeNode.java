@@ -1103,7 +1103,8 @@ public class CryptreeNode implements Cborable {
                                             committer);
                                 })).thenCompose(nextChunk -> {
                             if (isDirectory()) {
-                                Set<NamedAbsoluteCapability> empty = Collections.emptySet();
+                                // each new link with the old link's location, as a tree keeps a child under its link's name
+                                Set<Pair<ByteArrayWrapper, NamedAbsoluteCapability>> empty = Collections.emptySet();
                                 return listings.get(this, us.cap)
                                         .thenCompose(children -> Futures.reduceAll(children,
                                                 new Pair<>(nextChunk.left, empty),
@@ -1136,11 +1137,12 @@ public class CryptreeNode implements Cborable {
                                                                     committer)
                                                                     .thenApply(updatedChild -> new Pair<>(updatedChild.left,
                                                                             Stream.concat(p.right.stream(),
-                                                                                    Stream.of(new NamedAbsoluteCapability(c.getProperties().name,
+                                                                                    Stream.of(new Pair<>(new ByteArrayWrapper(c.capability.getMapKey()),
+                                                                                            new NamedAbsoluteCapability(c.getProperties().name,
                                                                                             updatedChild.right,
                                                                                             Optional.of(c.getProperties().isDirectory),
                                                                                             Optional.of(c.getProperties().mimeType),
-                                                                                            Optional.of(c.getProperties().created))))
+                                                                                            Optional.of(c.getProperties().created)))))
                                                                                     .collect(Collectors.toSet()))));
                                                 },
                                                 (x, y) -> new Pair<>(x.left.merge(y.left),
@@ -1153,15 +1155,17 @@ public class CryptreeNode implements Cborable {
                                                     Optional.of(newUs.signer);
                                             RelativeCapability nextChunkRel = RelativeCapability.buildSubsequentChunk(
                                                     nextChunk.right.getMapKey(), nextChunk.right.bat, newUs.cap.rBaseKey);
-                                            List<NamedRelativeCapability> relativeChildLinks = newChildCaps.right.stream()
-                                                    .map(n -> new NamedRelativeCapability(n.name, newUs.cap.relativise(n.cap), n.isDir, n.mimetype, n.created))
-                                                    .collect(Collectors.toList());
+                                            Map<ByteArrayWrapper, NamedRelativeCapability> byOldLocation = new HashMap<>();
+                                            for (Pair<ByteArrayWrapper, NamedAbsoluteCapability> p : newChildCaps.right) {
+                                                NamedAbsoluteCapability n = p.right;
+                                                byOldLocation.put(p.left, new NamedRelativeCapability(n.name, newUs.cap.relativise(n.cap), n.isDir, n.mimetype, n.created));
+                                            }
                                             CompletableFuture<ChildrenLinks> newLinks = tree.isEmpty() ?
-                                                    Futures.of(new ChildrenLinks(relativeChildLinks)) :
+                                                    Futures.of(new ChildrenLinks(new ArrayList<>(byOldLocation.values()))) :
                                                     getLinkedData(us.cap.owner, us.cap.rBaseKey, ChildrenLinks::fromCbor, crypto.hasher, network, x -> {})
                                                             .thenApply(old -> new ChildrenLinks(old.tree
                                                                     .orElseThrow(() -> new IllegalStateException("Directory tree node has no tree node"))
-                                                                    .withEntries(relativeChildLinks)));
+                                                                    .withEntries(byOldLocation)));
                                             Optional<byte[]> treeSecret = tree.filter(t -> isFirstChunk).map(t -> t.left);
                                             return newLinks.thenCompose(links -> createDir(MaybeMultihash.empty(), newUs.cap.rBaseKey,
                                                     newUs.cap.wBaseKey.get(), signer, props, newParentCap, newParentKey,

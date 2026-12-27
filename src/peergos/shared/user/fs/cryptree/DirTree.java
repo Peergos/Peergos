@@ -79,15 +79,14 @@ public class DirTree {
                     Collections.emptyList(), allocated, Collections.emptyList());
         }
 
-        /** This node with each entry replaced by the one of the same name in replacements, and dropped if there is
-         *  none, as for a link to a child that no longer exists. */
-        public NodeData withEntries(Collection<NamedRelativeCapability> replacements) {
-            Map<String, NamedRelativeCapability> byName = new HashMap<>();
-            for (NamedRelativeCapability r : replacements)
-                byName.put(r.name.name, r);
+        /** This node with each entry replaced by the one for its link's old location, under the entry's own name, which
+         *  orders it, and dropped if there is none, as for a link to a child that no longer exists. */
+        public NodeData withEntries(Map<ByteArrayWrapper, NamedRelativeCapability> byOldLocation) {
             List<NamedRelativeCapability> updated = entries.stream()
-                    .map(e -> byName.get(e.name.name))
-                    .filter(Objects::nonNull)
+                    .map(e -> Optional.ofNullable(byOldLocation.get(new ByteArrayWrapper(e.cap.getMapKey())))
+                            .map(r -> new NamedRelativeCapability(e.name, r.cap, r.isDir, r.mimetype, r.created)))
+                    .filter(Optional::isPresent)
+                    .map(Optional::get)
                     .collect(Collectors.toList());
             return new NodeData(isLeaf, updated, keys, children, allocated, free);
         }
@@ -699,26 +698,51 @@ public class DirTree {
                 .thenCompose(p -> commit(p.right, base, committer, us, signer, random, hasher));
     }
 
-    /** Point each child at its new capability, keeping its name. */
+    /** Point each child at its new capability, keeping its link's name. A child is found by its link's name, or by its
+     *  location if the link's name differs from the child's own. */
     public CompletableFuture<Snapshot> update(Snapshot base,
                                               Committer committer,
                                               Collection<Pair<AbsoluteCapability, NamedAbsoluteCapability>> changes,
                                               WritableAbsoluteCapability us,
                                               SigningPrivateKeyAndPublicHash signer,
                                               SafeRandom random,
-                                               Hasher hasher) {
+                                              Hasher hasher) {
         List<String> names = changes.stream().map(c -> c.right.name.name).collect(Collectors.toList());
         return prefetch(names)
-                .thenCompose(x -> run(t -> {
-                    for (Pair<AbsoluteCapability, NamedAbsoluteCapability> change : changes) {
-                        String name = change.right.name.name;
-                        NamedRelativeCapability existing = t.get(name);
-                        if (existing == null || ! isAt(existing, change.left))
-                            throw new IllegalStateException("Child link not present!");
-                        t.put(name, relative(us, change.right));
-                    }
-                    return true;
-                }))
+                .thenCompose(x -> run(t -> changes.stream()
+                        .filter(c -> {
+                            NamedRelativeCapability existing = t.get(c.right.name.name);
+                            return existing == null || ! isAt(existing, c.left);
+                        }).map(c -> c.left.getLocation())
+                        .collect(Collectors.toSet())))
+                .thenCompose(p -> p.left.isEmpty() ?
+                        Futures.of(Collections.<Location, String>emptyMap()) :
+                        getAll().thenApply(all -> {
+                            Map<Location, String> byLocation = new HashMap<>();
+                            for (NamedRelativeCapability e : all) {
+                                Location l = e.cap.toAbsolute(cap).getLocation();
+                                if (p.left.contains(l))
+                                    byLocation.put(l, e.name.name);
+                            }
+                            return byLocation;
+                        }))
+                .thenCompose(renamed -> {
+                    List<String> actual = changes.stream()
+                            .map(c -> renamed.getOrDefault(c.left.getLocation(), c.right.name.name))
+                            .collect(Collectors.toList());
+                    return prefetch(actual)
+                            .thenCompose(x -> run(t -> {
+                                for (Pair<AbsoluteCapability, NamedAbsoluteCapability> change : changes) {
+                                    String name = renamed.getOrDefault(change.left.getLocation(), change.right.name.name);
+                                    NamedRelativeCapability existing = t.get(name);
+                                    if (existing == null || ! isAt(existing, change.left))
+                                        throw new IllegalStateException("Child link not present!");
+                                    NamedAbsoluteCapability n = change.right;
+                                    t.put(name, relative(us, new NamedAbsoluteCapability(existing.name, n.cap, n.isDir, n.mimetype, n.created)));
+                                }
+                                return true;
+                            }));
+                })
                 .thenCompose(p -> commit(p.right, base, committer, us, signer, random, hasher));
     }
 

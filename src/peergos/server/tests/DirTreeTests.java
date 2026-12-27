@@ -366,4 +366,35 @@ public class DirTreeTests {
         check(reader, "d", expected, new Random(4));
         Assert.assertEquals(0, dir(reader, "d").getChild("same", crypto.hasher, network).join().get().getSize());
     }
+
+    /** What the first commit of a rename left in older accounts: the child's own name differs from its link's. */
+    @Test
+    public void childWhoseLinkNameDiffersFromItsOwn() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("m", network, false, user.mirrorBatId(), crypto).join();
+        List<String> names = IntStream.range(0, 12).mapToObj(i -> "k" + i).collect(Collectors.toList());
+        upload(user, "m", names);
+        Path path = PathUtil.get(user.username, "m");
+        FileWrapper child = user.getByPath(path.resolve("k3")).join().get();
+        user.network.synchronizer.applyComplexUpdate(child.owner(), child.signingPair(),
+                (s, c) -> child.getPointer().fileAccess.updateProperties(s, c, child.writableFilePointer(),
+                        Optional.of(child.signingPair()), child.getFileProperties().withName("zz"), user.network)).join();
+
+        user.unShareReadAccessWith(path, Collections.emptySet()).join();
+        UserContext reader = signIn(user.username);
+        FileWrapper dir = dir(reader, "m");
+        Assert.assertEquals(names.size(), (int) DirTree.load(dir.getPointer().fileAccess, dir.getPointer().capability, dir.version, network)
+                .thenCompose(DirTree::verify).join());
+        Assert.assertEquals("zz", dir.getChild("k3", crypto.hasher, network).join().get().getName());
+
+        // revoking access to the child itself updates its link, found by location
+        AbsoluteCapability before = reader.getByPath(path.resolve("k3")).join().get().getPointer().capability;
+        reader.unShareReadAccessWith(path.resolve("k3"), Collections.emptySet()).join();
+        UserContext again = signIn(user.username);
+        FileWrapper moved = again.getByPath(path.resolve("k3")).join().get();
+        Assert.assertNotEquals(before.getLocation(), moved.getPointer().capability.getLocation());
+        Assert.assertEquals(names.size(), names(again, "m").size());
+    }
 }
