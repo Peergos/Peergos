@@ -122,6 +122,7 @@ public class IdentityRecoveryTests {
         user.getUserRoot().join().uploadOrReplaceFile("secret.txt", AsyncReader.build(data), data.length,
                 user.network, crypto, () -> false, l -> {}).join();
 
+        Assert.assertTrue("this server's network has opened recovery", UserContext.isRecoveryOpen(user.network).join());
         Assert.assertEquals("unset", user.recoveryKeyStatus().join());
         Assert.assertTrue(user.commitRecoveryKey(recoveryKey).join());
         Assert.assertEquals("set", user.recoveryKeyStatus().join());

@@ -37,6 +37,7 @@ public class RoutingLogGateTests {
             Assert.assertFalse(routing.runsLog().join());
             Assert.assertEquals(List.of(), routing.rotations(identity).join());
             Assert.assertFalse(routing.status(identity).join().running);
+            Assert.assertFalse("nor can anyone recover", routing.recoveryOpen().join());
             Assert.assertEquals("the answer is kept", 1, gets.get());
         }
     }
@@ -56,6 +57,10 @@ public class RoutingLogGateTests {
     @Test
     public void recoveryIsRefusedUntilItIsOpened() {
         HostedIdentityRouting hosted = new HostedIdentityRouting(null, null, null, null, List.of(), m -> null, Optional.empty());
+        Assert.assertFalse(hosted.recoveryOpen().join());
+        hosted.openRecovery(true);
+        Assert.assertFalse("nor without the log running", hosted.recoveryOpen().join());
+        hosted.openRecovery(false);
         try {
             hosted.recoveryData(null, null, new byte[0]).join();
             Assert.fail();

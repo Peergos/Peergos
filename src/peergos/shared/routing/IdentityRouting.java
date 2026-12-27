@@ -22,6 +22,9 @@ public interface IdentityRouting {
     /** Whether this server runs the routing log. A server from before it answers 404, which means no. */
     CompletableFuture<Boolean> runsLog();
 
+    /** Whether accounts here can recover yet: not until every client, mirror and server runs the log. */
+    CompletableFuture<Boolean> recoveryOpen();
+
     CompletableFuture<Status> status(PublicKeyHash identity);
 
     /** The inception, with the recovery keypair wrapped by the recovery key and a first recovery copy. */
@@ -85,6 +88,11 @@ public interface IdentityRouting {
 
         @Override
         public CompletableFuture<Boolean> runsLog() {
+            return Futures.of(false);
+        }
+
+        @Override
+        public CompletableFuture<Boolean> recoveryOpen() {
             return Futures.of(false);
         }
 
@@ -335,6 +343,11 @@ public interface IdentityRouting {
                     });
         }
 
+        @Override
+        public CompletableFuture<Boolean> recoveryOpen() {
+            return poster.get(Constants.IDENTITY_ROUTING_URL + "recovery-open").thenApply(HTTP::bool);
+        }
+
         private static boolean notFound(Throwable t) {
             for (Throwable c = t; c != null; c = c.getCause())
                 if (c instanceof peergos.shared.storage.HttpFileNotFoundException ||
@@ -458,6 +471,11 @@ public interface IdentityRouting {
             CompletableFuture<Boolean> asked = server.runsLog();
             running = asked;
             return asked;
+        }
+
+        @Override
+        public CompletableFuture<Boolean> recoveryOpen() {
+            return runsLog().thenCompose(r -> routing(r).recoveryOpen());
         }
 
         private IdentityRouting routing(boolean running) {

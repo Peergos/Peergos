@@ -89,13 +89,24 @@ public class HostedIdentityRouting implements IdentityRouting {
         };
     }
 
+    private static final long HOSTED_MILLIS = 5 * 60_000;
+    private final Map<PublicKeyHash, Pair<Long, Boolean>> hosted = Collections.synchronizedMap(new LRUCache<>(10_000));
+
+    /** Asked on every write while the log syncs, so kept a while rather than asking the quota store each time. */
     private boolean hostedHere(PublicKeyHash identity) {
+        long now = System.currentTimeMillis();
+        Pair<Long, Boolean> known = hosted.get(identity);
+        if (known != null && now - known.left < HOSTED_MILLIS)
+            return known.right;
+        boolean res;
         try {
             String username = core.getUsername(identity).join();
-            return username != null && ! username.isEmpty() && quotas.getQuota(username) > 0;
+            res = username != null && ! username.isEmpty() && quotas.getQuota(username) > 0;
         } catch (Exception e) {
             return false;
         }
+        hosted.put(identity, new Pair<>(now, res));
+        return res;
     }
 
     private ServerRouting running() {
@@ -141,6 +152,11 @@ public class HostedIdentityRouting implements IdentityRouting {
     private void requireRecoveryOpen() {
         if (! recoveryOpen)
             throw new IllegalStateException("Account recovery isn't open on this network yet");
+    }
+
+    @Override
+    public CompletableFuture<Boolean> recoveryOpen() {
+        return Futures.of(routing.isPresent() && recoveryOpen);
     }
 
     @Override

@@ -97,6 +97,9 @@ public class IdentityRoutingHandler implements HttpHandler {
                 case "running":
                     result = new CborObject.CborBoolean(routing.runsLog().join());
                     break;
+                case "recovery-open":
+                    result = new CborObject.CborBoolean(routing.recoveryOpen().join());
+                    break;
                 case "status":
                     result = routing.status(identity(params)).join();
                     break;

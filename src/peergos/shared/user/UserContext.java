@@ -7347,6 +7347,11 @@ public class UserContext {
         });
     }
 
+    @JsMethod
+    public static CompletableFuture<Boolean> isRecoveryOpen(NetworkAccess network) {
+        return network.identityRouting.recoveryOpen().exceptionally(t -> false);
+    }
+
     /** Takes an account back with its recovery key alone, after a thief may have had both the password and the
      *  identity key: the identity rotates to the key the recovery key derives, which the thief cannot sign with, the
      *  login data is restored from the recovery copies under a new password, every second factor is removed, and
