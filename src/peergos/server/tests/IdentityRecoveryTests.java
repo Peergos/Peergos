@@ -43,6 +43,7 @@ public class IdentityRecoveryTests {
                 .with("useIPFS", "true")
                 .with("async-bootstrap", "true")
                 .with(peergos.server.routing.RoutingService.ARG_ROUTING_LOG.name, "true")
+                .with(peergos.server.routing.RoutingService.ARG_ROUTING_RECOVERY.name, "true")
                 .with(peergos.server.routing.RoutingService.ARG_ROUTING_WORK_BITS.name, "16")
                 .removeArg(IpfsWrapper.IPFS_BOOTSTRAP_NODES);
         server = Main.PKI_INIT.main(args);

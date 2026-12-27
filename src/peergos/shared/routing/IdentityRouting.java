@@ -19,6 +19,9 @@ import java.util.stream.*;
 public interface IdentityRouting {
     long RECOVERY_REQUEST_MILLIS = 5 * 60_000;
 
+    /** Whether this server runs the routing log. A server from before it answers 404, which means no. */
+    CompletableFuture<Boolean> runsLog();
+
     CompletableFuture<Status> status(PublicKeyHash identity);
 
     /** The inception, with the recovery keypair wrapped by the recovery key and a first recovery copy. */
@@ -78,6 +81,11 @@ public interface IdentityRouting {
     IdentityRouting DISABLED = new IdentityRouting() {
         private <T> CompletableFuture<T> notRunning() {
             return Futures.errored(new IllegalStateException("The routing log isn't running"));
+        }
+
+        @Override
+        public CompletableFuture<Boolean> runsLog() {
+            return Futures.of(false);
         }
 
         @Override
@@ -317,6 +325,25 @@ public interface IdentityRouting {
         }
 
         @Override
+        public CompletableFuture<Boolean> runsLog() {
+            return poster.get(Constants.IDENTITY_ROUTING_URL + "running")
+                    .thenApply(HTTP::bool)
+                    .exceptionally(t -> {
+                        if (notFound(t))
+                            return false;
+                        throw t instanceof CompletionException ? (CompletionException) t : new CompletionException(t);
+                    });
+        }
+
+        private static boolean notFound(Throwable t) {
+            for (Throwable c = t; c != null; c = c.getCause())
+                if (c instanceof peergos.shared.storage.HttpFileNotFoundException ||
+                        (c.getMessage() != null && c.getMessage().contains("Status code: 404")))
+                    return true;
+            return false;
+        }
+
+        @Override
         public CompletableFuture<Status> status(PublicKeyHash identity) {
             return poster.get(Constants.IDENTITY_ROUTING_URL + "status?identity=" + identity)
                     .thenApply(res -> Status.fromCbor(CborObject.fromByteArray(res)));
@@ -405,6 +432,96 @@ public interface IdentityRouting {
                     .thenApply(res -> ((CborObject.CborList) CborObject.fromByteArray(res)).value.stream()
                             .map(c -> ((CborObject.CborString) c).value)
                             .collect(Collectors.toList()));
+        }
+    }
+
+    /** A client uses its home server's routing log only once the server says it runs one, so a client newer than its
+     *  server treats every identity as never rotated, as the server does.
+     */
+    static IdentityRouting ifRunning(IdentityRouting server) {
+        return new IfRunning(server);
+    }
+
+    class IfRunning implements IdentityRouting {
+        private final IdentityRouting server;
+        private volatile CompletableFuture<Boolean> running;
+
+        IfRunning(IdentityRouting server) {
+            this.server = server;
+        }
+
+        @Override
+        public CompletableFuture<Boolean> runsLog() {
+            CompletableFuture<Boolean> r = running;
+            if (r != null && ! r.isCompletedExceptionally())
+                return r;
+            CompletableFuture<Boolean> asked = server.runsLog();
+            running = asked;
+            return asked;
+        }
+
+        private IdentityRouting routing(boolean running) {
+            return running ? server : DISABLED;
+        }
+
+        @Override
+        public CompletableFuture<Status> status(PublicKeyHash identity) {
+            return runsLog().thenCompose(r -> routing(r).status(identity));
+        }
+
+        @Override
+        public CompletableFuture<Boolean> commit(IdentityInception inception, RecoveryCopy.WrappedKey wrapped, RecoveryCopy copy) {
+            return runsLog().thenCompose(r -> routing(r).commit(inception, wrapped, copy));
+        }
+
+        @Override
+        public CompletableFuture<Boolean> addRecoveryCopy(PublicKeyHash identity, byte[] signedCopy) {
+            return runsLog().thenCompose(r -> routing(r).addRecoveryCopy(identity, signedCopy));
+        }
+
+        @Override
+        public CompletableFuture<RecoveryData> recoveryData(PublicKeyHash identity, PublicSigningKey next, byte[] signedRequest) {
+            return runsLog().thenCompose(r -> routing(r).recoveryData(identity, next, signedRequest));
+        }
+
+        @Override
+        public CompletableFuture<Boolean> recover(PublicKeyHash identity, IdentityRotation rotation, RecoveryCopy.WrappedKey wrapped, RecoveryCopy copy) {
+            return runsLog().thenCompose(r -> routing(r).recover(identity, rotation, wrapped, copy));
+        }
+
+        @Override
+        public CompletableFuture<Boolean> move(PublicKeyHash identity, IdentityMove move) {
+            return runsLog().thenCompose(r -> routing(r).move(identity, move));
+        }
+
+        @Override
+        public CompletableFuture<Approval> approveRotation(ApprovalRequest request) {
+            return server.approveRotation(request);
+        }
+
+        @Override
+        public CompletableFuture<List<SignedRecord>> records(PublicKeyHash identity) {
+            return runsLog().thenCompose(r -> routing(r).records(identity));
+        }
+
+        @Override
+        public CompletableFuture<List<SignedRecord>> rotations(PublicKeyHash identity) {
+            return runsLog().thenCompose(r -> routing(r).rotations(identity));
+        }
+
+        @Override
+        public CompletableFuture<ServerHint> hint() {
+            return runsLog().thenCompose(r -> routing(r).hint());
+        }
+
+        @Override
+        public CompletableFuture<Optional<PublicKeyHash>> lookup(String username, Multihash server) {
+            return runsLog().thenCompose(r -> routing(r).lookup(username, server));
+        }
+
+        @Override
+        public CompletableFuture<List<String>> addHint(PublicKeyHash user, byte[] signedTime, ServerHint hint, Optional<PublicKeyHash> identity) {
+            return runsLog().thenCompose(r -> routing(r).addHint(user, signedTime, hint, identity));
         }
     }
 }

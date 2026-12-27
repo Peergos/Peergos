@@ -1284,6 +1284,7 @@ public class Main extends Builder {
                             .filter(peergos.server.routing.ServerSigningKeys::isEd25519)
                             .map(priv -> peergos.server.routing.ServerSigningKeys.fromLibp2p(priv, crypto.signer).secretSigningKey));
             core.resolveNamed(identityRouting::lookup);
+            identityRouting.openRecovery(a.getBoolean(RoutingService.ARG_ROUTING_RECOVERY.name, false));
             UserService localAPI = new UserService(cachingStorage, p2pBats, crypto, corePropagator, verifyingAccount,
                     p2pSocial, p2mMutable, storageAdmin, p2pSpaceUsage, serverMessages, identityRouting, gc, Optional.of(sync), noConfigApi,
                     Optional.of(new MountConfigHandler(mountPropsDaemon)));

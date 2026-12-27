@@ -45,6 +45,7 @@ public class HostedIdentityRouting implements IdentityRouting {
     private volatile RoutingLookup lookup;
     private volatile Function<Multihash, RoutingPeer> dial;
     private volatile Optional<Hints> hints = Optional.empty();
+    private volatile boolean recoveryOpen = false;
 
     private final ContentAddressedStorage storage;
     private final List<Cid> ourIds;
@@ -114,6 +115,22 @@ public class HostedIdentityRouting implements IdentityRouting {
         IdentityLog log = log(identity).orElseThrow(() -> new IllegalStateException("No recovery key is committed"));
         return IdentityKeys.rotated(identity, log)
                 .orElseGet(() -> log.currentKey().orElseThrow(() -> new IllegalStateException("No current key")));
+    }
+
+    /** Recovery stays closed until every client, mirror and server runs the log: anything without it rejects a
+     *  recovered account, as recovery keeps the identity and changes its key. */
+    public void openRecovery(boolean open) {
+        this.recoveryOpen = open;
+    }
+
+    private void requireRecoveryOpen() {
+        if (! recoveryOpen)
+            throw new IllegalStateException("Account recovery isn't open on this network yet");
+    }
+
+    @Override
+    public CompletableFuture<Boolean> runsLog() {
+        return Futures.of(routing.isPresent());
     }
 
     @Override
@@ -244,6 +261,7 @@ public class HostedIdentityRouting implements IdentityRouting {
     @Override
     public CompletableFuture<RecoveryData> recoveryData(PublicKeyHash identity, PublicSigningKey next, byte[] signedRequest) {
         try {
+            requireRecoveryOpen();
             ServerRouting r = running();
             IdentityLog log = log(identity).orElseThrow(() -> new IllegalStateException("No recovery key is committed"));
             byte[] commitment = commitment(log);
@@ -271,6 +289,7 @@ public class HostedIdentityRouting implements IdentityRouting {
     @Override
     public CompletableFuture<Boolean> recover(PublicKeyHash identity, IdentityRotation rotation, RecoveryCopy.WrappedKey wrapped, RecoveryCopy copy) {
         try {
+            requireRecoveryOpen();
             ServerRouting r = running();
             String username = hostedUser(identity);
             Subject s = Subject.identity(identity);

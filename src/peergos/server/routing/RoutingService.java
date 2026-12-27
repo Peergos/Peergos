@@ -33,6 +33,9 @@ public class RoutingService {
 
     public static final Command.Arg ARG_ROUTING_LOG = new Command.Arg("routing-log",
             "Run the routing log that replaces the PKI (in development)", false, "false");
+    public static final Command.Arg ARG_ROUTING_RECOVERY = new Command.Arg("routing-recovery",
+            "Let accounts hosted here recover with their recovery key. Only once every client, mirror and server runs " +
+                    "the routing log, as anything without it rejects a recovered account", false, "false");
     public static final Command.Arg ARG_ROUTING_SQL_FILE = new Command.Arg("routing-sql-file",
             "The filename for the routing log datastore", false, "routing.sql");
     public static final Command.Arg ARG_ROUTING_PEERS = new Command.Arg("routing-peers",
@@ -63,7 +66,7 @@ public class RoutingService {
     public static final Command.Arg ARG_ROUTING_EXPORT_LEGACY_STATE = new Command.Arg("routing-export-legacy-state",
             "On the pki node, write the PKI's current state to this path to be pinned, and log its hash", false);
 
-    public static final List<Command.Arg> ARGS = List.of(ARG_ROUTING_LOG, ARG_ROUTING_SQL_FILE, ARG_ROUTING_PEERS,
+    public static final List<Command.Arg> ARGS = List.of(ARG_ROUTING_LOG, ARG_ROUTING_RECOVERY, ARG_ROUTING_SQL_FILE, ARG_ROUTING_PEERS,
             ARG_ROUTING_POW_THREADS, ARG_ROUTING_INCEPTIONS_PER_DAY, ARG_ROUTING_LEGACY_STATE, ARG_ROUTING_LEGACY_STATE_HASH,
             ARG_ROUTING_MODE, ARG_ROUTING_RELAYS, ARG_ROUTING_RELAY_CLIENTS, ARG_ROUTING_RELAY, ARG_ROUTING_RELAY_BANDWIDTH, ARG_ROUTING_WORK_BITS, ARG_ROUTING_EXPORT_LEGACY_STATE);
 

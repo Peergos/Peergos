@@ -348,13 +348,13 @@ public class NetworkAccess {
                     BatCave batCave = new HttpBatCave(apiPoster, p2pPoster);
                     RetryMutablePointers retryMutable = new RetryMutablePointers(p2pMutable);
                     return buildBuffered(p2pDht, batCave, core, account, retryMutable, mutableCacheTime, p2pSocial,
-                            new HttpInstanceAdmin(apiPoster), p2pUsage, serverMessager, new IdentityRouting.HTTP(apiPoster), hasher, usernames, isJavascript, false);
+                            new HttpInstanceAdmin(apiPoster), p2pUsage, serverMessager, IdentityRouting.ifRunning(new IdentityRouting.HTTP(apiPoster)), hasher, usernames, isJavascript, false);
                 });
     }
 
     /** Identities' current keys come from the records the home server holds, checked here. */
     private static ContentAddressedStorage withIdentityKeys(ContentAddressedStorage base, HttpPoster apiPoster, Hasher hasher) {
-        return new IdentityKeyedStorage(base, new IdentityKeys.Verifying(new IdentityRouting.HTTP(apiPoster), hasher));
+        return new IdentityKeyedStorage(base, new IdentityKeys.Verifying(IdentityRouting.ifRunning(new IdentityRouting.HTTP(apiPoster)), hasher));
     }
 
     public static NetworkAccess buildToPeergosServer(List<Cid> nodeIds,
@@ -378,7 +378,7 @@ public class NetworkAccess {
         BatCave batCave = new HttpBatCave(apiPoster, p2pPoster);
         RetryMutablePointers retryMutable = new RetryMutablePointers(httpMutable);
         return buildBuffered(p2pDht, batCave, core, account, retryMutable, mutableCacheTime, httpSocial,
-                new HttpInstanceAdmin(apiPoster), httpUsage, serverMessager, new IdentityRouting.HTTP(apiPoster), hasher, usernames, isJavascript,
+                new HttpInstanceAdmin(apiPoster), httpUsage, serverMessager, IdentityRouting.ifRunning(new IdentityRouting.HTTP(apiPoster)), hasher, usernames, isJavascript,
                 localDht instanceof ChunkReadStorage);
     }
 
