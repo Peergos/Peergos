@@ -4,6 +4,7 @@ import org.junit.*;
 import peergos.server.*;
 import peergos.server.util.*;
 import peergos.shared.*;
+import peergos.shared.storage.*;
 import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
@@ -476,5 +477,32 @@ public class DirTreeTests {
         Assert.assertEquals(3, (int) dir(user, "n").getDirectChildrenCount(network).join());
         upload(user, "n", IntStream.range(0, 20).mapToObj(i -> "m" + i).collect(Collectors.toList()));
         Assert.assertEquals(4, (int) dir(user, "n").getDirectChildrenCount(network).join());
+    }
+
+    /** A link to a child that no longer exists doesn't stop a rename onto its name, as in chunks. */
+    @Test
+    public void renameOntoADanglingLink() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("g", network, false, user.mirrorBatId(), crypto).join();
+        List<String> names = IntStream.range(0, 10).mapToObj(i -> "k" + i).collect(Collectors.toList());
+        upload(user, "g", names);
+        Path path = PathUtil.get(user.username, "g");
+        FileWrapper gone = user.getByPath(path.resolve("k7")).join().get();
+        FileWrapper parent = dir(user, "g");
+        user.network.synchronizer.applyComplexUpdate(gone.owner(), parent.signingPair(),
+                (v, c) -> IpfsTransaction.call(gone.owner(),
+                        tid -> FileWrapper.deleteAllChunks(gone.writableFilePointer(), parent.signingPair(), tid,
+                                crypto.hasher, user.network, v, c), user.network.dhtClient)).join();
+
+        try {
+            user.getByPath(path.resolve("k1")).join().get().rename("k2", dir(user, "g"), path.resolve("k1"), user).join();
+            Assert.fail("A rename onto a name in use should fail");
+        } catch (Exception expected) {}
+        user.getByPath(path.resolve("k1")).join().get().rename("k7", dir(user, "g"), path.resolve("k1"), user).join();
+        Set<String> expected = new TreeSet<>(names);
+        expected.remove("k1");
+        check(signIn(user.username), "g", expected, new Random(9));
     }
 }

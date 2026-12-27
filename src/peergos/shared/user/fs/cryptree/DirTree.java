@@ -801,12 +801,21 @@ public class DirTree {
         String newName = renamed.name.name;
         checkEncodable(newName);
         return prefetch(Arrays.asList(oldName, newName))
+                .thenCompose(x -> run(t -> oldName.equals(newName) ? null : t.get(newName)))
+                .thenCompose(p -> p.left == null ?
+                        Futures.of(true) :
+                        // a link to a child that no longer exists doesn't hold its name, as a chunk rewrite drops it
+                        base.withWriter(cap.owner, p.left.cap.toAbsolute(cap).writer, network)
+                                .thenCompose(v -> network.getMetadata(v.get(p.left.cap.toAbsolute(cap).writer), p.left.cap.toAbsolute(cap)))
+                                .thenApply(c -> {
+                            if (c.isPresent())
+                                throw new IllegalStateException("Name conflict in target directory " + newName);
+                            return true;
+                        }))
                 .thenCompose(x -> run(t -> {
                     NamedRelativeCapability existing = t.get(oldName);
                     if (existing == null || ! isAt(existing, oldCap))
                         throw new IllegalStateException("Child link not present!");
-                    if (! oldName.equals(newName) && t.get(newName) != null)
-                        throw new IllegalStateException("Name conflict in target directory " + newName);
                     t.remove(oldName);
                     t.put(newName, relative(us, renamed));
                     return true;
