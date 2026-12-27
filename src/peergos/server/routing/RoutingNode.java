@@ -60,7 +60,12 @@ public class RoutingNode {
     /** New servers being placed in buckets, by who handed them over, so one sender's can't fill the work queue. */
     private final Map<Subject, Multihash> placing = new ConcurrentHashMap<>();
     /** Identities admitted by a server being placed or waiting its turn, queued in its bucket once it is taken. */
-    private final Map<Multihash, Map<Subject, Offer>> awaitingAdmitter = Collections.synchronizedMap(new LRUCache<>(1_000));
+    private final Map<Multihash, Map<Subject, Offer>> awaitingAdmitter = new LinkedHashMap<>();
+    private int awaiting;
+    /** Identities waiting for their admitting server, from all servers together; past it the longest waiting
+     *  server's are dropped, and stay with their senders.
+     */
+    public static final int MAX_AWAITING = 20_000;
     public static final int MAX_PLACING_PER_SENDER = 4;
     /** Placements, which may each dial for half a minute, at once from everyone together; past it a new server
      *  waits in the shared bucket, and is checked again in the background.
@@ -128,7 +133,8 @@ public class RoutingNode {
      *  below the busier the log is.
      */
     public static final long PAST_MILLIS = 2 * 3600_000L;
-    public static final int MAX_PAST = 2_000_000;
+    public static final long MAX_PAST_BYTES = 64 * 1024 * 1024;
+    private long pastBytes;
     /** Updates kept until a token is due. One not kept stays with its sender, and reconciliation brings it. */
     public static final long MAX_HELD_BYTES = 128 * 1024 * 1024;
     private long heldBytes;
@@ -286,6 +292,11 @@ public class RoutingNode {
             this.superseded = superseded;
             this.current = current;
         }
+
+        /** Roughly what it holds on the heap, with the subject keying it. */
+        long bytes() {
+            return 250 + 120L * superseded.size();
+        }
     }
 
     /** One round's view of how far behind a peer is: subjects we have held a while that it lacks, or holds an
@@ -354,23 +365,30 @@ public class RoutingNode {
         replica.onChange((s, log) -> {
             byte[] hash = replica.stateHash(s);
             long now = clock.getAsLong();
-            synchronized (past) {
-                Past before = past.get(s);
-                Map<ByteArrayWrapper, Long> superseded = new LinkedHashMap<>(before == null ? Map.of() : before.superseded);
-                if (before != null && before.current != null)
-                    superseded.put(before.current, now);
-                while (superseded.size() > 4)
-                    superseded.remove(superseded.keySet().iterator().next());
-                // kept in the order they changed, so the oldest are first
-                past.remove(s);
-                past.put(s, new Past(now, superseded, new ByteArrayWrapper(hash)));
-                Iterator<Past> oldest = past.values().iterator();
-                while (oldest.hasNext()) {
-                    if (oldest.next().changedAt >= now - PAST_MILLIS && past.size() <= MAX_PAST)
-                        break;
-                    oldest.remove();
+            // a page of a peer's log holds what every node has, so nobody is judged behind on it
+            if (! quiet.get())
+                synchronized (past) {
+                    Past before = past.remove(s);
+                    if (before != null)
+                        pastBytes -= before.bytes();
+                    Map<ByteArrayWrapper, Long> superseded = new LinkedHashMap<>(before == null ? Map.of() : before.superseded);
+                    if (before != null && before.current != null)
+                        superseded.put(before.current, now);
+                    while (superseded.size() > 4)
+                        superseded.remove(superseded.keySet().iterator().next());
+                    // kept in the order they changed, so the oldest are first
+                    Past changed = new Past(now, superseded, new ByteArrayWrapper(hash));
+                    past.put(s, changed);
+                    pastBytes += changed.bytes();
+                    Iterator<Past> oldest = past.values().iterator();
+                    while (oldest.hasNext()) {
+                        Past o = oldest.next();
+                        if (o.changedAt >= now - PAST_MILLIS && pastBytes <= MAX_PAST_BYTES)
+                            break;
+                        pastBytes -= o.bytes();
+                        oldest.remove();
+                    }
                 }
-            }
             if (! quiet.get() && replica.isProven(s, true))
                 announce(new JdbcRoutingStore.State(s, hash));
         });
@@ -1088,8 +1106,16 @@ public class RoutingNode {
             return false;
         synchronized (awaitingAdmitter) {
             Map<Subject, Offer> waiting = awaitingAdmitter.computeIfAbsent(server.id, a -> new LinkedHashMap<>());
-            if (waiting.size() < MAX_OFFERS_PER_SERVER)
-                waiting.putIfAbsent(o.subject, o);
+            if (waiting.size() < MAX_OFFERS_PER_SERVER && waiting.putIfAbsent(o.subject, o) == null)
+                awaiting++;
+            Iterator<Map.Entry<Multihash, Map<Subject, Offer>>> longest = awaitingAdmitter.entrySet().iterator();
+            while (awaiting > MAX_AWAITING && longest.hasNext()) {
+                Map.Entry<Multihash, Map<Subject, Offer>> e = longest.next();
+                if (e.getKey().equals(server.id))
+                    continue;
+                awaiting -= e.getValue().size();
+                longest.remove();
+            }
         }
         if (! isOnItsWay(server))
             release(server.id); // taken meanwhile
@@ -1098,7 +1124,12 @@ public class RoutingNode {
 
     /** Queues the identities that waited for a server, if it was taken; otherwise they stay with their senders. */
     private void release(Multihash server) {
-        Map<Subject, Offer> waiting = awaitingAdmitter.remove(server.bareMultihash());
+        Map<Subject, Offer> waiting;
+        synchronized (awaitingAdmitter) {
+            waiting = awaitingAdmitter.remove(server.bareMultihash());
+            if (waiting != null)
+                awaiting -= waiting.size();
+        }
         if (waiting == null || replica.log(Subject.server(server)).inception().isEmpty())
             return;
         AddressBucket bucket = buckets.apply(server);
@@ -1670,6 +1701,12 @@ public class RoutingNode {
     public static final int MAX_DIFFERENCES = 100_000;
 
     /** Whether this node is still reading a configured peer's log end to end, so rounds should follow one another. */
+    public long pastBytes() {
+        synchronized (past) {
+            return pastBytes;
+        }
+    }
+
     public boolean isBootstrapping() {
         return bootstrapping;
     }

@@ -298,6 +298,8 @@ public class ReplicationTests {
         Assert.assertEquals("a page of servers and the identities' pages", expected, pages.get());
         Assert.assertEquals("nothing is fetched a subject at a time", 0, fetches.get());
         Assert.assertEquals("each admission is checked once, with the rest of its page", 1200, b.replica.admissionChecks());
+        Assert.assertEquals("what came in pages isn't remembered as recent change", 0, b.routing.pastBytes());
+        Assert.assertTrue("what changed on a's own is", a.routing.pastBytes() > 0);
         Assert.assertEquals("far more than the day's rate, as from any configured peer when starting", 0, b.routing.waitingInceptions());
         Assert.assertEquals(0, b.routing.syncRound());
         Assert.assertTrue(b.routing.isSynced());
