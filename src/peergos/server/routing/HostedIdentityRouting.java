@@ -78,9 +78,24 @@ public class HostedIdentityRouting implements IdentityRouting {
     }
 
     /** The current key of each identity whose log this server holds, for every signature it checks. */
-    public static IdentityKeys keys(RoutingLookup lookup) {
-        return identity -> Futures.of(lookup.identity(identity)
-                .flatMap(log -> IdentityKeys.rotated(identity, log)));
+    /** Before the log is synced, an identity it lacks may have rotated elsewhere, so only one hosted here, which
+     *  rotates only through this server, is taken as never rotated. */
+    public IdentityKeys keys(RoutingLookup lookup) {
+        return identity -> {
+            Optional<IdentityLog> log = lookup.identity(identity);
+            if (log.isEmpty() && ! lookup.isSynced() && ! hostedHere(identity))
+                return Futures.errored(new IllegalStateException(RoutingNode.NOT_SYNCED));
+            return Futures.of(log.flatMap(l -> IdentityKeys.rotated(identity, l)));
+        };
+    }
+
+    private boolean hostedHere(PublicKeyHash identity) {
+        try {
+            String username = core.getUsername(identity).join();
+            return username != null && ! username.isEmpty() && quotas.getQuota(username) > 0;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private ServerRouting running() {
@@ -394,7 +409,7 @@ public class HostedIdentityRouting implements IdentityRouting {
             return Futures.of(Collections.emptyList());
         try {
             if (lookup.identity(identity).isEmpty()) {
-                if (! lookup.isSynced())
+                if (! lookup.isSynced() && ! hostedHere(identity))
                     return Futures.errored(new IllegalStateException(RoutingNode.NOT_SYNCED));
                 return Futures.of(Collections.emptyList());
             }

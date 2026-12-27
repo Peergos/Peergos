@@ -100,6 +100,7 @@ public class RoutingNode {
     private final AtomicBoolean taking = new AtomicBoolean();
     private volatile Set<Multihash> configured = Set.of();
     private volatile boolean synced;
+    private volatile boolean seed;
     /** Behind a configured peer by more than this, a node that has never been synced reads that peer's log end to
      *  end, a page at a time, before it reconciles: reconciliation finds what differs, and is no way to fetch
      *  everything.
@@ -371,6 +372,12 @@ public class RoutingNode {
         Set<Multihash> res = new HashSet<>();
         peers.forEach(p -> res.add(p.bareMultihash()));
         configured = res;
+    }
+
+    /** The network's first node, which has no one to sync from. Any other node is synced only once a peer took part in
+     *  a round, as with none an empty log looks complete, and a rotated identity would look never rotated. */
+    public void setSeed(boolean seed) {
+        this.seed = seed;
     }
 
     /** Whether a round of reconciliation has found nothing to fetch (remove-pki §4.3.1 step 6). Until then a subject
@@ -1944,7 +1951,7 @@ public class RoutingNode {
         int reached = answered.size();
         boolean reachedConfigured = answered.stream().anyMatch(p -> configured.contains(p.id().bareMultihash()));
         judge(answered);
-        boolean enough = reached >= Math.min(SYNCED_PEERS, peers.size())
+        boolean enough = reached >= Math.min(SYNCED_PEERS, peers.size()) && (seed || reached > 0)
                 && (reachedConfigured || peers.stream().noneMatch(p -> configured.contains(p.id().bareMultihash())));
         changed += read;
         if (! synced && changed == 0 && failed == 0 && enough) {

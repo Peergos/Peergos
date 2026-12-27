@@ -1597,7 +1597,10 @@ public class ReplicationTests {
         Assert.assertEquals("it holds what it had", a.routing.records(aliceSubject), b.routing.records(aliceSubject));
 
         lonely.routing.syncRound();
-        Assert.assertTrue("with no peers there is nothing to wait for", lonely.routing.isSynced());
+        Assert.assertFalse("with no peers an empty log only looks complete", lonely.routing.isSynced());
+        lonely.routing.setSeed(true);
+        lonely.routing.syncRound();
+        Assert.assertTrue("the network's first node has no one to wait for", lonely.routing.isSynced());
 
         Node c = net.node(100), gone = net.node(100);
         c.syncWith(a);

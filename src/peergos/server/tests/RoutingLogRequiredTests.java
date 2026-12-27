@@ -19,7 +19,7 @@ public class RoutingLogRequiredTests {
     }
 
     @Test
-    public void aServerThatRanTheLogWontStartWithoutIt() {
+    public void aServerThatRanTheLogWontStartWithoutIt() throws Exception {
         Args args = UserTests.buildArgs()
                 .with("useIPFS", "true")
                 .with("async-bootstrap", "true")
@@ -47,11 +47,22 @@ public class RoutingLogRequiredTests {
                 explained |= c.getMessage() != null && c.getMessage().contains("must run");
             Assert.assertTrue(refused.toString(), explained);
 
-            ServerProcesses again = Main.PEERGOS.main(args);
+            // restarted as a normal server it is no longer the pki node, so the network's first node only by saying so
+            ServerProcesses again = Main.PEERGOS.main(args.with(RoutingService.ARG_ROUTING_SEED.name, "true"));
             try {
                 Assert.assertNotSame("with the log started, identities verify again",
                         IdentityKeys.NOT_READY, again.localApi.storage.identityKeys());
-                Assert.assertEquals(java.util.Optional.empty(), again.localApi.storage.identityKeys().rotated(user.signer.publicKeyHash).join());
+                long until = System.currentTimeMillis() + 180_000;
+                while (true) {
+                    try {
+                        Assert.assertEquals(java.util.Optional.empty(), again.localApi.storage.identityKeys().rotated(user.signer.publicKeyHash).join());
+                        break;
+                    } catch (java.util.concurrent.CompletionException notSyncedYet) {
+                        if (System.currentTimeMillis() > until)
+                            throw notSyncedYet;
+                        Thread.sleep(500);
+                    }
+                }
             } finally {
                 stop(again);
             }

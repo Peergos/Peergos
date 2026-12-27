@@ -1336,7 +1336,7 @@ public class Main extends Builder {
                                     .flatMap(IpfsWrapper::relays)
                                     .map(r -> r.vouchesFor(server))
                                     .orElse(false)));
-                            localStorage.setIdentityKeys(HostedIdentityRouting.keys(routing.lookup));
+                            localStorage.setIdentityKeys(identityRouting.keys(routing.lookup));
                             Optional<Hints> hints = Optional.ofNullable(ipfsWrapper).flatMap(IpfsWrapper::addressBook)
                                     .map(book -> new Hints(book, routing.node, routing.server.peerId, ipfsWrapper.swarmAddresses(), Hints::interfaceAddresses));
                             identityRouting.start(routing.server, routing.lookup, routing.node::dial, hints);
