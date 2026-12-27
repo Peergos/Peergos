@@ -666,7 +666,7 @@ public class DirTree {
             char c = name.charAt(i);
             if (Character.isHighSurrogate(c) && i + 1 < name.length() && Character.isLowSurrogate(name.charAt(i + 1)))
                 i++;
-            else if (Character.isSurrogate(c))
+            else if (c >= 0xD800 && c <= 0xDFFF)
                 throw new IllegalArgumentException("Illegal file name: it has half a UTF-16 surrogate pair");
         }
     }
