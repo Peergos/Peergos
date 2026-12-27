@@ -28,7 +28,9 @@ public class BufferedStorage extends DelegatingStorage {
     /** Why the commits that took these blocks failed. An operation still running can go on to read a block of one
      *  refused in the background, before any commit reports it, and must fail with the refusal, rather than as
      *  a block that is missing. */
-    private final Map<Cid, Throwable> failed = new HashMap<>();
+    private final Map<Cid, Throwable> failed = new LRUCache<>(MAX_FAILED_BLOCKS);
+    // only the latest failures matter, to the operations still running when they happened
+    private static final int MAX_FAILED_BLOCKS = 10 * ContentAddressedStorage.MAX_BULK_COMMIT_BLOCKS;
     /** Small cbor blocks of commits that landed. An update too big for one commit goes on to read
      *  the champ nodes it has just committed, and without these each is a round trip. */
     private final LinkedHashMap<Cid, byte[]> committed = new LinkedHashMap<>(16, 0.75f, true);
