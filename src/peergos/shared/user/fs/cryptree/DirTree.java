@@ -264,7 +264,7 @@ public class DirTree {
         });
     }
 
-    private static CompletableFuture<CryptreeNode> current(AbsoluteCapability us, Snapshot version, NetworkAccess network) {
+    static CompletableFuture<CryptreeNode> current(AbsoluteCapability us, Snapshot version, NetworkAccess network) {
         return network.getMetadata(version.get(us.writer), us)
                 .thenApply(opt -> opt.orElseThrow(() -> new IllegalStateException("Directory not found")));
     }
@@ -355,6 +355,10 @@ public class DirTree {
     }
 
     private CompletableFuture<Boolean> fetch(Collection<Integer> ids) {
+        return fetch(ids, true);
+    }
+
+    private CompletableFuture<Boolean> fetch(Collection<Integer> ids, boolean required) {
         List<Integer> missing = ids.stream()
                 .filter(id -> ! nodes.containsKey(id))
                 .distinct()
@@ -371,7 +375,7 @@ public class DirTree {
                     }
                     return network.retrieveAllMetadata(caps, version)
                             .thenCompose(found -> {
-                                if (found.left.size() != missing.size())
+                                if (required && found.left.size() != missing.size())
                                     throw new IllegalStateException("Missing directory tree nodes, found " +
                                             found.left.size() + " of " + missing.size());
                                 return Futures.combineAll(found.left.stream()
@@ -510,6 +514,8 @@ public class DirTree {
                         .map(id -> buildNode(id, o, us, random, hasher))
                         .collect(Collectors.toList()))
                 .thenCompose(nodes -> {
+                    for (Pair<byte[], CryptreeNode.DirAndChildren> n : nodes)
+                        DirTreeMerge.record(us.writer, n.left, us, random);
                     List<Pair<byte[], CryptreeNode.DirAndChildren>> all = new ArrayList<>(nodes);
                     all.addAll(others);
                     return IpfsTransaction.call(us.owner, tid -> Futures.combineAllInOrder(all.stream()
@@ -708,6 +714,70 @@ public class DirTree {
                         throw new IllegalStateException("Name conflict in target directory " + newName);
                     t.remove(oldName);
                     t.put(newName, relative(us, renamed));
+                    return true;
+                }))
+                .thenCompose(p -> commit(p.right, base, committer, us, signer, random, hasher));
+    }
+
+    CryptreeNode rootNode() {
+        return root;
+    }
+
+    byte[] secret() {
+        return secret;
+    }
+
+    int allocated() {
+        return allocated;
+    }
+
+    /** The map key of each node id below upTo */
+    static CompletableFuture<Map<ByteArrayWrapper, Integer>> nodeKeys(AbsoluteCapability cap, byte[] secret, int upTo, Hasher hasher) {
+        return Futures.combineAllInOrder(IntStream.range(1, upTo)
+                        .mapToObj(id -> locationOf(secret, id, false, hasher)
+                                .thenApply(loc -> new Pair<>(new ByteArrayWrapper(loc.left), id)))
+                        .collect(Collectors.toList()))
+                .thenApply(keys -> {
+                    Map<ByteArrayWrapper, Integer> res = new HashMap<>();
+                    res.put(new ByteArrayWrapper(cap.getMapKey()), ROOT);
+                    for (Pair<ByteArrayWrapper, Integer> k : keys)
+                        res.put(k.left, k.right);
+                    return res;
+                });
+    }
+
+    /** The children in those of the given nodes this version has. */
+    CompletableFuture<Map<String, NamedRelativeCapability>> entriesIn(Collection<Integer> ids) {
+        return fetch(ids, false).thenApply(x -> {
+            Map<String, NamedRelativeCapability> res = new HashMap<>();
+            for (int id : ids) {
+                BPlusTree.Node n = nodes.get(id);
+                if (n == null || ! n.isLeaf())
+                    continue;
+                BPlusTree.LeafNode leaf = (BPlusTree.LeafNode) n;
+                for (int i = 0; i < leaf.keyCount; i++)
+                    res.put(leaf.keys[i], (NamedRelativeCapability) leaf.values[i]);
+            }
+            return res;
+        });
+    }
+
+    /** Set each name to its link, or remove it if it has none. */
+    CompletableFuture<Snapshot> apply(Snapshot base,
+                                      Committer committer,
+                                      Map<String, Optional<NamedRelativeCapability>> changes,
+                                      WritableAbsoluteCapability us,
+                                      SigningPrivateKeyAndPublicHash signer,
+                                      SafeRandom random,
+                                      Hasher hasher) {
+        return prefetch(changes.keySet())
+                .thenCompose(x -> run(t -> {
+                    for (Map.Entry<String, Optional<NamedRelativeCapability>> e : changes.entrySet()) {
+                        if (e.getValue().isPresent())
+                            t.put(e.getKey(), e.getValue().get());
+                        else
+                            t.remove(e.getKey());
+                    }
                     return true;
                 }))
                 .thenCompose(p -> commit(p.right, base, committer, us, signer, random, hasher));

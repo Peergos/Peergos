@@ -284,4 +284,86 @@ public class DirTreeTests {
         check(user, "a", a, r);
         check(user, "b", b, r);
     }
+
+    private static void uploadVia(FileWrapper staleDir, UserContext user, String name) {
+        staleDir.uploadOrReplaceFile(name, AsyncReader.build(new byte[10]), 0, 10, user.network, crypto, x -> {}).join();
+    }
+
+    private static void delete(UserContext user, String dir, String name) {
+        Path path = PathUtil.get(user.username, dir, name);
+        user.getByPath(path).join().get().remove(dir(user, dir), path, user).join();
+    }
+
+    /** Device a adds to a directory while holding a version from before device b changed it. */
+    private static Pair<UserContext, FileWrapper> staleDevice(List<String> initial, int perBlob) {
+        CryptreeNode.setMaxChildLinkPerBlob(perBlob);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext a = newUser();
+        a.getUserRoot().join().mkdir("d", network, false, a.mirrorBatId(), crypto).join();
+        upload(a, "d", initial);
+        return new Pair<>(a, dir(a, "d"));
+    }
+
+    @Test
+    public void concurrentAddsToOneLeafMerge() {
+        List<String> initial = List.of("f0", "f1", "f2");
+        Pair<UserContext, FileWrapper> a = staleDevice(initial, 500);
+        UserContext b = signIn(a.left.username);
+        upload(b, "d", List.of("fromB"));
+        uploadVia(a.right, a.left, "fromA");
+
+        Set<String> expected = new TreeSet<>(initial);
+        expected.addAll(List.of("fromA", "fromB"));
+        check(signIn(a.left.username), "d", expected, new Random(1));
+    }
+
+    @Test
+    public void concurrentSplitsMerge() {
+        List<String> initial = IntStream.range(0, 12).mapToObj(i -> "f" + (i * 10)).collect(Collectors.toList());
+        Pair<UserContext, FileWrapper> a = staleDevice(initial, 4);
+        UserContext b = signIn(a.left.username);
+        List<String> fromB = IntStream.range(0, 12).mapToObj(i -> "f" + (i * 10 + 3)).collect(Collectors.toList());
+        upload(b, "d", fromB);
+        List<String> fromA = IntStream.range(0, 6).mapToObj(i -> "f" + (i * 20 + 7)).collect(Collectors.toList());
+        for (String name : fromA)
+            uploadVia(a.right, a.left, name);
+
+        Set<String> expected = new TreeSet<>(initial);
+        expected.addAll(fromB);
+        expected.addAll(fromA);
+        check(signIn(a.left.username), "d", expected, new Random(2));
+    }
+
+    @Test
+    public void concurrentAddAndDeleteMerge() {
+        List<String> initial = IntStream.range(0, 10).mapToObj(i -> "f" + i).collect(Collectors.toList());
+        Pair<UserContext, FileWrapper> a = staleDevice(initial, 4);
+        UserContext b = signIn(a.left.username);
+        for (String name : List.of("f1", "f2", "f3", "f4"))
+            delete(b, "d", name);
+        uploadVia(a.right, a.left, "f25");
+
+        Set<String> expected = new TreeSet<>(initial);
+        expected.removeAll(List.of("f1", "f2", "f3", "f4"));
+        expected.add("f25");
+        check(signIn(a.left.username), "d", expected, new Random(3));
+    }
+
+    @Test
+    public void concurrentAddsOfOneNameConflict() {
+        List<String> initial = List.of("f0", "f1", "f2");
+        Pair<UserContext, FileWrapper> a = staleDevice(initial, 500);
+        UserContext b = signIn(a.left.username);
+        upload(b, "d", List.of("same"));
+        try {
+            uploadVia(a.right, a.left, "same");
+            Assert.fail("Adding a name both devices added should conflict");
+        } catch (Exception expected) {}
+
+        Set<String> expected = new TreeSet<>(initial);
+        expected.add("same");
+        UserContext reader = signIn(a.left.username);
+        check(reader, "d", expected, new Random(4));
+        Assert.assertEquals(0, dir(reader, "d").getChild("same", crypto.hasher, network).join().get().getSize());
+    }
 }

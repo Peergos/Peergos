@@ -23,6 +23,13 @@ import java.util.stream.Collectors;
 
 public class ChampUtil {
 
+    /** Both sides of a merge changed the same key */
+    public static class ConcurrentModification extends IllegalStateException {
+        public ConcurrentModification() {
+            super("Concurrent modification of a file or directory!");
+        }
+    }
+
     public static <V extends Cborable> CompletableFuture<Pair<Champ<V>, Multihash>> merge(
             PublicKeyHash owner,
             SigningPrivateKeyAndPublicHash writer,
@@ -50,7 +57,7 @@ public class ChampUtil {
                 .thenCompose(x -> {
                     ourChangedKeys.retainAll(remoteChangedKeys);
                     if (! ourChangedKeys.isEmpty())
-                        throw new IllegalStateException("Concurrent modification of a file or directory!");
+                        throw new ConcurrentModification();
                     return updated.map(h -> storage.get(owner, (Cid)h, Optional.empty()))
                             .orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()))
                             .thenApply(rawOpt -> rawOpt.map(y -> Champ.fromCbor(y, fromCbor)))

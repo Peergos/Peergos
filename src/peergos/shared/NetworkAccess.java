@@ -432,14 +432,9 @@ public class NetworkAccess {
                             return Futures.errored(t);
                         return WriterData.getWriterData(owner, (Cid) e.hash.get(), Optional.empty(), dhtClient)
                                 .thenCompose(original -> WriterData.getWriterData(owner, (Cid) actualExisting.get(), Optional.empty(), dhtClient)
-                                                .thenCompose(remote -> ChampUtil.merge(owner, w,
-                                                                MaybeMultihash.of(original.props.get().tree.get()),
-                                                                MaybeMultihash.of(updated.get().tree.get()),
-                                                                MaybeMultihash.of(remote.props.get().tree.get()),
-                                                                Optional.empty(), tid, ChampWrapper.BIT_WIDTH,
-                                                                ChampWrapper.MAX_HASH_COLLISIONS_PER_LEVEL, x -> Futures.of(x.data),
-                                                                c -> (CborObject.CborMerkleLink)c, dhtClient, hasher)
-                                                        .thenApply(p -> remote.props.get().withChamp(p.right))))
+                                                .thenCompose(remote -> mergeWriterData(owner, w, original,
+                                                        new CommittedWriterData(MaybeMultihash.empty(), updated.get(), e.sequence),
+                                                        remote, tid, dhtClient)))
                                 .thenCompose(newWD -> {
                                     // 1. write the new writer data for the merged champs
                                     // 2. commit the new pointer
@@ -452,6 +447,28 @@ public class NetworkAccess {
                     }
                     return Futures.errored(t);
                 });
+    }
+
+    /** Our changes since original, made on remote. If both changed the same chunks, they must all be directory tree
+     *  nodes, and no child name changed on both sides. */
+    protected CompletableFuture<WriterData> mergeWriterData(PublicKeyHash owner,
+                                                            SigningPrivateKeyAndPublicHash w,
+                                                            CommittedWriterData original,
+                                                            CommittedWriterData updated,
+                                                            CommittedWriterData remote,
+                                                            TransactionId tid,
+                                                            ContentAddressedStorage storage) {
+        return Futures.asyncExceptionally(() -> ChampUtil.merge(owner, w,
+                                MaybeMultihash.of(original.props.get().tree.get()),
+                                MaybeMultihash.of(updated.props.get().tree.get()),
+                                MaybeMultihash.of(remote.props.get().tree.get()),
+                                Optional.empty(), tid, ChampWrapper.BIT_WIDTH,
+                                ChampWrapper.MAX_HASH_COLLISIONS_PER_LEVEL, x -> Futures.of(x.data),
+                                c -> (CborObject.CborMerkleLink) c, storage, hasher)
+                        .thenApply(p -> remote.props.get().withChamp(p.right)),
+                t -> Exceptions.getRootCause(t) instanceof ChampUtil.ConcurrentModification ?
+                        DirTreeMerge.merge(owner, w, original, updated, remote, tid, this) :
+                        Futures.errored(t));
     }
 
     public CompletableFuture<Boolean> commit(PublicKeyHash owner) {
