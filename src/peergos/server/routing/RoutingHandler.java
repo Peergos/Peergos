@@ -43,7 +43,7 @@ public class RoutingHandler implements HttpHandler {
     public static final RateLimits.Rate INTRODUCTIONS = new RateLimits.Rate(4, 15 * 60_000);
     public static final int MAX_INTRODUCTION = 64 * 1024, MAX_INTRODUCED = 16;
     private static final Set<String> METHODS = Set.of("announce", "records", "records-of", "page", "summaries",
-            "children", "states", "states-in", "offer", "vouches", "introduce");
+            "children", "states", "states-in", "offer", "vouches", "introduce", "legacy-state");
     private static final Multihash POOL = new Multihash(Multihash.Type.id, new byte[0]);
 
     private final RoutingNode node;
@@ -60,6 +60,14 @@ public class RoutingHandler implements HttpHandler {
     /** @param vouches whether this server, as a relay, vouches for a server it relays for */
     public RoutingHandler(RoutingNode node, Predicate<Multihash> vouches) {
         this(node, vouches, System::currentTimeMillis);
+    }
+
+    private volatile Function<Cid, Optional<byte[]>> legacyStates = pin -> Optional.empty();
+
+    /** Serves the pinned states of the PKI this server holds, so a server can fetch a release's pin from any. */
+    public RoutingHandler serveLegacyStates(Function<Cid, Optional<byte[]>> states) {
+        this.legacyStates = states;
+        return this;
     }
 
     public RoutingHandler(RoutingNode node, Predicate<Multihash> vouches, LongSupplier clock) {
@@ -140,6 +148,7 @@ public class RoutingHandler implements HttpHandler {
                 return proven ? scans.tryTake(caller, scanCost) : unproven(unprovenScans, scansShare, caller, scanCost);
             }
             case "page":
+            case "legacy-state":
                 return proven ? pages.tryTake(caller) : unproven(unprovenPages, pagesShare, caller, 1);
             case "records":
             case "records-of":
@@ -248,6 +257,9 @@ public class RoutingHandler implements HttpHandler {
             }
             case "vouches":
                 return new CborObject.CborBoolean(vouches.test(Subject.fromCbor(m.get("s")).id));
+            case "legacy-state":
+                return new CborObject.CborByteArray(legacyStates.apply(Cid.cast(m.getByteArray("h")))
+                        .orElseThrow(() -> new IllegalStateException("No such pinned state here")));
             case "introduce": {
                 List<SignedRecord> own = m.getList("r", RecordType::untag);
                 if (own.size() > MAX_INTRODUCED)

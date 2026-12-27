@@ -200,6 +200,8 @@ public class RoutingDaemonTests {
             byte[] state = new LegacyState(writerData, List.of()).serialize();
             Files.write(legacy, state);
             Cid pinned = LegacyImport.hash(state, crypto);
+            // as the pki node's export keeps it; the other server has only the pin, and fetches the state by it
+            RoutingService.keepLegacyState(pkiArgs, state, crypto);
 
             int proxyTargetPort = TestPorts.getPort(), ipfsApiPort = TestPorts.getPort(), swarmPort = TestPorts.getTcpAndUdpPort();
             Args nodeArgs = UserTests.buildArgs()
@@ -217,7 +219,6 @@ public class RoutingDaemonTests {
                     .with(RoutingService.ARG_ROUTING_LOG.name, "true")
                     .with(RoutingService.ARG_ROUTING_WORK_BITS.name, "16")
                     .with(RoutingService.ARG_ROUTING_PEERS.name, pkiNodeId.toString())
-                    .with(RoutingService.ARG_ROUTING_LEGACY_STATE.name, legacy.toString())
                     .with(RoutingService.ARG_ROUTING_LEGACY_STATE_HASH.name, pinned.toString());
             dirs.add(nodeArgs);
             ServerProcesses node = Main.PEERGOS.main(nodeArgs);
@@ -225,7 +226,8 @@ public class RoutingDaemonTests {
             Multihash nodeId = node.localApi.storage.id().get().bareMultihash();
 
             JdbcRoutingStore nodeStore = store(nodeArgs), pkiStore = store(pkiArgs);
-            Assert.assertTrue("the peergos user is imported as legacy", nodeStore.getLegacy(Subject.identity(peergosId)).isPresent());
+            waitFor("the peergos user is imported as legacy", () -> nodeStore.getLegacy(Subject.identity(peergosId)).isPresent(), 180_000);
+            Assert.assertArrayEquals("and the server keeps the state to serve", state, RoutingService.legacyState(nodeArgs, pinned, crypto).get());
             waitFor("the server learns the pki's records", () -> ! nodeStore.get(Subject.server(pkiNodeId)).isEmpty(), 60_000);
             waitFor("the pki learns the server's records", () -> ! pkiStore.get(Subject.server(nodeId)).isEmpty(), 180_000);
         } finally {

@@ -187,4 +187,10 @@ public class HttpRoutingPeer implements RoutingPeer {
         return call("vouches", Map.of("s", Subject.server(server.bareMultihash())))
                 .thenApply(res -> ((CborObject.CborBoolean) res).value);
     }
+
+    @Override
+    public CompletableFuture<byte[]> legacyState(Cid pin) {
+        return call("legacy-state", Map.of("h", new CborObject.CborByteArray(pin.toBytes())))
+                .thenApply(res -> ((CborObject.CborByteArray) res).value);
+    }
 }

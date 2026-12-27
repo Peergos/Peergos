@@ -1335,7 +1335,8 @@ public class Main extends Builder {
                             p2pAPI.startRoutingApi(new RoutingHandler(routing.node, server -> Optional.ofNullable(ipfsWrapper)
                                     .flatMap(IpfsWrapper::relays)
                                     .map(r -> r.vouchesFor(server))
-                                    .orElse(false)));
+                                    .orElse(false))
+                                    .serveLegacyStates(pin -> RoutingService.legacyState(a, pin, crypto)));
                             localStorage.setIdentityKeys(identityRouting.keys(routing.lookup));
                             Optional<Hints> hints = Optional.ofNullable(ipfsWrapper).flatMap(IpfsWrapper::addressBook)
                                     .map(book -> new Hints(book, routing.node, routing.server.peerId, ipfsWrapper.swarmAddresses(), Hints::interfaceAddresses));

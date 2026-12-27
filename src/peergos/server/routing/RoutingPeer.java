@@ -103,4 +103,9 @@ public interface RoutingPeer {
     default CompletableFuture<Boolean> vouches(Multihash server) {
         return Futures.of(false);
     }
+
+    /** A pinned state of the PKI this server holds, by its hash. */
+    default CompletableFuture<byte[]> legacyState(Cid pin) {
+        return Futures.errored(new UnsupportedOperationException());
+    }
 }

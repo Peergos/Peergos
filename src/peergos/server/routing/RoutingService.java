@@ -21,6 +21,7 @@ import java.nio.file.*;
 import java.sql.Connection;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 import java.util.function.*;
 import java.util.logging.*;
 import java.util.stream.*;
@@ -47,9 +48,9 @@ public class RoutingService {
     public static final Command.Arg ARG_ROUTING_INCEPTIONS_PER_DAY = new Command.Arg("routing-inceptions-per-day",
             "New inceptions taken per day from each address bucket, at least: more as the log grows", false, "" + RateLimits.DEFAULT_INCEPTIONS_PER_DAY);
     public static final Command.Arg ARG_ROUTING_LEGACY_STATE = new Command.Arg("routing-legacy-state",
-            "Path to the PKI's final state, imported as legacy records", false);
+            "Path to a copy of a pinned PKI state, used rather than fetching it if its hash is a pin", false);
     public static final Command.Arg ARG_ROUTING_LEGACY_STATE_HASH = new Command.Arg("routing-legacy-state-hash",
-            "The pinned hash of the PKI's final state", false);
+            "Test networks only: a pin of the PKI's state to import instead of the release's", false);
 
     public static final Command.Arg ARG_ROUTING_MODE = new Command.Arg("routing-mode",
             "compact, verifying every record and keeping it without its signature, archival, keeping every record " +
@@ -151,10 +152,13 @@ public class RoutingService {
         int threads = a.getInt(ARG_ROUTING_POW_THREADS.name, Math.max(1, Runtime.getRuntime().availableProcessors() / 2));
         Optional<CuckooCycle> testWork = a.getOptionalArg(ARG_ROUTING_WORK_BITS.name)
                 .map(bits -> new CuckooCycle(Integer.parseInt(bits), 0));
+        List<Multihash> legacySources = new ArrayList<>(List.of(Builder.getPkiServerId(a).bareMultihash()));
+        legacySources.addAll(peerIds(a, ARG_ROUTING_PEERS));
+        AtomicBoolean legacyDone = new AtomicBoolean(true);
         ServerRouting server = ServerRouting.start(store, ServerSigningKeys.fromLibp2p(priv, crypto.signer),
                 ServerRouting.committedNext(ids, current, crypto), crypto,
                 testWork.orElse(CuckooCycle.IDENTITY), testWork.orElse(CuckooCycle.SERVER), threads,
-                replica -> importLegacy(a, replica, storage, crypto), s -> {});
+                replica -> legacyDone.set(importLegacy(a, replica, storage, crypto, legacySources, p2p)), s -> {});
         if (mode == ServerAddresses.Mode.Compact)
             server.replica.compact(server.peerId);
         List<String> announced = a.getOptionalArg("ipfs-announce-addresses")
@@ -216,6 +220,12 @@ public class RoutingService {
                         return;
             }), 0, SYNC_MILLIS, TimeUnit.MILLISECONDS);
         addressTimer.scheduleWithFixedDelay(() -> run(addresses::refresh), 0, ADDRESS_MILLIS, TimeUnit.MILLISECONDS);
+        if (! legacyDone.get())
+            // a pin's state that couldn't be found at start, as when the pki node wasn't reachable yet
+            addressTimer.scheduleWithFixedDelay(() -> run(() -> {
+                if (! legacyDone.get())
+                    legacyDone.set(importLegacy(a, server.replica, storage, crypto, legacySources, p2p));
+            }), LEGACY_RETRY_MILLIS, LEGACY_RETRY_MILLIS, TimeUnit.MILLISECONDS);
         reachability.ifPresent(r -> r.addListener(state -> addressTimer.execute(() -> run(addresses::refresh))));
         LOG.info("Routing log started for " + server.peerId + (light ?
                 " as a light server asking " + peers.size() + " full nodes" :
@@ -232,22 +242,103 @@ public class RoutingService {
         }
     }
 
-    private static void importLegacy(Args a, RoutingReplica replica, DeletableContentAddressedStorage storage, Crypto crypto) {
-        Optional<String> path = a.getOptionalArg(ARG_ROUTING_LEGACY_STATE.name);
-        Optional<String> hash = a.getOptionalArg(ARG_ROUTING_LEGACY_STATE_HASH.name);
-        if (path.isEmpty() || hash.isEmpty())
-            return;
+    private static final long LEGACY_RETRY_MILLIS = 60_000;
+
+    private static Path legacyStates(Args a) {
+        return a.getPeergosDir().resolve("legacy-states");
+    }
+
+    /** A pinned state this server holds, to import or to serve to others. */
+    public static Optional<byte[]> legacyState(Args a, Cid pin, Crypto crypto) {
         try {
-            byte[] raw = Files.readAllBytes(Paths.get(path.get()));
-            Cid pinned = Cid.decode(hash.get());
-            LegacyState state = LegacyState.fromCbor(peergos.shared.cbor.CborObject.fromByteArray(raw));
-            PublicKeyHash pkiOwner = PublicKeyHash.fromString(a.getArg("peergos.identity.hash"));
-            Multihash pki = Builder.getPkiServerId(a).bareMultihash();
-            List<Multihash> sources = List.of(new Cid(1, Cid.Codec.LibP2pKey, pki.type, pki.getHash()));
-            LegacyImport.run(raw, pinned, LegacyImport.chains(state, pkiOwner, sources, storage, crypto), storage, replica, crypto);
-        } catch (Exception e) {
-            throw new IllegalStateException("Legacy import failed, so the routing log is not started: " + e.getMessage(), e);
+            Path p = legacyStates(a).resolve(pin.toString());
+            if (! Files.exists(p))
+                return Optional.empty();
+            byte[] raw = Files.readAllBytes(p);
+            return LegacyImport.hash(raw, crypto).equals(pin) ? Optional.of(raw) : Optional.empty();
+        } catch (IOException e) {
+            return Optional.empty();
         }
+    }
+
+    public static void keepLegacyState(Args a, byte[] raw, Crypto crypto) throws IOException {
+        Path dir = legacyStates(a);
+        Files.createDirectories(dir);
+        Files.write(dir.resolve(LegacyImport.hash(raw, crypto).toString()), raw);
+    }
+
+    /** The release's pins, or a test network's own. */
+    private static List<Cid> pins(Args a) {
+        return a.getOptionalArg(ARG_ROUTING_LEGACY_STATE_HASH.name)
+                .map(h -> List.of(Cid.decode(h)))
+                .orElse(LegacyPins.PINS);
+    }
+
+    /** Imports, in order, each pin after the one imported last, fetching each state by its hash from the pki node or
+     *  a sync peer when this server holds no copy.
+     *
+     * @return whether every pin is imported; if not, a state couldn't be found, and the rest wait for a later try
+     */
+    private static boolean importLegacy(Args a,
+                                        RoutingReplica replica,
+                                        DeletableContentAddressedStorage storage,
+                                        Crypto crypto,
+                                        List<Multihash> sources,
+                                        HttpPoster p2p) {
+        List<Cid> pins = pins(a);
+        if (pins.isEmpty())
+            return true;
+        Optional<byte[]> last = replica.store().getMeta(LegacyImport.META_KEY);
+        if (last.map(l -> Arrays.equals(l, pins.get(pins.size() - 1).toBytes())).orElse(false))
+            return true;
+        int from = 0;
+        for (int i = 0; i < pins.size(); i++)
+            if (last.isPresent() && Arrays.equals(last.get(), pins.get(i).toBytes()))
+                from = i + 1;
+        PublicKeyHash pkiOwner = PublicKeyHash.fromString(a.getArg("peergos.identity.hash"));
+        Multihash pki = Builder.getPkiServerId(a).bareMultihash();
+        for (Cid pin : pins.subList(from, pins.size())) {
+            Optional<byte[]> raw = findLegacyState(a, pin, crypto, sources, p2p);
+            if (raw.isEmpty()) {
+                LOG.warning("Can't find the PKI state pinned as " + pin + " yet, will try again");
+                return false;
+            }
+            try {
+                keepLegacyState(a, raw.get(), crypto);
+                LegacyState state = LegacyState.fromCbor(peergos.shared.cbor.CborObject.fromByteArray(raw.get()));
+                List<Multihash> blocks = List.of(new Cid(1, Cid.Codec.LibP2pKey, pki.type, pki.getHash()));
+                LegacyImport.run(raw.get(), pin, LegacyImport.chains(state, pkiOwner, blocks, storage, crypto), storage, replica, crypto);
+            } catch (Exception e) {
+                throw new IllegalStateException("Legacy import of " + pin + " failed, so the routing log is not started: " + e.getMessage(), e);
+            }
+        }
+        return true;
+    }
+
+    private static Optional<byte[]> findLegacyState(Args a, Cid pin, Crypto crypto, List<Multihash> sources, HttpPoster p2p) {
+        Optional<byte[]> held = legacyState(a, pin, crypto);
+        if (held.isPresent())
+            return held;
+        Optional<String> path = a.getOptionalArg(ARG_ROUTING_LEGACY_STATE.name);
+        if (path.isPresent())
+            try {
+                byte[] raw = Files.readAllBytes(Paths.get(path.get()));
+                if (LegacyImport.hash(raw, crypto).equals(pin))
+                    return Optional.of(raw);
+            } catch (IOException e) {
+                LOG.warning("Couldn't read " + path.get() + ": " + e.getMessage());
+            }
+        for (Multihash source : sources)
+            try {
+                byte[] raw = new HttpRoutingPeer(source, p2p).legacyState(pin)
+                        .orTimeout(RoutingNode.PAGE_TIMEOUT_SECONDS, TimeUnit.SECONDS).join();
+                if (LegacyImport.hash(raw, crypto).equals(pin))
+                    return Optional.of(raw);
+                LOG.warning(source + " sent a state other than the pin " + pin);
+            } catch (Exception e) {
+                LOG.info("Couldn't fetch the pinned state " + pin + " from " + source + ": " + e.getMessage());
+            }
+        return Optional.empty();
     }
 
     /** Writes the PKI's state as of its current WriterData, with the rotations of every server its claims name. */
@@ -272,6 +363,7 @@ public class RoutingService {
         });
         byte[] raw = state.serialize();
         Files.write(Paths.get(path.get()), raw);
+        keepLegacyState(a, raw, crypto);
         LOG.info("Wrote the PKI's legacy state for " + chains.size() + " users and " + state.servers.size() +
                 " server rotations to " + path.get() + ", hash " + LegacyImport.hash(raw, crypto));
     }
