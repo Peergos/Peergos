@@ -520,6 +520,16 @@ public class DirTree {
         }
     }
 
+    /** The number of children, counted only up to limit, as a chunked directory's first chunk holds at most that many. */
+    public CompletableFuture<Integer> countUpTo(int limit) {
+        return run(t -> {
+            int n = 0;
+            for (Iterator<BPlusTree.Entry<NamedRelativeCapability>> it = t.iterator(); n < limit && it.hasNext(); it.next())
+                n++;
+            return n;
+        }).thenApply(p -> p.left);
+    }
+
     private <T> CompletableFuture<Pair<T, Overlay>> run(Function<BPlusTree<NamedRelativeCapability>, T> op) {
         Overlay o = new Overlay();
         T res;

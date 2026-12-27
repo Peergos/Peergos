@@ -463,4 +463,18 @@ public class DirTreeTests {
         Snapshot version = user.getUserRoot().join().version;
         return network.getMetadata(version.get(cap.writer), cap).join().isPresent();
     }
+
+    /** As for chunks, the count stops at what one chunk holds. */
+    @Test
+    public void childCount() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("n", network, false, user.mirrorBatId(), crypto).join();
+        Assert.assertEquals(0, (int) dir(user, "n").getDirectChildrenCount(network).join());
+        upload(user, "n", List.of("a", "b", "c"));
+        Assert.assertEquals(3, (int) dir(user, "n").getDirectChildrenCount(network).join());
+        upload(user, "n", IntStream.range(0, 20).mapToObj(i -> "m" + i).collect(Collectors.toList()));
+        Assert.assertEquals(4, (int) dir(user, "n").getDirectChildrenCount(network).join());
+    }
 }

@@ -311,6 +311,9 @@ public class FileWrapper {
         ensureUnmodified();
         if (!this.isDirectory())
             return CompletableFuture.completedFuture(0);
+        if (pointer.fileAccess.isDirTree(pointer.capability.rBaseKey))
+            return DirTree.load(pointer.fileAccess, pointer.capability, version, network)
+                    .thenCompose(t -> t.countUpTo(CryptreeNode.getMaxChildLinksPerBlob()));
         return pointer.fileAccess.getDirectChildrenCapabilities(pointer.capability, version, network)
                 .thenApply(Set::size);
     }
