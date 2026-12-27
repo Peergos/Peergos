@@ -16,12 +16,14 @@ import java.util.stream.*;
 public class DirTreeTests {
     private static final Crypto crypto = Main.initCrypto();
     private static NetworkAccess network;
+    private static int port;
 
     @BeforeClass
     public static void init() throws Exception {
         Args args = UserTests.buildArgs().with("useIPFS", "false");
         Main.PKI_INIT.main(args);
-        network = Builder.buildLocalJavaNetworkAccess(args.getInt("port")).get();
+        port = args.getInt("port");
+        network = Builder.buildLocalJavaNetworkAccess(port).get();
     }
 
     @After
@@ -219,6 +221,45 @@ public class DirTreeTests {
         vNames.remove("c3");
         check(user, "v", vNames, r);
         assertGone(user, "v", oldV);
+    }
+
+    private static UserContext signIn(String username) {
+        return PeergosNetworkUtils.ensureSignedUp(username, "password", Builder.buildLocalJavaNetworkAccess(port).join(), crypto);
+    }
+
+    private static Set<String> names(UserContext user, String dir) {
+        return dir(user, dir).getChildren(crypto.hasher, user.network).join().stream()
+                .map(FileWrapper::getName)
+                .collect(Collectors.toSet());
+    }
+
+    /** A device without trees appends a chunk to a directory whose last chunk is full, while another converts it from
+     *  the state before. The conversion must conflict, not drop the new chunk. */
+    @Test
+    public void conversionConflictsWithAConcurrentAppend() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        UserContext a = newUser();
+        a.getUserRoot().join().mkdir("d", network, false, a.mirrorBatId(), crypto).join();
+        List<String> names = IntStream.range(0, 8).mapToObj(i -> "f" + i).collect(Collectors.toList());
+        upload(a, "d", names);
+        UserContext b = signIn(a.username);
+        FileWrapper staleDir = dir(a, "d");
+
+        upload(b, "d", List.of("fromB"));
+        DirTree.setNewDirsAreTrees(true);
+        try {
+            staleDir.uploadOrReplaceFile("fromA", AsyncReader.build(new byte[10]), 0, 10, a.network, crypto, x -> {}).join();
+            Assert.fail("The conversion should conflict with the append");
+        } catch (Exception expected) {}
+
+        Set<String> expected = new TreeSet<>(names);
+        expected.add("fromB");
+        Assert.assertEquals(expected, names(signIn(a.username), "d"));
+
+        UserContext retry = signIn(a.username);
+        dir(retry, "d").uploadOrReplaceFile("fromA", AsyncReader.build(new byte[10]), 0, 10, retry.network, crypto, x -> {}).join();
+        expected.add("fromA");
+        check(signIn(a.username), "d", expected, new Random(1));
     }
 
     @Test

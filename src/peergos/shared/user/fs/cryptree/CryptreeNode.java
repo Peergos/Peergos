@@ -1265,23 +1265,27 @@ public class CryptreeNode implements Cborable {
                                                             Optional<BatId> mirrorBat,
                                                             NetworkAccess network,
                                                             Crypto crypto) {
-        return addChildrenAndCommit(current, committer, targetCAPs, us, signer, mirrorBat, network, crypto, startWalk(us));
-    }
-
-    private CompletableFuture<Snapshot> addChildrenAndCommit(Snapshot current,
-                                                             Committer committer,
-                                                             List<NamedRelativeCapability> targetCAPs,
-                                                             WritableAbsoluteCapability us,
-                                                             SigningPrivateKeyAndPublicHash signer,
-                                                             Optional<BatId> mirrorBat,
-                                                             NetworkAccess network,
-                                                             Crypto crypto,
-                                                             Set<Location> seen) {
         if (targetCAPs.isEmpty())
             return Futures.of(current);
         if (isDirTree(us.rBaseKey) || upgradesToTree(us.rBaseKey))
-            return DirTree.forWrite(this, current, committer, us, signer, network, crypto.random, crypto.hasher)
-                    .thenCompose(p -> p.right.add(p.left, committer, targetCAPs, us, signer, crypto.random, crypto.hasher));
+            return DirTree.forWrite(us, current, committer, signer, network, crypto.random, crypto.hasher)
+                    .thenCompose(t -> t.isPresent() ?
+                            t.get().right.add(t.get().left, committer, targetCAPs, us, signer, crypto.random, crypto.hasher) :
+                            addChildrenToChunks(current, committer, targetCAPs, us, signer, mirrorBat, network, crypto, startWalk(us)));
+        return addChildrenToChunks(current, committer, targetCAPs, us, signer, mirrorBat, network, crypto, startWalk(us));
+    }
+
+    private CompletableFuture<Snapshot> addChildrenToChunks(Snapshot current,
+                                                            Committer committer,
+                                                            List<NamedRelativeCapability> targetCAPs,
+                                                            WritableAbsoluteCapability us,
+                                                            SigningPrivateKeyAndPublicHash signer,
+                                                            Optional<BatId> mirrorBat,
+                                                            NetworkAccess network,
+                                                            Crypto crypto,
+                                                            Set<Location> seen) {
+        if (targetCAPs.isEmpty())
+            return Futures.of(current);
         // This assumes that the new child names do not already exist in this dir
         // Make sure subsequent blobs use a different transaction to obscure linkage of different parts of this dir
         return getDirectChildren(us, current, network).thenCompose(children -> {
@@ -1291,7 +1295,7 @@ public class CryptreeNode implements Cborable {
                     if (nextMetablob.isPresent()) {
                         AbsoluteCapability nextPointer = nextMetablob.get().capability;
                         CryptreeNode nextBlob = nextMetablob.get().fileAccess;
-                        return nextBlob.addChildrenAndCommit(current, committer, targetCAPs,
+                        return nextBlob.addChildrenToChunks(current, committer, targetCAPs,
                                 nextPointer.toWritable(us.wBaseKey.get()), signer, mirrorBat, network, crypto, seen);
                     } else {
                         // first fill this directory, then overflow into a new one
@@ -1300,7 +1304,7 @@ public class CryptreeNode implements Cborable {
                         List<NamedRelativeCapability> addToNext = targetCAPs.subList(freeSlots, targetCAPs.size());
                         return (addToUs.isEmpty() ?
                                 CompletableFuture.completedFuture(current) :
-                                addChildrenAndCommit(current, committer, addToUs, us, signer, mirrorBat, network, crypto, seen))
+                                addChildrenToChunks(current, committer, addToUs, us, signer, mirrorBat, network, crypto, seen))
                                 .thenCompose(newBase -> {
                                     // create and upload new metadata blob
                                     SymmetricKey nextSubfoldersKey = us.rBaseKey;
@@ -1325,9 +1329,9 @@ public class CryptreeNode implements Cborable {
                                                                 tid -> next.commit(newBase, committer, nextPointer, signer, network, tid)
                                                                         .thenCompose(updatedBase ->
                                                                                 network.getMetadata(updatedBase.get(nextPointer.writer), nextPointer)
-                                                                                        // nextChunkToChange recorded this location
-                                                                                        .thenCompose(nextOpt -> nextOpt.get().addChildrenAndCommit(updatedBase, committer, remaining,
-                                                                                                nextPointer, signer, mirrorBat, network, crypto, seen)))
+                                                                                        .thenCompose(nextOpt -> nextOpt.get().
+                                                                                                addChildrenToChunks(updatedBase, committer, remaining,
+                                                                                                        nextPointer, signer, mirrorBat, network, crypto, seen)))
                                                                 , network.dhtClient);
                                                     }));
                                 });
@@ -1458,12 +1462,14 @@ public class CryptreeNode implements Cborable {
                                                         SafeRandom random,
                                                         Hasher hasher) {
         if (isDirTree(ourPointer.rBaseKey) || upgradesToTree(ourPointer.rBaseKey))
-            return DirTree.forWrite(this, base, committer, ourPointer, signer, network, random, hasher)
-                    .thenCompose(p -> p.right.update(p.left, committer, childCasPairs, ourPointer, signer, random, hasher));
-        return updateChildLinks(base, committer, ourPointer, signer, childCasPairs, network, random, hasher, startWalk(ourPointer));
+            return DirTree.forWrite(ourPointer, base, committer, signer, network, random, hasher)
+                    .thenCompose(t -> t.isPresent() ?
+                            t.get().right.update(t.get().left, committer, childCasPairs, ourPointer, signer, random, hasher) :
+                            updateChunkLinks(base, committer, ourPointer, signer, childCasPairs, network, random, hasher, startWalk(ourPointer)));
+        return updateChunkLinks(base, committer, ourPointer, signer, childCasPairs, network, random, hasher, startWalk(ourPointer));
     }
 
-    private CompletableFuture<Snapshot> updateChildLinks(Snapshot base,
+    private CompletableFuture<Snapshot> updateChunkLinks(Snapshot base,
                                                          Committer committer,
                                                          WritableAbsoluteCapability ourPointer,
                                                          SigningPrivateKeyAndPublicHash signer,
@@ -1514,7 +1520,7 @@ public class CryptreeNode implements Cborable {
                                         if (! nextOpt.isPresent())
                                             throw new IllegalStateException("Child link not present!");
                                         WritableAbsoluteCapability writableNextPointer = nextOpt.get().capability.toWritable(ourPointer.wBaseKey.get());
-                                        return nextOpt.get().fileAccess.updateChildLinks(updated, committer,
+                                        return nextOpt.get().fileAccess.updateChunkLinks(updated, committer,
                                                 writableNextPointer, signer, remaining, network, random, hasher, seen);
                                     }));
         });
@@ -1530,10 +1536,13 @@ public class CryptreeNode implements Cborable {
                                                        NetworkAccess network,
                                                        SafeRandom random,
                                                        Hasher hasher) {
+        List<Pair<AbsoluteCapability, NamedAbsoluteCapability>> change = Arrays.asList(new Pair<>(oldCap, renamed));
         if (isDirTree(ourPointer.rBaseKey) || upgradesToTree(ourPointer.rBaseKey))
-            return DirTree.forWrite(this, base, committer, ourPointer, signer, network, random, hasher)
-                    .thenCompose(p -> p.right.rename(p.left, committer, oldName, oldCap, renamed, ourPointer, signer, random, hasher));
-        return updateChildLinks(base, committer, ourPointer, signer, Arrays.asList(new Pair<>(oldCap, renamed)), network, random, hasher);
+            return DirTree.forWrite(ourPointer, base, committer, signer, network, random, hasher)
+                    .thenCompose(t -> t.isPresent() ?
+                            t.get().right.rename(t.get().left, committer, oldName, oldCap, renamed, ourPointer, signer, random, hasher) :
+                            updateChunkLinks(base, committer, ourPointer, signer, change, network, random, hasher, startWalk(ourPointer)));
+        return updateChunkLinks(base, committer, ourPointer, signer, change, network, random, hasher, startWalk(ourPointer));
     }
 
     public CompletableFuture<Snapshot> removeChildren(Snapshot current,
@@ -1546,22 +1555,23 @@ public class CryptreeNode implements Cborable {
                                                       Hasher hasher) {
         if (isDirTree(ourPointer.rBaseKey) || upgradesToTree(ourPointer.rBaseKey)) {
             SigningPrivateKeyAndPublicHash signer = getSigner(ourPointer.rBaseKey, ourPointer.wBaseKey.get(), entryWriter);
-            return DirTree.forWrite(this, current, committer, ourPointer, signer, network, random, hasher)
-                    .thenCompose(p -> p.right.remove(p.left, committer, namedChildrenToRemove, ourPointer, signer, random, hasher));
+            return DirTree.forWrite(ourPointer, current, committer, signer, network, random, hasher)
+                    .thenCompose(t -> t.isPresent() ?
+                            t.get().right.remove(t.get().left, committer, namedChildrenToRemove, ourPointer, signer, random, hasher) :
+                            removeFromChunks(current, committer, namedChildrenToRemove, ourPointer, entryWriter, network, random, hasher, startWalk(ourPointer)));
         }
-        return removeChildren(current, committer, namedChildrenToRemove, ourPointer, entryWriter, network, random, hasher,
-                startWalk(ourPointer));
+        return removeFromChunks(current, committer, namedChildrenToRemove, ourPointer, entryWriter, network, random, hasher, startWalk(ourPointer));
     }
 
-    private CompletableFuture<Snapshot> removeChildren(Snapshot current,
-                                                       Committer committer,
-                                                       List<NamedAbsoluteCapability> namedChildrenToRemove,
-                                                       WritableAbsoluteCapability ourPointer,
-                                                       Optional<SigningPrivateKeyAndPublicHash> entryWriter,
-                                                       NetworkAccess network,
-                                                       SafeRandom random,
-                                                       Hasher hasher,
-                                                       Set<Location> seen) {
+    private CompletableFuture<Snapshot> removeFromChunks(Snapshot current,
+                                                         Committer committer,
+                                                         List<NamedAbsoluteCapability> namedChildrenToRemove,
+                                                         WritableAbsoluteCapability ourPointer,
+                                                         Optional<SigningPrivateKeyAndPublicHash> entryWriter,
+                                                         NetworkAccess network,
+                                                         SafeRandom random,
+                                                         Hasher hasher,
+                                                         Set<Location> seen) {
         List<AbsoluteCapability> childrenToRemove = namedChildrenToRemove.stream()
                 .map(n -> n.cap)
                 .collect(Collectors.toList());
@@ -1599,7 +1609,7 @@ public class CryptreeNode implements Cborable {
                                                 if (next.isEmpty())
                                                     throw new IllegalStateException("No subsequent dir chunk");
                                                 RetrievedCapability rc = next.get();
-                                                return rc.fileAccess.removeChildren(s, committer, remaining, nextChunkCap, Optional.of(signer), network, random, hasher, seen);
+                                                return rc.fileAccess.removeFromChunks(s, committer, remaining, nextChunkCap, Optional.of(signer), network, random, hasher, seen);
                                             });
                                 });
             });

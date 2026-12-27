@@ -990,6 +990,35 @@ public class NetworkAccess {
                         owner, mapKey, writer, tid));
     }
 
+    /** Write these chunks and remove those map keys in one commit, so a reader sees all of the change or none of it.
+     *  A chunk without a committed hash goes over whatever is at its map key.
+     */
+    public CompletableFuture<Snapshot> uploadChunks(Snapshot current,
+                                                    Committer committer,
+                                                    PublicKeyHash owner,
+                                                    SigningPrivateKeyAndPublicHash writer,
+                                                    List<Pair<byte[], CryptreeNode>> chunks,
+                                                    List<byte[]> toRemove,
+                                                    TransactionId tid) {
+        if (! current.versions.containsKey(writer.publicKeyHash))
+            throw new IllegalStateException("Trying to commit to incorrect writer!");
+        CommittedWriterData version = current.get(writer);
+        CompletableFuture<WriterData> res = Futures.of(version.props.get());
+        for (Pair<byte[], CryptreeNode> chunk : chunks)
+            res = res.thenCompose(wd -> dhtClient.put(owner, writer, chunk.right.serialize(), hasher, tid)
+                    .thenCompose(blobHash -> (chunk.right.committedHash().isPresent() ?
+                            Futures.of(chunk.right.committedHash()) :
+                            getIfTreePresent(wd, owner, writer.publicKeyHash, chunk.left))
+                            .thenCompose(existing -> tree.put(wd, owner, writer, chunk.left, existing, blobHash, tid))));
+        for (byte[] mapKey : toRemove)
+            res = res.thenCompose(wd -> getIfTreePresent(wd, owner, writer.publicKeyHash, mapKey)
+                    .thenCompose(existing -> existing.isPresent() ?
+                            tree.remove(wd, owner, writer, mapKey, existing, tid) :
+                            Futures.of(wd)));
+        return res.thenCompose(wd -> committer.commit(owner, writer, wd, version, tid))
+                .thenApply(committed -> current.withVersion(writer.publicKeyHash, committed.get(writer)));
+    }
+
     private CompletableFuture<MaybeMultihash> getIfTreePresent(WriterData wd, PublicKeyHash owner, PublicKeyHash writer, byte[] mapKey) {
         return wd.tree.isPresent() ? tree.get(wd, owner, writer, mapKey) : Futures.of(MaybeMultihash.empty());
     }

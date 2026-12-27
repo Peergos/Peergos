@@ -84,14 +84,15 @@ public class DirTree {
                     Collections.emptyList(), allocated, Collections.emptyList());
         }
 
-        /** This node with each entry replaced by the one of the same name in replacements. */
+        /** This node with each entry replaced by the one of the same name in replacements, and dropped if there is
+         *  none, as for a link to a child that no longer exists. */
         public NodeData withEntries(Collection<NamedRelativeCapability> replacements) {
             Map<String, NamedRelativeCapability> byName = new HashMap<>();
             for (NamedRelativeCapability r : replacements)
                 byName.put(r.name.name, r);
             List<NamedRelativeCapability> updated = entries.stream()
-                    .map(e -> Optional.ofNullable(byName.get(e.name.name))
-                            .orElseThrow(() -> new IllegalStateException("No replacement for " + e.name.name)))
+                    .map(e -> byName.get(e.name.name))
+                    .filter(Objects::nonNull)
                     .collect(Collectors.toList());
             return new NodeData(isLeaf, updated, prev, next, keys, children, allocated, free);
         }
@@ -198,7 +199,7 @@ public class DirTree {
     private final NetworkAccess network;
     private final Map<Integer, CryptreeNode> raw = new HashMap<>();
     private final Map<Integer, BPlusTree.Node> nodes = new HashMap<>();
-    private final Map<Integer, Pair<byte[], Optional<Bat>>> locations = new HashMap<>();
+    private final Map<Integer, Pair<byte[], Optional<Bat>>> locations = new ConcurrentHashMap<>();
     private final int allocated;
     private final List<Integer> free;
 
@@ -249,77 +250,103 @@ public class DirTree {
                         .thenApply(bat -> new Pair<>(mapKey, bat)));
     }
 
-    /** The tree of a directory about to be modified, rewriting it as a tree first if it is in chunks. */
-    static CompletableFuture<Pair<Snapshot, DirTree>> forWrite(CryptreeNode dir,
-                                                               Snapshot base,
-                                                               Committer committer,
-                                                               WritableAbsoluteCapability us,
-                                                               SigningPrivateKeyAndPublicHash signer,
-                                                               NetworkAccess network,
-                                                               SafeRandom random,
-                                                               Hasher hasher) {
-        if (dir.isDirTree(us.rBaseKey))
-            return load(dir, us, base, network).thenApply(t -> new Pair<>(base, t));
-        return convert(dir, base, committer, us, signer, network, random, hasher)
-                .thenCompose(s -> network.getMetadata(s.get(us.writer), us)
-                        .thenCompose(root -> load(root.orElseThrow(() -> new IllegalStateException("Converted directory not found")),
-                                us, s, network))
-                        .thenApply(t -> new Pair<>(s, t)));
+    /** The tree of the directory at us, about to be modified. Its root comes from base, not from a copy the caller
+     *  holds, which an earlier step of the same operation may have changed. A chunked directory is rewritten as a tree
+     *  first, unless two of its children share a name, which a tree can't hold, when this is empty.
+     */
+    static CompletableFuture<Optional<Pair<Snapshot, DirTree>>> forWrite(WritableAbsoluteCapability us,
+                                                                         Snapshot base,
+                                                                         Committer committer,
+                                                                         SigningPrivateKeyAndPublicHash signer,
+                                                                         NetworkAccess network,
+                                                                         SafeRandom random,
+                                                                         Hasher hasher) {
+        return current(us, base, network).thenCompose(dir -> {
+            if (dir.isDirTree(us.rBaseKey))
+                return load(dir, us, base, network).thenApply(t -> Optional.of(new Pair<>(base, t)));
+            return convert(dir, base, committer, us, signer, network, random, hasher)
+                    .thenCompose(converted -> converted.isEmpty() ?
+                            Futures.of(Optional.empty()) :
+                            current(us, converted.get(), network)
+                                    .thenCompose(root -> load(root, us, converted.get(), network))
+                                    .thenApply(t -> Optional.of(new Pair<>(converted.get(), t))));
+        });
     }
 
-    private static CompletableFuture<Snapshot> convert(CryptreeNode dir,
-                                                       Snapshot base,
-                                                       Committer committer,
-                                                       WritableAbsoluteCapability us,
-                                                       SigningPrivateKeyAndPublicHash signer,
-                                                       NetworkAccess network,
-                                                       SafeRandom random,
-                                                       Hasher hasher) {
+    private static CompletableFuture<CryptreeNode> current(AbsoluteCapability us, Snapshot version, NetworkAccess network) {
+        return network.getMetadata(version.get(us.writer), us)
+                .thenApply(opt -> opt.orElseThrow(() -> new IllegalStateException("Directory not found")));
+    }
+
+    private static CompletableFuture<Optional<Snapshot>> convert(CryptreeNode dir,
+                                                                 Snapshot base,
+                                                                 Committer committer,
+                                                                 WritableAbsoluteCapability us,
+                                                                 SigningPrivateKeyAndPublicHash signer,
+                                                                 NetworkAccess network,
+                                                                 SafeRandom random,
+                                                                 Hasher hasher) {
         List<NamedAbsoluteCapability> children = new ArrayList<>();
-        List<Pair<byte[], Optional<Bat>>> oldChunks = new ArrayList<>();
+        List<byte[]> oldChunks = new ArrayList<>();
         byte[] secret = random.randomBytes(SECRET_BYTES);
-        return walkChunks(dir, us, base, network, children, oldChunks)
-                .thenCompose(x -> locationOf(secret, 1, us.bat.isPresent(), hasher))
-                .thenCompose(next -> {
-                    CryptreeNode root = dir.withTreeRoot(us.rBaseKey, secret,
-                            RelativeCapability.buildSubsequentChunk(next.left, next.right, us.rBaseKey));
-                    DirTree t = new DirTree(root, us, secret, NodeData.emptyLeaf(Optional.of(1)), base, network);
-                    List<NamedRelativeCapability> sorted = children.stream()
-                            .map(c -> relative(us, c))
-                            .sorted(Comparator.comparing(c -> c.name.name))
-                            .collect(Collectors.toList());
-                    return t.run(tree -> {
-                        for (NamedRelativeCapability c : sorted)
-                            tree.put(c.name.name, c);
-                        return true;
-                    }).thenCompose(p -> {
-                        p.right.read(ROOT);
-                        p.right.dirty.add(ROOT);
-                        return t.commit(p.right, base, committer, us, signer, random, hasher);
-                    });
-                })
-                // only after the tree is committed, so a failure part way never loses a child
-                .thenCompose(s -> IpfsTransaction.call(us.owner,
-                        tid -> network.deleteAllChunksIfPresent(s, committer, us.owner, signer, oldChunks, tid),
-                        network.dhtClient));
+        return walkChunks(dir, us, base, network, children, oldChunks).thenCompose(end -> {
+            Set<String> names = new HashSet<>();
+            for (NamedAbsoluteCapability c : children)
+                if (! names.add(c.name.name))
+                    return Futures.of(Optional.<Snapshot>empty());
+            return locationOf(secret, 1, us.bat.isPresent(), hasher).thenCompose(next -> {
+                CryptreeNode root = dir.withTreeRoot(us.rBaseKey, secret,
+                        RelativeCapability.buildSubsequentChunk(next.left, next.right, us.rBaseKey));
+                DirTree t = new DirTree(root, us, secret, NodeData.emptyLeaf(Optional.of(1)), base, network);
+                List<NamedRelativeCapability> sorted = children.stream()
+                        .map(c -> relative(us, c))
+                        .sorted(Comparator.comparing(c -> c.name.name))
+                        .collect(Collectors.toList());
+                return t.run(tree -> {
+                    for (NamedRelativeCapability c : sorted)
+                        tree.put(c.name.name, c);
+                    return true;
+                }).thenCompose(p -> {
+                    p.right.read(ROOT);
+                    p.right.dirty.add(ROOT);
+                    // A client without trees adds a chunk at end when the last one is full, which nothing else here
+                    // writes. Writing there too makes the two commits conflict, rather than the chunk being lost.
+                    SymmetricKey parentKey = dir.getParentKey(us.rBaseKey);
+                    return CryptreeNode.createDir(MaybeMultihash.empty(), us.rBaseKey, us.wBaseKey.get(), Optional.empty(),
+                                    FileProperties.EMPTY, dir.getParentBlock(parentKey).parentLink, parentKey,
+                                    RelativeCapability.buildSubsequentChunk(random.randomBytes(RelativeCapability.MAP_KEY_LENGTH),
+                                            Optional.of(Bat.random(random)), us.rBaseKey),
+                                    new CryptreeNode.ChildrenLinks(Collections.emptyList()), end.right, dir.mirrorBatId(),
+                                    random, hasher)
+                            .thenCompose(blocker -> t.commit(p.right, base, committer, us, signer,
+                                    Collections.singletonList(new Pair<>(end.left, blocker)), oldChunks, random, hasher));
+                }).thenApply(Optional::of);
+            });
+        });
     }
 
-    private static CompletableFuture<Boolean> walkChunks(CryptreeNode chunk,
-                                                         AbsoluteCapability cap,
-                                                         Snapshot version,
-                                                         NetworkAccess network,
-                                                         List<NamedAbsoluteCapability> children,
-                                                         List<Pair<byte[], Optional<Bat>>> chunks) {
+    /** Collect the children and later chunks of a chunked directory.
+     *
+     * @return the location after the last chunk
+     */
+    private static CompletableFuture<Pair<byte[], Optional<Bat>>> walkChunks(CryptreeNode chunk,
+                                                                            AbsoluteCapability cap,
+                                                                            Snapshot version,
+                                                                            NetworkAccess network,
+                                                                            List<NamedAbsoluteCapability> children,
+                                                                            List<byte[]> chunks) {
         return chunk.getDirectChildrenCapabilities(cap, version, network)
                 .thenCompose(direct -> {
                     children.addAll(direct);
-                    return chunk.getNextChunk(version, cap, network, Optional.empty(), network.hasher);
-                }).thenCompose(next -> {
-                    if (next.isEmpty())
-                        return Futures.of(true);
-                    AbsoluteCapability nextCap = next.get().capability;
-                    chunks.add(new Pair<>(nextCap.getMapKey(), nextCap.bat));
-                    return walkChunks(next.get().fileAccess, nextCap, version, network, children, chunks);
+                    return chunk.getNextChunkLocation(cap.rBaseKey, Optional.empty(), cap.getMapKey(), cap.bat, network.hasher);
+                }).thenCompose(loc -> {
+                    AbsoluteCapability nextCap = cap.withMapKey(loc.left, loc.right);
+                    return chunk.getNextChunk(version, nextCap, network).thenCompose(next -> {
+                        if (next.isEmpty())
+                            return Futures.of(loc);
+                        chunks.add(loc.left);
+                        return walkChunks(next.get().fileAccess, nextCap, version, network, children, chunks);
+                    });
                 });
     }
 
@@ -469,23 +496,47 @@ public class DirTree {
                                                SigningPrivateKeyAndPublicHash signer,
                                                SafeRandom random,
                                                Hasher hasher) {
+        return commit(o, base, committer, us, signer, Collections.emptyList(), Collections.emptyList(), random, hasher);
+    }
+
+    /** Every node the operation changed, with any other chunks to write or remove, in one commit. Otherwise a reader
+     *  can find a node pointing at one not written yet, and if the session ends there, the directory stays unreadable.
+     */
+    private CompletableFuture<Snapshot> commit(Overlay o,
+                                               Snapshot base,
+                                               Committer committer,
+                                               WritableAbsoluteCapability us,
+                                               SigningPrivateKeyAndPublicHash signer,
+                                               List<Pair<byte[], CryptreeNode.DirAndChildren>> others,
+                                               List<byte[]> toRemove,
+                                               SafeRandom random,
+                                               Hasher hasher) {
         if (o.metaChanged) {
             o.read(ROOT);
             o.dirty.add(ROOT);
         }
-        return Futures.reduceAll(new ArrayList<>(o.dirty), base,
-                (s, id) -> commitNode(s, committer, id, o, us, signer, random, hasher),
-                (a, b) -> b);
+        return Futures.combineAllInOrder(o.dirty.stream()
+                        .map(id -> buildNode(id, o, us, random, hasher))
+                        .collect(Collectors.toList()))
+                .thenCompose(nodes -> {
+                    List<Pair<byte[], CryptreeNode.DirAndChildren>> all = new ArrayList<>(nodes);
+                    all.addAll(others);
+                    return IpfsTransaction.call(us.owner, tid -> Futures.combineAllInOrder(all.stream()
+                                            .map(n -> n.right.commitChildrenLinks(us, signer, network, tid))
+                                            .collect(Collectors.toList()))
+                                    .thenCompose(x -> network.uploadChunks(base, committer, us.owner, signer, all.stream()
+                                                    .map(n -> new Pair<>(n.left, n.right.dir))
+                                                    .collect(Collectors.toList()),
+                                            toRemove, tid)),
+                            network.dhtClient);
+                });
     }
 
-    private CompletableFuture<Snapshot> commitNode(Snapshot s,
-                                                   Committer committer,
-                                                   int id,
-                                                   Overlay o,
-                                                   WritableAbsoluteCapability us,
-                                                   SigningPrivateKeyAndPublicHash signer,
-                                                   SafeRandom random,
-                                               Hasher hasher) {
+    private CompletableFuture<Pair<byte[], CryptreeNode.DirAndChildren>> buildNode(int id,
+                                                                                  Overlay o,
+                                                                                  WritableAbsoluteCapability us,
+                                                                                  SafeRandom random,
+                                                                                  Hasher hasher) {
         Optional<Integer> allocated = id == ROOT ? Optional.of(o.allocated) : Optional.empty();
         List<Integer> free = id == ROOT ? o.free : Collections.emptyList();
         NodeData data = o.freed.contains(id) ?
@@ -494,24 +545,15 @@ public class DirTree {
         CryptreeNode.ChildrenLinks links = new CryptreeNode.ChildrenLinks(data);
         CryptreeNode existing = raw.get(id);
         if (existing != null)
-            return location(id).thenCompose(loc -> IpfsTransaction.call(us.owner,
-                    tid -> existing.withChildren(us.rBaseKey, links, random, hasher)
-                            .thenCompose(d -> d.commit(s, committer, us.withMapKey(loc.left, loc.right), signer, network, tid)),
-                    network.dhtClient));
+            return location(id).thenCompose(loc -> existing.withChildren(us.rBaseKey, links, random, hasher)
+                    .thenApply(d -> new Pair<>(loc.left, d)));
         SymmetricKey parentKey = root.getParentKey(us.rBaseKey);
         Optional<RelativeCapability> parentCap = root.getParentBlock(parentKey).parentLink;
-        boolean neverStored = id >= this.allocated;
         return location(id).thenCompose(loc -> location(id + 1).thenCompose(next -> CryptreeNode.createDir(MaybeMultihash.empty(),
                         us.rBaseKey, us.wBaseKey.get(), Optional.empty(), FileProperties.EMPTY, parentCap, parentKey,
                         RelativeCapability.buildSubsequentChunk(next.left, next.right, us.rBaseKey), links, loc.right,
                         root.mirrorBatId(), random, hasher)
-                .thenCompose(d -> IpfsTransaction.call(us.owner, tid -> {
-                    WritableAbsoluteCapability nodeCap = us.withMapKey(loc.left, loc.right);
-                    return d.commitChildrenLinks(nodeCap, signer, network, tid)
-                            .thenCompose(x -> neverStored ?
-                                    network.uploadChunk(s, committer, d.dir, us.owner, loc.left, signer, tid) :
-                                    network.uploadChunkOverwriting(s, committer, d.dir, us.owner, loc.left, signer, tid));
-                }, network.dhtClient))));
+                .thenApply(d -> new Pair<>(loc.left, d))));
     }
 
     private boolean isAt(NamedRelativeCapability link, AbsoluteCapability target) {
@@ -586,24 +628,50 @@ public class DirTree {
                 .thenCompose(p -> commit(p.right, base, committer, us, signer, random, hasher));
     }
 
-    /** Remove the children that are still at the given locations under the given names. */
+    /** Remove the children at the given locations, looked up by the given names, and failing that, by location, as
+     *  a child renamed elsewhere since the caller listed us is under another name. */
     public CompletableFuture<Snapshot> remove(Snapshot base,
                                               Committer committer,
                                               List<NamedAbsoluteCapability> children,
                                               WritableAbsoluteCapability us,
                                               SigningPrivateKeyAndPublicHash signer,
                                               SafeRandom random,
-                                               Hasher hasher) {
+                                              Hasher hasher) {
         List<String> names = children.stream().map(c -> c.name.name).collect(Collectors.toList());
         return prefetch(names)
-                .thenCompose(x -> run(t -> {
-                    for (NamedAbsoluteCapability child : children) {
-                        NamedRelativeCapability existing = t.get(child.name.name);
-                        if (existing != null && isAt(existing, child.cap))
-                            t.remove(child.name.name);
-                    }
-                    return true;
-                }))
+                .thenCompose(x -> run(t -> children.stream()
+                        .filter(c -> {
+                            NamedRelativeCapability existing = t.get(c.name.name);
+                            return existing == null || ! isAt(existing, c.cap);
+                        }).collect(Collectors.toList())))
+                .thenCompose(p -> p.left.isEmpty() ?
+                        Futures.of(names) :
+                        getAll().thenApply(all -> {
+                            Set<Location> missed = p.left.stream()
+                                    .map(c -> c.cap.getLocation())
+                                    .collect(Collectors.toSet());
+                            List<String> actual = all.stream()
+                                    .filter(e -> missed.contains(e.cap.toAbsolute(cap).getLocation()))
+                                    .map(e -> e.name.name)
+                                    .collect(Collectors.toList());
+                            List<String> res = new ArrayList<>(names);
+                            res.addAll(actual);
+                            return res;
+                        }))
+                .thenCompose(toRemove -> {
+                    Set<Location> locations = children.stream()
+                            .map(c -> c.cap.getLocation())
+                            .collect(Collectors.toSet());
+                    return prefetch(toRemove)
+                            .thenCompose(x -> run(t -> {
+                                for (String name : toRemove) {
+                                    NamedRelativeCapability existing = t.get(name);
+                                    if (existing != null && locations.contains(existing.cap.toAbsolute(cap).getLocation()))
+                                        t.remove(name);
+                                }
+                                return true;
+                            }));
+                })
                 .thenCompose(p -> commit(p.right, base, committer, us, signer, random, hasher));
     }
 
