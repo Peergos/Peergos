@@ -7477,6 +7477,11 @@ public class UserContext {
         });
     }
 
+    /** The peergos account's pki key is named on its identity, and only there means anything. */
+    public static boolean keepsNamedKey(String username, String name, PublicKeyHash key, Set<PublicKeyHash> kept) {
+        return kept.contains(key) || (username.equals("peergos") && name.equals("pki"));
+    }
+
     /** A thief with our identity key could have given it writers of their own, which would let them keep writing in
      *  our space. Only the writers of our new roots, and our identity's own earlier keys, stay ours.
      */
@@ -7496,7 +7501,7 @@ public class UserContext {
                         .thenCompose(v -> {
                             CommittedWriterData current = v.get(signer);
                             WriterData now = current.props.get();
-                            WriterData named = now.retainNamedKeys(kept::contains);
+                            WriterData named = now.retainNamedKeys((name, key) -> keepsNamedKey(username, name, key, kept));
                             if (named.equals(now))
                                 return Futures.of(v);
                             return IpfsTransaction.call(owner, tid -> c.commit(owner, signer, named, current, tid), network.dhtClient);

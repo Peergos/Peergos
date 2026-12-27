@@ -171,6 +171,15 @@ public class IdentityRecoveryTests {
     }
 
     @Test
+    public void aFullRecoveryKeepsOnlyThePeergosAccountsPkiKeyOfItsNamedKeys() {
+        PublicKeyHash pki = ContentAddressedStorage.hashKey(SigningKeyPair.random(crypto.random, crypto.signer).publicSigningKey);
+        Assert.assertTrue(UserContext.keepsNamedKey("peergos", "pki", pki, Set.of()));
+        Assert.assertFalse("anyone else's is a thief's to have added", UserContext.keepsNamedKey("alice", "pki", pki, Set.of()));
+        Assert.assertFalse(UserContext.keepsNamedKey("peergos", "x", pki, Set.of()));
+        Assert.assertTrue(UserContext.keepsNamedKey("alice", "x", pki, Set.of(pki)));
+    }
+
+    @Test
     public void friendLinksVerifyAgainstTheNewKeyAfterRecovery() throws Exception {
         String username = "relink" + (System.currentTimeMillis() % 100_000);
         String recoveryKey = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";

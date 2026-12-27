@@ -314,10 +314,10 @@ public class WriterData implements Cborable {
                 .orElse(CompletableFuture.completedFuture(Collections.emptySet()));
     }
 
-    public WriterData retainNamedKeys(java.util.function.Predicate<PublicKeyHash> keep) {
+    public WriterData retainNamedKeys(java.util.function.BiPredicate<String, PublicKeyHash> keep) {
         Map<String, OwnerProof> updated = new TreeMap<>();
         namedOwnedKeys.forEach((name, proof) -> {
-            if (keep.test(proof.ownedKey))
+            if (keep.test(name, proof.ownedKey))
                 updated.put(name, proof);
         });
         if (updated.size() == namedOwnedKeys.size())
