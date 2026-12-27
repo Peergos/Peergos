@@ -18,7 +18,7 @@ import java.util.concurrent.*;
 import java.util.stream.*;
 
 /** Merges a commit the server rejected, because a commit from elsewhere landed first, when the only chunks both
- *  changed are nodes of directory trees, and no child name was changed by both. Each such directory is compared by
+ *  changed are nodes of directory trees, and no child name was changed by both, even to the same result. Each such directory is compared by
  *  name, between the version both started from and each side's, and our changes of names are made again on the
  *  server's version.
  */
@@ -82,7 +82,7 @@ public class DirTreeMerge {
                     Map<ByteArrayWrapper, Edit> dirs = new LinkedHashMap<>();
                     for (Map.Entry<ByteArrayWrapper, Change> e : ourChanges.entrySet()) {
                         Change theirs = remoteChanges.get(e.getKey());
-                        if (theirs == null || theirs.after.equals(e.getValue().after))
+                        if (theirs == null)
                             continue;
                         Edit edit = lookup(writer.publicKeyHash, e.getKey())
                                 .orElseThrow(ChampUtil.ConcurrentModification::new);
@@ -101,11 +101,9 @@ public class DirTreeMerge {
                             continue;
                         Change ourChange = e.getValue();
                         Change theirs = remoteChanges.get(e.getKey());
-                        if (theirs != null) {
-                            if (! theirs.after.equals(ourChange.after))
-                                throw new ChampUtil.ConcurrentModification();
-                            continue;
-                        }
+                        // even an identical change: both sides acted on the same state, e.g. both deleted an upload's record
+                        if (theirs != null)
+                            throw new ChampUtil.ConcurrentModification();
                         byte[] mapKey = e.getKey().data;
                         MaybeMultihash existing = hash(ourChange.before);
                         res = res.thenCompose(wd -> ourChange.after.isPresent() ?
@@ -205,14 +203,9 @@ public class DirTreeMerge {
                                                                                 .thenApply(rb -> {
                                                                                     Map<String, Optional<NamedRelativeCapability>> mine = changes(oa, ua);
                                                                                     Map<String, Optional<NamedRelativeCapability>> theirs = changes(ob, rb);
-                                                                                    for (Map.Entry<String, Optional<NamedRelativeCapability>> t : theirs.entrySet()) {
-                                                                                        Optional<NamedRelativeCapability> m = mine.get(t.getKey());
-                                                                                        if (m == null)
-                                                                                            continue;
-                                                                                        if (! same(m, t.getValue()))
+                                                                                    for (String name : theirs.keySet())
+                                                                                        if (mine.containsKey(name))
                                                                                             throw new ChampUtil.ConcurrentModification();
-                                                                                        mine.remove(t.getKey());
-                                                                                    }
                                                                                     return new DirDelta(edit, nodeKeys.keySet(), mine);
                                                                                 }))));
                                             });
