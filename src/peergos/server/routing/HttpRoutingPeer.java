@@ -12,7 +12,9 @@ import java.util.stream.*;
 
 /** Another server's routing API, over libp2p HTTP through the local proxy. */
 public class HttpRoutingPeer implements RoutingPeer {
-    private static final int TIMEOUT_MILLIS = 30_000;
+    /** As long as a caller waits, so a call it gives up on also stops holding one of the target's streams. */
+    private static final int TIMEOUT_MILLIS = (int) RoutingNode.FETCH_TIMEOUT_SECONDS * 1000;
+    private static final int PAGE_TIMEOUT_MILLIS = (int) RoutingNode.PAGE_TIMEOUT_SECONDS * 1000;
     /** What nabu's p2p http proxy carries in one body, either way: its HttpObjectAggregator's limit. */
     public static final int MAX_RESPONSE = 8 * 1024 * 1024;
     /** The records in one answer, leaving room under MAX_RESPONSE for the framing of a thousand subjects. */
@@ -49,7 +51,8 @@ public class HttpRoutingPeer implements RoutingPeer {
             return CompletableFuture.failedFuture(new IllegalStateException(MAX_IN_FLIGHT + " calls to " + target + " are in flight"));
         CompletableFuture<byte[]> res;
         try {
-            res = p2p.postBounded(prefix + method, CborObject.CborMap.build(args).serialize(), TIMEOUT_MILLIS, MAX_RESPONSE);
+            res = p2p.postBounded(prefix + method, CborObject.CborMap.build(args).serialize(),
+                    method.equals("page") ? PAGE_TIMEOUT_MILLIS : TIMEOUT_MILLIS, MAX_RESPONSE);
         } catch (Throwable t) {
             release();
             throw t;

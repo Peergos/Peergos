@@ -83,6 +83,12 @@ public class RoutingNode {
     /** Servers being fetched from whoever announced them, or named them as an admitting server. */
     private final Map<Subject, Integer> fetchingServers = new ConcurrentHashMap<>();
     public static final long FETCH_TIMEOUT_SECONDS = 15;
+    /** A page carries up to a whole answer of records, which may come through a relay. */
+    public static final long PAGE_TIMEOUT_SECONDS = 2 * FETCH_TIMEOUT_SECONDS;
+    /** Comparisons with sync peers, and fetches of inceptions from them, each on their own thread, so a slow peer
+     *  delays only what it was asked for. */
+    private static final ExecutorService PEER_CALLS = Executors.newThreadPerTaskExecutor(
+            Thread.ofVirtual().name("routing-peer-", 0).factory());
     private static final Multihash POOL = new Multihash(Multihash.Type.id, new byte[0]);
     private static final byte[] ANY_STATE = new byte[0];
     /** Changes not yet announced to each peer, the latest state per subject, sent together. */
@@ -175,9 +181,21 @@ public class RoutingNode {
             return failures >= MAX_FAILURES_PER_PEER;
         }
 
+        /** Set when the round stopped waiting for this peer, so its comparison asks nothing more. */
+        volatile boolean cutOff;
+
         boolean spent() {
-            return failing() || undelivered >= MAX_UNDELIVERED_PER_PEER
-                    || waitedNanos > (millis < 0 ? peerRoundMillis : millis) * 1_000_000;
+            return cutOff || failing() || undelivered >= MAX_UNDELIVERED_PER_PEER
+                    || waitedNanos > share() * 1_000_000;
+        }
+
+        private long share() {
+            return millis < 0 ? peerRoundMillis : millis;
+        }
+
+        /** No call waits longer than a fetch, nor past the peer's share. */
+        long callMillis() {
+            return Math.max(1, Math.min(FETCH_TIMEOUT_SECONDS * 1000, share() - waitedNanos / 1_000_000));
         }
 
         /** Comparing and fetching each get a share of time, so a long comparison leaves time to fetch what it found. */
@@ -224,7 +242,7 @@ public class RoutingNode {
             throw new Spent(peer.id());
         long start = System.nanoTime();
         try {
-            return call.get().join();
+            return call.get().orTimeout(budget.callMillis(), TimeUnit.MILLISECONDS).join();
         } catch (RuntimeException e) {
             budget.failures++;
             throw e;
@@ -751,20 +769,20 @@ public class RoutingNode {
     }
 
     public Outcome fetch(RoutingPeer from, Subject s, boolean fromQueue) {
-        return accept(from, s, from.records(s).join(), fromQueue, false);
+        return accept(from, s, from.records(s).orTimeout(FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS).join(), fromQueue, false);
     }
 
     /** Pulls one subject from the server in front of this one, for a lookup this node is making. It is used at
      *  once; if its proof of work is not done it is kept only in a bounded cache, never stored or passed on.
      */
     public Optional<SubjectLog> pull(RoutingPeer from, Subject s) {
-        accept(from, s, from.records(s).join(), false, true);
+        accept(from, s, from.records(s).orTimeout(FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS).join(), false, true);
         return lookup(s);
     }
 
     /** A light server's lookup: what it asks a full node for is its own to use, and isn't queued behind others. */
     public Outcome pullForLookup(RoutingPeer from, Subject s) {
-        return accept(from, s, from.records(s).join(), true, true);
+        return accept(from, s, from.records(s).orTimeout(FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS).join(), true, true);
     }
 
     public Optional<SubjectLog> lookup(Subject s) {
@@ -1100,13 +1118,26 @@ public class RoutingNode {
         };
         for (Offer o : inceptions.take(fetching))
             byPeer.computeIfAbsent(o.from.id().bareMultihash(), p -> new ArrayList<>()).add(o);
-        for (List<Offer> offers : byPeer.values()) {
+        List<Future<?>> perPeer = new ArrayList<>();
+        for (List<Offer> offers : byPeer.values())
+            perPeer.add(PEER_CALLS.submit(() -> takeInceptionsFrom(offers)));
+        for (Future<?> f : perPeer)
+            try {
+                f.get();
+            } catch (Exception e) {
+                LOG.log(Level.FINE, "Taking inceptions failed: " + e.getMessage());
+            }
+    }
+
+    private void takeInceptionsFrom(List<Offer> offers) {
+        {
             RoutingPeer from = offers.get(0).from;
             for (int i = 0; i < offers.size(); i += FETCH_BATCH) {
                 List<Offer> batch = offers.subList(i, Math.min(offers.size(), i + FETCH_BATCH));
                 Map<Subject, List<SignedRecord>> got = Map.of();
                 try {
-                    got = from.recordsOf(batch.stream().map(o -> o.subject).collect(Collectors.toList())).join();
+                    got = from.recordsOf(batch.stream().map(o -> o.subject).collect(Collectors.toList()))
+                            .orTimeout(FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS).join();
                 } catch (Throwable t) {
                     LOG.log(Level.FINE, "Fetching " + batch.size() + " subjects from " + from.id() + " failed: " + t.getMessage());
                 }
@@ -1680,7 +1711,7 @@ public class RoutingNode {
             } else {
                 long behind = 0;
                 for (int k : new int[]{Subject.SERVER, Subject.IDENTITY})
-                    behind += from.summaries(k, List.of(Reconciliation.Range.ALL)).join().get(0).count
+                    behind += from.summaries(k, List.of(Reconciliation.Range.ALL)).orTimeout(FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS).join().get(0).count
                             - store.summary(k, Reconciliation.Range.ALL).count;
                 if (behind < snapshotBelow) {
                     store.setMeta(SNAPSHOT, SNAPSHOT_DONE);
@@ -1695,7 +1726,7 @@ public class RoutingNode {
             // The next page is asked for while this one is checked and stored.
             CompletableFuture<RoutingPeer.Page> ahead = null;
             for (int pages = 0; pages < SNAPSHOT_PAGES_PER_ROUND; pages++) {
-                RoutingPeer.Page page = (ahead != null ? ahead : from.page(kind, after, PAGE)).join();
+                RoutingPeer.Page page = (ahead != null ? ahead : from.page(kind, after, PAGE)).orTimeout(PAGE_TIMEOUT_SECONDS, TimeUnit.SECONDS).join();
                 ahead = null;
                 served += page.records.size();
                 skipped += page.records.isEmpty() && page.next.isPresent() ? Math.max(1, page.skipped) : page.skipped;
@@ -1770,6 +1801,31 @@ public class RoutingNode {
         }
     }
 
+    private static final class Compared {
+        boolean ok = true, refused, progressed, finished = true;
+        final List<JdbcRoutingStore.State> found = Collections.synchronizedList(new ArrayList<>());
+        int[] reached = new int[2];
+    }
+
+    private Compared compareWith(RoutingPeer peer, Budget budget, int[] walkFrom) {
+        Compared c = new Compared();
+        int[] kinds = {Subject.SERVER, Subject.IDENTITY};
+        for (int k = 0; k < kinds.length; k++) {
+            int[] reached = new int[1];
+            try {
+                c.finished &= differences(peer, kinds[k], walkFrom[kinds[k]], budget, c.found, reached);
+            } catch (Throwable t) {
+                c.ok = false;
+                c.finished = false;
+                c.refused |= isRateLimited(t);
+                LOG.log(Level.INFO, "Reconciling with " + peer.id() + " failed: " + t.getMessage());
+            }
+            c.progressed |= reached[0] > 0;
+            c.reached[k] = reached[0];
+        }
+        return c;
+    }
+
     /** One round with every sync peer: gather what differs from all of them first, so a state most of them hold is
      *  known to be catch-up, then fetch each subject's most widely held state from one of its holders, servers
      *  first since identities' admissions are checked against them. Bootstrap is the same round from an empty
@@ -1787,24 +1843,35 @@ public class RoutingNode {
         List<RoutingPeer> answered = new ArrayList<>();
         Map<Multihash, Budget> budgets = new HashMap<>();
         Map<Integer, List<Integer>> reachedByKind = new HashMap<>();
+        for (RoutingPeer peer : peers)
+            budgets.computeIfAbsent(peer.id().bareMultihash(), p -> new Budget());
+        int[] from = walkFrom.clone();
+        List<Future<Compared>> comparing = new ArrayList<>();
         for (RoutingPeer peer : peers) {
-            boolean ok = true, refused = false, progressed = false;
-            Budget budget = budgets.computeIfAbsent(peer.id().bareMultihash(), p -> new Budget());
-            boolean finished = true;
-            List<JdbcRoutingStore.State> found = new ArrayList<>();
-            for (int kind : new int[]{Subject.SERVER, Subject.IDENTITY}) {
-                int[] reached = new int[1];
-                try {
-                    finished &= differences(peer, kind, walkFrom[kind], budget, found, reached);
-                } catch (Throwable t) {
-                    ok = false;
-                    finished = false;
-                    refused |= isRateLimited(t);
-                    LOG.log(Level.INFO, "Reconciling with " + peer.id() + " failed: " + t.getMessage());
-                }
-                progressed |= reached[0] > 0;
-                reachedByKind.computeIfAbsent(kind, k -> new ArrayList<>()).add(reached[0]);
+            Budget budget = budgets.get(peer.id().bareMultihash());
+            comparing.add(PEER_CALLS.submit(() -> compareWith(peer, budget, from)));
+        }
+        // every peer compares at once, within its share, so the slowest sets the round's pace, not the sum of them
+        long deadline = System.nanoTime() + (peerRoundMillis + FETCH_TIMEOUT_SECONDS * 1000) * 1_000_000;
+        for (int p = 0; p < peers.size(); p++) {
+            RoutingPeer peer = peers.get(p);
+            Budget budget = budgets.get(peer.id().bareMultihash());
+            Compared c;
+            try {
+                c = comparing.get(p).get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+            } catch (Exception e) {
+                budget.cutOff = true;
+                budget.failures++;
+                LOG.log(Level.INFO, "Reconciling with " + peer.id() + " took too long");
+                c = new Compared();
+                c.ok = false;
+                c.finished = false;
+                c.reached = new int[]{0, 0};
             }
+            boolean ok = c.ok, refused = c.refused, progressed = c.progressed, finished = c.finished;
+            List<JdbcRoutingStore.State> found = c.found;
+            reachedByKind.computeIfAbsent(Subject.SERVER, k -> new ArrayList<>()).add(c.reached[0]);
+            reachedByKind.computeIfAbsent(Subject.IDENTITY, k -> new ArrayList<>()).add(c.reached[1]);
             // What a peer gave before failing or running out of time is still fetched, so a node far behind gains
             // on it each round.
             for (JdbcRoutingStore.State st : found)
@@ -1875,18 +1942,44 @@ public class RoutingNode {
                         failed++;
                 }
                 List<Claim> undelivered = new ArrayList<>();
+                // asked of every holder at once; what they send is then taken in order, servers before identities
+                Map<Multihash, Future<List<Map<Subject, List<SignedRecord>>>>> fetched = new HashMap<>();
                 for (Map.Entry<Multihash, List<Claim>> e : byHolder.entrySet()) {
                     RoutingPeer holder = holders.get(e.getKey());
                     Budget budget = budgets.get(e.getKey());
+                    List<Claim> all = e.getValue();
+                    fetched.put(e.getKey(), PEER_CALLS.submit(() -> {
+                        List<Map<Subject, List<SignedRecord>>> res = new ArrayList<>();
+                        for (int i = 0; i < all.size(); i += FETCH_BATCH) {
+                            List<Subject> subjects = all.subList(i, Math.min(all.size(), i + FETCH_BATCH)).stream()
+                                    .map(c -> c.subject).distinct().collect(Collectors.toList());
+                            Map<Subject, List<SignedRecord>> got = null;
+                            try {
+                                got = ask(holder, budget, () -> holder.recordsOf(subjects));
+                            } catch (Throwable t) {
+                                LOG.log(Level.FINE, "Fetching " + subjects.size() + " subjects from " + holder.id() + " failed: " + t.getMessage());
+                            }
+                            res.add(got);
+                        }
+                        return res;
+                    }));
+                }
+                long fetchDeadline = System.nanoTime() + (peerRoundMillis + FETCH_TIMEOUT_SECONDS * 1000) * 1_000_000;
+                for (Map.Entry<Multihash, List<Claim>> e : byHolder.entrySet()) {
+                    RoutingPeer holder = holders.get(e.getKey());
+                    Budget budget = budgets.get(e.getKey());
+                    List<Map<Subject, List<SignedRecord>>> answers;
+                    try {
+                        answers = fetched.get(e.getKey()).get(Math.max(0, fetchDeadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                    } catch (Exception ex) {
+                        budget.cutOff = true;
+                        budget.failures++;
+                        answers = List.of();
+                    }
                     for (int i = 0; i < e.getValue().size(); i += FETCH_BATCH) {
                         List<Claim> batch = e.getValue().subList(i, Math.min(e.getValue().size(), i + FETCH_BATCH));
                         List<Subject> subjects = batch.stream().map(c -> c.subject).distinct().collect(Collectors.toList());
-                        Map<Subject, List<SignedRecord>> got = null;
-                        try {
-                            got = ask(holder, budget, () -> holder.recordsOf(subjects));
-                        } catch (Throwable t) {
-                            LOG.log(Level.FINE, "Fetching " + subjects.size() + " subjects from " + holder.id() + " failed: " + t.getMessage());
-                        }
+                        Map<Subject, List<SignedRecord>> got = i / FETCH_BATCH < answers.size() ? answers.get(i / FETCH_BATCH) : null;
                         int lastGiven = -1;
                         if (got != null)
                             for (int j = 0; j < subjects.size(); j++)

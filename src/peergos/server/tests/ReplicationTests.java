@@ -1617,6 +1617,30 @@ public class ReplicationTests {
     }
 
     @Test
+    public void peersThatNeverAnswerHoldARoundUpOnlyAsLongAsOneShare() throws Exception {
+        Network net = new Network();
+        Node a = net.node(100), b = net.node(100);
+        Server x = new Server();
+        a.replica.add(x.subject, x.inception);
+        b.syncWith(a);
+        int silent = 4;
+        for (int i = 0; i < silent; i++)
+            b.routing.addSyncPeer(new LocalPeer(b.id, net.node(100)) {
+                @Override
+                public CompletableFuture<List<Reconciliation.Summary>> summaries(int kind, List<Reconciliation.Range> ranges) {
+                    return new CompletableFuture<>();
+                }
+            });
+        long share = 1_000;
+        b.routing.peerRoundMillis(share);
+        long start = System.currentTimeMillis();
+        b.routing.syncRound();
+        long took = System.currentTimeMillis() - start;
+        Assert.assertTrue("took " + took + " ms", took < 2 * share + 1_000);
+        waitFor(() -> b.replica.log(x.subject).inception().isPresent());
+    }
+
+    @Test
     public void aServerAskedForByItsEndpointIsAnsweredAndKeptUnderItsFirstPeerid() {
         Network net = new Network();
         Node a = net.node(100), b = net.node(100);
