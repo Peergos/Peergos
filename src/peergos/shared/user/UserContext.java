@@ -1861,6 +1861,12 @@ public class UserContext {
         EntryPoint updated = new EntryPoint(newRoot, username);
         Predicate<EntryPoint> isHome = e -> e.ownerName.equals(username) && e.pointer.writer.equals(oldRoot.writer) &&
                 Arrays.equals(e.pointer.getMapKey(), oldRoot.getMapKey());
+        return updateLoginEntries(password, mfa, entries -> entries.replaceEntryPoint(isHome, updated));
+    }
+
+    private CompletableFuture<Boolean> updateLoginEntries(String password,
+                                                          Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                          Function<UserStaticData.EntryPoints, UserStaticData.EntryPoints> change) {
         PublicKeyHash owner = signer.publicKeyHash;
         return WriterData.getWriterData(owner, owner, network.mutable, network.dhtClient).thenCompose(cwd -> {
             SecretGenerationAlgorithm algorithm = cwd.props.flatMap(wd -> wd.generationAlgorithm)
@@ -1871,14 +1877,13 @@ public class UserContext {
                     return writeSynchronizer.applyComplexUpdate(owner, signer, (s, c) -> IpfsTransaction.call(owner, tid -> {
                         CommittedWriterData current = s.get(signer);
                         WriterData wd = current.props.get();
-                        UserStaticData entries = new UserStaticData(wd.staticData.get().getData(loginRoot)
-                                .replaceEntryPoint(isHome, updated), loginRoot);
+                        UserStaticData entries = new UserStaticData(change.apply(wd.staticData.get().getData(loginRoot)), loginRoot);
                         return c.commit(owner, signer, wd.withStaticData(Optional.of(entries)), current, tid);
                     }, network.dhtClient)).thenApply(x -> true);
                 PublicSigningKey loginPub = credentials.getUser().publicSigningKey;
                 return getLoginData(username, loginPub, credentials.getUser().secretSigningKey, loginRoot, mfa, false, false, network)
                         .thenCompose(login -> network.account.setLoginData(new LoginData(username,
-                                new UserStaticData(login.right.replaceEntryPoint(isHome, updated), loginRoot), loginPub, Optional.empty()), signer, false))
+                                new UserStaticData(change.apply(login.right), loginRoot), loginPub, Optional.empty()), signer, false))
                         .thenApply(set -> {
                             if (! set)
                                 throw new IllegalStateException("Couldn't store the new home entry point for " + username);
@@ -7372,6 +7377,7 @@ public class UserContext {
                             progress.accept("Restoring your login data");
                             BoxingKeyPair recovery = data.wrapped.unwrap(derived.wrapKey);
                             return restoreEntryPoints(data.copies, recovery)
+                                    .thenCompose(restored -> resolvableEntries(restored, username, passwordStolen, network))
                                     .thenCompose(restored -> RecoveryKey.derive(newRecoveryKey, owner, crypto)
                                             .thenCompose(nextDerived -> rotate(username, owner, next, restored, nextDerived,
                                                     newPassword, network, crypto, progress)));
@@ -7404,10 +7410,44 @@ public class UserContext {
         Map<PublicKeyHash, PublicKeyHash> rotatedSigners = new HashMap<>();
         Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> noMfa =
                 req -> Futures.errored(new IllegalStateException("No second factor after recovery"));
-        return getUserRoot().thenCompose(home -> getWriterQuotas(owner).thenCompose(quotas -> {
-            WritableAbsoluteCapability oldCap = home.writableFilePointer();
-            SigningPrivateKeyAndPublicHash oldSigner = home.signingPair();
-            progress.accept("Replacing every key in your drive");
+        progress.accept("Replacing every key in your drive");
+        // Every root of ours is rotated, not only the home: a thief could have added recovery copies naming others,
+        // or a home of their own making, whose keys they know.
+        List<EntryPoint> roots = new ArrayList<>();
+        return updateLoginEntries(password, noMfa, entries -> {
+                    entries.entries.stream().filter(e -> e.ownerName.equals(username)).forEach(roots::add);
+                    return entries;
+                })
+                .thenCompose(x -> getWriterQuotas(owner))
+                .thenCompose(quotas -> Futures.reduceAll(roots, new ArrayList<WritableAbsoluteCapability>(),
+                                (acc, root) -> rotateRoot(root, rotatedSigners).thenApply(cap -> {
+                                    cap.ifPresent(acc::add);
+                                    return acc;
+                                }),
+                                (a, b) -> b)
+                        .thenCompose(rotated -> carryOverWriterQuotas(quotas, rotatedSigners)
+                                .thenCompose(x -> updateLoginEntries(password, noMfa, entries -> entries.withEntries(rotated.stream()
+                                        .map(cap -> new EntryPoint(cap, username))
+                                        .collect(Collectors.toList()))))
+                                .thenCompose(x -> removeOtherWriters(rotated.stream()
+                                        .map(cap -> cap.writer)
+                                        .collect(Collectors.toSet())))))
+                .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
+                .thenCompose(ctx -> ctx.replaceSocialKeys(password, noMfa, progress))
+                .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
+                .thenCompose(ctx -> ctx.sendAgainAfterRotatingAllKeys(progress).thenApply(x -> ctx));
+    }
+
+    /** Rotates every key below one of our roots into a new writer owned by the identity, removing the old writer. */
+    private CompletableFuture<Optional<WritableAbsoluteCapability>> rotateRoot(EntryPoint entry, Map<PublicKeyHash, PublicKeyHash> rotatedSigners) {
+        PublicKeyHash owner = signer.publicKeyHash;
+        return NetworkAccess.getLatestEntryPoint(entry, network).thenCompose(r -> {
+            FileWrapper root = r.file;
+            // one inside another tree is rotated with that tree; rotating it alone would delete it from there
+            if (root.getPointer().fileAccess.hasParentLink(root.getPointer().capability.rBaseKey))
+                return Futures.of(Optional.<WritableAbsoluteCapability>empty());
+            WritableAbsoluteCapability oldCap = root.writableFilePointer();
+            SigningPrivateKeyAndPublicHash oldSigner = root.signingPair();
             return writeSynchronizer.applyComplexComputation(owner, signer,
                             (s, c) -> CryptreeNode.initAndAuthoriseSigner(owner, signer, SigningKeyPair.randomWriter(crypto), network, s, c)
                                     .thenCompose(made -> {
@@ -7416,24 +7456,53 @@ public class UserContext {
                                         WritableAbsoluteCapability newCap = new WritableAbsoluteCapability(owner, newSigner.publicKeyHash,
                                                 crypto.random.randomBytes(RelativeCapability.MAP_KEY_LENGTH), Optional.of(Bat.random(crypto.random)),
                                                 SymmetricKey.random(), SymmetricKey.random());
-                                        // the home has no parent: its writer is owned by the identity
+                                        // a root has no parent: its writer is owned by the identity
                                         CryptreeNode.CapAndSigner identity = new CryptreeNode.CapAndSigner(new WritableAbsoluteCapability(owner, owner,
                                                 crypto.random.randomBytes(RelativeCapability.MAP_KEY_LENGTH), Optional.empty(),
                                                 SymmetricKey.random(), SymmetricKey.random()), signer);
-                                        return home.getPointer().fileAccess.rotateAllKeys(true, new CryptreeNode.CapAndSigner(oldCap, oldSigner),
+                                        return root.getPointer().fileAccess.rotateAllKeys(true, new CryptreeNode.CapAndSigner(oldCap, oldSigner),
                                                         new CryptreeNode.CapAndSigner(newCap, newSigner), identity, identity, Optional.empty(),
                                                         Optional.empty(), mirrorBatId(), true, rotatedSigners, network, crypto, made.left, c)
                                                 .thenCompose(rotated -> IpfsTransaction.call(owner, tid -> FileWrapper.deleteAllChunks(oldCap,
                                                         oldSigner, true, tid, crypto.hasher, network, rotated.left, c), network.dhtClient))
-                                                .thenCompose(v -> CryptreeNode.deAuthoriseSigner(owner, signer, oldSigner.publicKeyHash, network, v, c))
+                                                .thenCompose(v -> oldSigner.publicKeyHash.equals(owner) ?
+                                                        Futures.of(v) :
+                                                        CryptreeNode.deAuthoriseSigner(owner, signer, oldSigner.publicKeyHash, network, v, c))
                                                 .thenApply(v -> new Pair<>(v, newCap));
                                     }))
-                    .thenCompose(done -> carryOverWriterQuotas(quotas, rotatedSigners)
-                            .thenCompose(x -> replaceHomeEntryPoint(password, noMfa, oldCap, done.right)));
-        })).thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
-                .thenCompose(ctx -> ctx.replaceSocialKeys(password, noMfa, progress))
-                .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
-                .thenCompose(ctx -> ctx.sendAgainAfterRotatingAllKeys(progress).thenApply(x -> ctx));
+                    .thenApply(done -> Optional.of(done.right));
+        }).exceptionally(t -> {
+            LOG.log(Level.WARNING, "Couldn't rotate the root " + entry.ownerName + " " + entry.pointer.writer + ", dropping it", t);
+            return Optional.empty();
+        });
+    }
+
+    /** A thief with our identity key could have given it writers of their own, which would let them keep writing in
+     *  our space. Only the writers of our new roots, and our identity's own earlier keys, stay ours.
+     */
+    private CompletableFuture<Boolean> removeOtherWriters(Set<PublicKeyHash> keep) {
+        PublicKeyHash owner = signer.publicKeyHash;
+        return network.coreNode.getChain(username).thenCompose(chain -> {
+            Set<PublicKeyHash> kept = new HashSet<>(keep);
+            chain.forEach(link -> kept.add(link.owner));
+            return writeSynchronizer.applyComplexUpdate(owner, signer, (s, c) -> {
+                WriterData wd = s.get(signer).props.get();
+                return wd.directOwnedKeys(owner, network.dhtClient, crypto.hasher)
+                        .thenCompose(owned -> Futures.reduceAll(owned.stream()
+                                        .filter(k -> ! kept.contains(k))
+                                        .collect(Collectors.toList()), s,
+                                (v, k) -> CryptreeNode.deAuthoriseSigner(owner, signer, k, network, v, c),
+                                (a, b) -> b))
+                        .thenCompose(v -> {
+                            CommittedWriterData current = v.get(signer);
+                            WriterData now = current.props.get();
+                            WriterData named = now.retainNamedKeys(kept::contains);
+                            if (named.equals(now))
+                                return Futures.of(v);
+                            return IpfsTransaction.call(owner, tid -> c.commit(owner, signer, named, current, tid), network.dhtClient);
+                        });
+            }).thenApply(x -> true);
+        });
     }
 
     /** The thief read our social keypair and every friend link's from our home, so with them could read what contacts
@@ -7507,6 +7576,24 @@ public class UserContext {
     }
 
     /** Every copy that decrypts counts, newest first: one a thief wrote can add an entry point but not hide ours. */
+    /** Any recovery copy may be a thief's, so entries that lead nowhere are dropped rather than left to stop the login,
+     *  and after a theft so is every entry into another's space, which can't be rotated out of a thief's reach. */
+    private static CompletableFuture<UserStaticData.EntryPoints> resolvableEntries(UserStaticData.EntryPoints restored,
+                                                                                 String username,
+                                                                                 boolean passwordStolen,
+                                                                                 NetworkAccess network) {
+        List<CompletableFuture<Optional<EntryPoint>>> checked = restored.entries.stream()
+                .filter(e -> ! passwordStolen || e.ownerName.equals(username))
+                .map(e -> NetworkAccess.getLatestEntryPoint(e, network)
+                        .thenApply(r -> Optional.of(e))
+                        .exceptionally(t -> Optional.empty()))
+                .collect(Collectors.toList());
+        return Futures.combineAllInOrder(checked).thenApply(all -> restored.withEntries(all.stream()
+                .filter(Optional::isPresent)
+                .map(Optional::get)
+                .collect(Collectors.toList())));
+    }
+
     private static CompletableFuture<UserStaticData.EntryPoints> restoreEntryPoints(List<RecoveryCopy> copies, BoxingKeyPair recovery) {
         List<CompletableFuture<Optional<UserStaticData.EntryPoints>>> decrypted = copies.stream()
                 .map(c -> c.decrypt(recovery)

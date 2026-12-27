@@ -15,6 +15,7 @@ import peergos.shared.routing.*;
 import peergos.shared.social.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
+import peergos.shared.user.fs.cryptree.*;
 import peergos.shared.storage.*;
 import peergos.shared.util.*;
 
@@ -219,11 +220,33 @@ public class IdentityRecoveryTests {
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
         FileWrapper thiefsHome = thief.getUserRoot().join();
 
+        // the thief gives the identity a writer of their own, and plants a recovery copy naming a folder inside the
+        // home as a root, and a root in their own space
+        PublicKeyHash owner = thief.signer.publicKeyHash;
+        SigningPrivateKeyAndPublicHash thiefsWriter = thief.network.synchronizer.applyComplexComputation(owner, thief.signer,
+                (v, c) -> CryptreeNode.initAndAuthoriseSigner(owner, thief.signer, SigningKeyPair.randomWriter(crypto), thief.network, v, c))
+                .join().right;
+        UserContext thiefsOwn = UserContext.signUp("thiefsown" + suffix, "thief-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        List<EntryPoint> plantedEntries = List.of(
+                new EntryPoint(thief.getByPath(PathUtil.get(username, "docs")).join().get().writableFilePointer(), username),
+                new EntryPoint(thiefsOwn.getUserRoot().join().writableFilePointer(), thiefsOwn.username));
+        UserStaticData.EntryPoints plantedLogin = new UserStaticData.EntryPoints(2, plantedEntries, Optional.empty(),
+                Optional.of(BoxingKeyPair.randomHybrid(crypto).join()));
+        PublicBoxingKey recoveryPub = thief.network.identityRouting.status(owner).join().recoveryKey.get();
+        RecoveryCopy plantedCopy = RecoveryCopy.build(plantedLogin, recoveryPub, crypto).join();
+        Assert.assertTrue(thief.network.identityRouting.addRecoveryCopy(owner,
+                thief.signer.secret.signMessage(plantedCopy.serialize(), SigningDomain.RECOVERY_COPY).join()).join());
+
         UserContext recovered = UserContext.recoverAccount(username, recoveryKey, "new-password",
                 "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist", true,
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
         Assert.assertNotEquals(thiefsHome.writer(), recovered.getUserRoot().join().writer());
         UserTests.checkFileContents(data, recovered.getByPath(shared).join().get(), recovered);
+        CommittedWriterData identityData = WriterData.getWriterData(owner, owner, recovered.network.mutable, recovered.network.dhtClient).join();
+        Set<PublicKeyHash> owned = identityData.props.get().directOwnedKeys(owner, recovered.network.dhtClient, crypto.hasher).join();
+        Assert.assertFalse("the thief's writer is taken away", owned.contains(thiefsWriter.publicKeyHash));
+        Assert.assertEquals("only the new home's writer is the identity's", Set.of(recovered.getUserRoot().join().writer()), owned);
+        Assert.assertTrue("a root in the thief's space isn't restored", recovered.getByPath(PathUtil.get(thiefsOwn.username)).join().isEmpty());
 
         byte[] planted = "the thief's".getBytes();
         boolean wrote = ! failed(() -> thiefsHome.uploadOrReplaceFile("planted.txt", AsyncReader.build(planted), planted.length,

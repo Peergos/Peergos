@@ -314,6 +314,17 @@ public class WriterData implements Cborable {
                 .orElse(CompletableFuture.completedFuture(Collections.emptySet()));
     }
 
+    public WriterData retainNamedKeys(java.util.function.Predicate<PublicKeyHash> keep) {
+        Map<String, OwnerProof> updated = new TreeMap<>();
+        namedOwnedKeys.forEach((name, proof) -> {
+            if (keep.test(proof.ownedKey))
+                updated.put(name, proof);
+        });
+        if (updated.size() == namedOwnedKeys.size())
+            return this;
+        return new WriterData(controller, generationAlgorithm, publicData, followRequestReceiver, ownedKeys, updated, staticData, tree, secretLinks, successor, friendLinks);
+    }
+
     public WriterData addNamedKey(String name, OwnerProof newNamedKey) {
         Map<String, OwnerProof> updated = new TreeMap<>(namedOwnedKeys);
         updated.put(name, newNamedKey);
