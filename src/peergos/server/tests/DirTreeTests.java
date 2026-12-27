@@ -4,6 +4,7 @@ import org.junit.*;
 import peergos.server.*;
 import peergos.server.util.*;
 import peergos.shared.*;
+import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
 import peergos.shared.user.fs.cryptree.*;
@@ -422,5 +423,44 @@ public class DirTreeTests {
         Set<String> expected = new TreeSet<>(names);
         expected.add("a" + new String(Character.toChars(0x1F600)));
         check(signIn(user.username), "h", expected, new Random(6));
+    }
+
+    /** The chunk a conversion writes at the old chain's end goes when the directory is deleted or rotated. */
+    @Test
+    public void conversionLeavesNoChunkBehind() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        UserContext user = newUser();
+        List<String> names = IntStream.range(0, 30).mapToObj(i -> "c" + i).collect(Collectors.toList());
+        for (String d : List.of("x", "y")) {
+            user.getUserRoot().join().mkdir(d, network, false, user.mirrorBatId(), crypto).join();
+            upload(user, d, names);
+        }
+        DirTree.setNewDirsAreTrees(true);
+        Map<String, AbsoluteCapability> blockers = new HashMap<>();
+        for (String d : List.of("x", "y")) {
+            upload(user, d, List.of("added"));
+            FileWrapper dir = dir(user, d);
+            Pair<byte[], Optional<Bat>> b = DirTree.blocker(dir.getPointer().fileAccess, dir.getPointer().capability, network).join().get();
+            AbsoluteCapability cap = dir.getPointer().capability.withMapKey(b.left, b.right);
+            Assert.assertTrue(present(user, cap));
+            blockers.put(d, cap);
+        }
+
+        Path x = PathUtil.get(user.username, "x");
+        dir(user, "x").remove(user.getUserRoot().join(), x, user).join();
+        Assert.assertFalse(present(user, blockers.get("x")));
+
+        user.unShareReadAccessWith(PathUtil.get(user.username, "y"), Collections.emptySet()).join();
+        Assert.assertFalse(present(user, blockers.get("y")));
+        FileWrapper y = dir(user, "y");
+        Assert.assertTrue(DirTree.blocker(y.getPointer().fileAccess, y.getPointer().capability, network).join().isEmpty());
+        Set<String> expected = new TreeSet<>(names);
+        expected.add("added");
+        check(user, "y", expected, new Random(8));
+    }
+
+    private static boolean present(UserContext user, AbsoluteCapability cap) {
+        Snapshot version = user.getUserRoot().join().version;
+        return network.getMetadata(version.get(cap.writer), cap).join().isPresent();
     }
 }

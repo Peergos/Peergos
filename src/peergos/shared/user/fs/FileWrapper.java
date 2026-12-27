@@ -4063,7 +4063,12 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                                                 network.deleteAllChunksIfPresent(v, committer, currentCap.owner, ourSigner, allLocs, knownValues, tid);
                                                                     }))
                                                             // 3. Own chunk chain last
-                                                            .thenCompose(v -> deleteChunkChain(currentCap, ourSigner, chunk, streamSecret, tid, hasher, network, v, committer));
+                                                            .thenCompose(v -> deleteChunkChain(currentCap, ourSigner, chunk, streamSecret, tid, hasher, network, v, committer))
+                                                            .thenCompose(v -> ! chunk.isDirTree(currentCap.rBaseKey) ? Futures.of(v) :
+                                                                    DirTree.blocker(chunk, currentCap, network)
+                                                                            .thenCompose(b -> b.isEmpty() ? Futures.of(v) :
+                                                                                    network.deleteAllChunksIfPresent(v, committer, currentCap.owner, ourSigner,
+                                                                                            Collections.singletonList(b.get()), tid)));
                                                 });
                                     })
                                     .thenCompose(s -> removeSigningKeys ?
