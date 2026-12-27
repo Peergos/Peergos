@@ -54,7 +54,6 @@ public class DirTree {
     public static final class NodeData implements Cborable {
         public final boolean isLeaf;
         public final List<NamedRelativeCapability> entries;
-        public final int prev, next;
         public final List<String> keys;
         public final List<Integer> children;
         // only in the root
@@ -63,16 +62,12 @@ public class DirTree {
 
         public NodeData(boolean isLeaf,
                         List<NamedRelativeCapability> entries,
-                        int prev,
-                        int next,
                         List<String> keys,
                         List<Integer> children,
                         Optional<Integer> allocated,
                         List<Integer> free) {
             this.isLeaf = isLeaf;
             this.entries = entries;
-            this.prev = prev;
-            this.next = next;
             this.keys = keys;
             this.children = children;
             this.allocated = allocated;
@@ -80,7 +75,7 @@ public class DirTree {
         }
 
         public static NodeData emptyLeaf(Optional<Integer> allocated) {
-            return new NodeData(true, Collections.emptyList(), -1, -1, Collections.emptyList(),
+            return new NodeData(true, Collections.emptyList(), Collections.emptyList(),
                     Collections.emptyList(), allocated, Collections.emptyList());
         }
 
@@ -94,7 +89,7 @@ public class DirTree {
                     .map(e -> byName.get(e.name.name))
                     .filter(Objects::nonNull)
                     .collect(Collectors.toList());
-            return new NodeData(isLeaf, updated, prev, next, keys, children, allocated, free);
+            return new NodeData(isLeaf, updated, keys, children, allocated, free);
         }
 
         public BPlusTree.Node toNode(int id) {
@@ -105,8 +100,6 @@ public class DirTree {
                     n.values[i] = entries.get(i);
                 }
                 n.keyCount = entries.size();
-                n.prev = prev;
-                n.next = next;
                 n.id = id;
                 return n;
             }
@@ -126,7 +119,7 @@ public class DirTree {
                 List<NamedRelativeCapability> entries = new ArrayList<>(leaf.keyCount);
                 for (int i = 0; i < leaf.keyCount; i++)
                     entries.add((NamedRelativeCapability) leaf.values[i]);
-                return new NodeData(true, entries, leaf.prev, leaf.next, Collections.emptyList(),
+                return new NodeData(true, entries, Collections.emptyList(),
                         Collections.emptyList(), allocated, free);
             }
             BPlusTree.InternalNode in = (BPlusTree.InternalNode) n;
@@ -136,7 +129,7 @@ public class DirTree {
                 keys.add(in.keys[i]);
                 children.add(in.children[i]);
             }
-            return new NodeData(false, Collections.emptyList(), -1, -1, keys, children, allocated, free);
+            return new NodeData(false, Collections.emptyList(), keys, children, allocated, free);
         }
 
         @Override
@@ -145,8 +138,6 @@ public class DirTree {
             state.put("l", new CborObject.CborBoolean(isLeaf));
             if (isLeaf) {
                 state.put("c", new CborObject.CborList(entries));
-                state.put("p", new CborObject.CborLong(prev));
-                state.put("n", new CborObject.CborLong(next));
             } else {
                 state.put("k", new CborObject.CborList(keys.stream()
                         .map(CborObject.CborString::new)
@@ -174,9 +165,9 @@ public class DirTree {
                     Collections.emptyList();
             if (isLeaf)
                 return new NodeData(true, m.getList("c", NamedRelativeCapability::fromCbor),
-                        (int) m.getLong("p"), (int) m.getLong("n"), Collections.emptyList(), Collections.emptyList(),
+                        Collections.emptyList(), Collections.emptyList(),
                         allocated, free);
-            return new NodeData(false, Collections.emptyList(), -1, -1,
+            return new NodeData(false, Collections.emptyList(),
                     m.getList("k", c -> ((CborObject.CborString) c).value),
                     m.getList("i", c -> (int) ((CborObject.CborLong) c).value),
                     allocated, free);

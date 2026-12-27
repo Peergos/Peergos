@@ -10,14 +10,13 @@ import java.util.*;
  * Design notes (targeting the peergos directory use case):
  *  - All entries live in leaves. Internal nodes store, for each child, the smallest key that can
  *    reach that child's subtree along with the child's node id. This makes split promotion trivial
- *    (the promoted separator is just the right node's first key, which stays in the right node)
- *    and makes borrow/merge maintenance uniform between leaves and internal nodes.
- *  - Leaves form a doubly linked chain (prev/next ids) so range scans walk siblings without
- *    revisiting internal nodes, and a store backed implementation can batch/prefetch sibling reads.
+ *    (the promoted separator is just the right node's first key, which stays in the right node).
+ *  - An insert or delete only changes nodes on the path from the root to the key's leaf, plus any
+ *    nodes a split creates. So leaves aren't linked to each other, range scans walk the tree, and
+ *    deletes never borrow from or merge with siblings: a node is only removed once it is empty.
+ *    A root left with a single child absorbs it on the next insert or delete.
  *  - Splits are biased (the left node keeps ~70%) because directory insertions typically cluster
  *    at one end (IMG0001, IMG0002, ...), which reduces churn compared to 50/50 splits.
- *  - Occupancy constraints are relaxed: nodes only rebalance when below ~25% full, trading a
- *    negligible amount of height (fanout is huge) for far fewer node rewrites.
  *  - Nodes reference children by integer id, never by object reference, and every mutation is
  *    written back through the NodeStore, so replacing RamNodeStore with the real encrypted
  *    array only means implementing NodeStore.
@@ -105,8 +104,6 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
 
     public static final class LeafNode extends Node {
         public final Object[] values;
-        public int prev = -1;
-        public int next = -1;
 
         public LeafNode(int capacity) {
             super(capacity);
@@ -125,8 +122,6 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
             System.arraycopy(values, 0, res.values, 0, keyCount);
             res.keyCount = keyCount;
             res.id = id;
-            res.prev = prev;
-            res.next = next;
             return res;
         }
     }
@@ -185,8 +180,6 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
     private final NodeStore store;
     private final int leafCapacity;
     private final int internalCapacity;
-    private final int minLeafKeys;
-    private final int minInternalChildren;
     // the root keeps its id for the life of the tree, so a store can keep it somewhere fixed
     private final int root;
     private long size;
@@ -200,13 +193,11 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
         this.store = store;
         this.leafCapacity = leafCapacity;
         this.internalCapacity = internalCapacity;
-        this.minLeafKeys = Math.max(1, leafCapacity / 4);
-        this.minInternalChildren = Math.max(2, internalCapacity / 4);
         this.root = store.allocate(new LeafNode(leafCapacity));
         this.size = 0;
     }
 
-    /** Reopen an existing tree from its root id. Counts entries by walking the leaf chain. */
+    /** Reopen an existing tree from its root id. Counts entries by walking the tree. */
     public BPlusTree(NodeStore store, int leafCapacity, int internalCapacity, int rootId) {
         this(store, leafCapacity, internalCapacity, rootId, -1);
     }
@@ -220,8 +211,6 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
         this.store = store;
         this.leafCapacity = leafCapacity;
         this.internalCapacity = internalCapacity;
-        this.minLeafKeys = Math.max(1, leafCapacity / 4);
-        this.minInternalChildren = Math.max(2, internalCapacity / 4);
         this.root = rootId;
         this.size = size < 0 ? computeSize() : size;
     }
@@ -284,11 +273,17 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
         return (LeafNode) n;
     }
 
-    private LeafNode firstLeaf() {
+    /** The root, after absorbing a lone child, which any insert or delete would read next anyway. */
+    private Node readRootForWrite() {
         Node n = store.read(root);
-        while (!n.isLeaf())
-            n = store.read(((InternalNode) n).children[0]);
-        return (LeafNode) n;
+        while (!n.isLeaf() && n.keyCount == 1) {
+            Node child = store.read(((InternalNode) n).children[0]);
+            Node pulled = child.copy(child.isLeaf() ? leafCapacity : internalCapacity);
+            store.free(child.id);
+            store.write(root, pulled);
+            n = pulled;
+        }
+        return n;
     }
 
     @SuppressWarnings("unchecked")
@@ -315,7 +310,7 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
         Objects.requireNonNull(key);
         Objects.requireNonNull(value);
         List<Step> path = new ArrayList<>();
-        Node n = store.read(root);
+        Node n = readRootForWrite();
         while (!n.isLeaf()) {
             InternalNode in = (InternalNode) n;
             // maintain keys[0] as a true lower bound of the subtree, needed for merges of internal nodes
@@ -382,14 +377,6 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
         }
         leaf.keyCount = leftCount;
         int rightId = store.allocate(right);
-        right.prev = leaf.id;
-        right.next = leaf.next;
-        if (leaf.next != -1) {
-            LeafNode after = (LeafNode) store.read(leaf.next);
-            after.prev = rightId;
-            store.write(after.id, after);
-        }
-        leaf.next = rightId;
         store.write(leaf.id, leaf);
         store.write(rightId, right);
         insertIntoParent(path, leaf, right.keys[0], rightId);
@@ -440,7 +427,7 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
     public V remove(String key) {
         Objects.requireNonNull(key);
         List<Step> path = new ArrayList<>();
-        Node n = store.read(root);
+        Node n = readRootForWrite();
         while (!n.isLeaf()) {
             InternalNode in = (InternalNode) n;
             int idx = childIndex(in, key);
@@ -458,137 +445,35 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
         leaf.keys[leaf.keyCount] = null;
         leaf.values[leaf.keyCount] = null;
         size--;
-        store.write(leaf.id, leaf);
-        rebalanceAfterDelete(leaf, path);
+        if (leaf.keyCount > 0 || path.isEmpty())
+            store.write(leaf.id, leaf);
+        else
+            removeEmpty(leaf, path);
         return old;
     }
 
-    private void rebalanceAfterDelete(Node n, List<Step> path) {
+    /** Free an empty non root node, and remove it from its parent, and so on up while parents become empty. */
+    private void removeEmpty(Node n, List<Step> path) {
         while (true) {
-            if (path.isEmpty()) {
-                // n is the root: pull up its only child if it has just one
-                if (!n.isLeaf() && n.keyCount == 1) {
-                    Node child = store.read(((InternalNode) n).children[0]);
-                    Node pulled = child.copy(child.isLeaf() ? leafCapacity : internalCapacity);
-                    if (pulled.isLeaf()) {
-                        ((LeafNode) pulled).prev = -1;
-                        ((LeafNode) pulled).next = -1;
-                    }
-                    store.free(child.id);
-                    store.write(root, pulled);
-                }
-                return;
-            }
-            int min = n.isLeaf() ? minLeafKeys : minInternalChildren;
-            if (n.keyCount >= min)
-                return;
+            store.free(n.id);
             Step step = path.remove(path.size() - 1);
             InternalNode parent = step.node;
-            int idx = step.childIndex;
-            if (idx > 0) {
-                Node left = store.read(parent.children[idx - 1]);
-                if (left.keyCount > min) {
-                    borrowFromLeft(parent, idx, left, n);
-                    return;
-                }
+            int i = step.childIndex;
+            int tail = parent.keyCount - i - 1;
+            System.arraycopy(parent.keys, i + 1, parent.keys, i, tail);
+            System.arraycopy(parent.children, i + 1, parent.children, i, tail);
+            parent.keyCount--;
+            parent.keys[parent.keyCount] = null;
+            if (parent.keyCount > 0) {
+                store.write(parent.id, parent);
+                return;
             }
-            if (idx < parent.keyCount - 1) {
-                Node right = store.read(parent.children[idx + 1]);
-                if (right.keyCount > min) {
-                    borrowFromRight(parent, idx, n, right);
-                    return;
-                }
+            if (path.isEmpty()) {
+                store.write(root, new LeafNode(leafCapacity));
+                return;
             }
-            if (idx > 0)
-                mergeChildren(parent, idx - 1);
-            else
-                mergeChildren(parent, idx);
             n = parent;
         }
-    }
-
-    /** Move the last entry of left to the front of node, and update node's separator in parent. */
-    private void borrowFromLeft(InternalNode parent, int nodeIdx, Node left, Node node) {
-        int from = left.keyCount - 1;
-        if (node.isLeaf()) {
-            LeafNode l = (LeafNode) left, n = (LeafNode) node;
-            System.arraycopy(n.keys, 0, n.keys, 1, n.keyCount);
-            System.arraycopy(n.values, 0, n.values, 1, n.keyCount);
-            n.keys[0] = l.keys[from];
-            n.values[0] = l.values[from];
-            l.keys[from] = null;
-            l.values[from] = null;
-        } else {
-            InternalNode l = (InternalNode) left, n = (InternalNode) node;
-            System.arraycopy(n.keys, 0, n.keys, 1, n.keyCount);
-            System.arraycopy(n.children, 0, n.children, 1, n.keyCount);
-            n.keys[0] = l.keys[from];
-            n.children[0] = l.children[from];
-            l.keys[from] = null;
-        }
-        left.keyCount--;
-        node.keyCount++;
-        parent.keys[nodeIdx] = node.keys[0];
-        store.write(left.id, left);
-        store.write(node.id, node);
-        store.write(parent.id, parent);
-    }
-
-    /** Move the first entry of right to the end of node, and update right's separator in parent. */
-    private void borrowFromRight(InternalNode parent, int nodeIdx, Node node, Node right) {
-        if (node.isLeaf()) {
-            LeafNode n = (LeafNode) node, r = (LeafNode) right;
-            n.keys[n.keyCount] = r.keys[0];
-            n.values[n.keyCount] = r.values[0];
-            System.arraycopy(r.keys, 1, r.keys, 0, r.keyCount - 1);
-            System.arraycopy(r.values, 1, r.values, 0, r.keyCount - 1);
-            r.keys[r.keyCount - 1] = null;
-            r.values[r.keyCount - 1] = null;
-        } else {
-            InternalNode n = (InternalNode) node, r = (InternalNode) right;
-            n.keys[n.keyCount] = r.keys[0];
-            n.children[n.keyCount] = r.children[0];
-            System.arraycopy(r.keys, 1, r.keys, 0, r.keyCount - 1);
-            System.arraycopy(r.children, 1, r.children, 0, r.keyCount - 1);
-            r.keys[r.keyCount - 1] = null;
-        }
-        node.keyCount++;
-        right.keyCount--;
-        parent.keys[nodeIdx + 1] = right.keys[0];
-        store.write(node.id, node);
-        store.write(right.id, right);
-        store.write(parent.id, parent);
-    }
-
-    /** Merge parent's children i and i+1 into child i, removing the i+1 entry from parent. */
-    private void mergeChildren(InternalNode parent, int i) {
-        Node l = store.read(parent.children[i]);
-        Node r = store.read(parent.children[i + 1]);
-        if (l.isLeaf()) {
-            LeafNode left = (LeafNode) l, right = (LeafNode) r;
-            System.arraycopy(right.keys, 0, left.keys, left.keyCount, right.keyCount);
-            System.arraycopy(right.values, 0, left.values, left.keyCount, right.keyCount);
-            left.keyCount += right.keyCount;
-            left.next = right.next;
-            if (right.next != -1) {
-                LeafNode after = (LeafNode) store.read(right.next);
-                after.prev = left.id;
-                store.write(after.id, after);
-            }
-        } else {
-            InternalNode left = (InternalNode) l, right = (InternalNode) r;
-            System.arraycopy(right.keys, 0, left.keys, left.keyCount, right.keyCount);
-            System.arraycopy(right.children, 0, left.children, left.keyCount, right.keyCount);
-            left.keyCount += right.keyCount;
-        }
-        store.free(r.id);
-        int tail = parent.keyCount - i - 2;
-        System.arraycopy(parent.keys, i + 2, parent.keys, i + 1, tail);
-        System.arraycopy(parent.children, i + 2, parent.children, i + 1, tail);
-        parent.keyCount--;
-        parent.keys[parent.keyCount] = null;
-        store.write(l.id, l);
-        store.write(parent.id, parent);
     }
 
     /*
@@ -608,34 +493,55 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
      * A null fromInclusive means from the start, a null toExclusive means to the end.
      */
     public Iterator<Entry<V>> range(String fromInclusive, String toExclusive) {
-        LeafNode startLeaf = fromInclusive == null ? firstLeaf() : leafFor(fromInclusive);
-        int pos;
-        if (fromInclusive == null) {
-            pos = 0;
-        } else {
-            int found = searchLeaf(startLeaf, fromInclusive);
-            pos = found >= 0 ? found : -found - 1;
-        }
-        return new RangeIterator(startLeaf, pos, toExclusive);
+        return new RangeIterator(fromInclusive, toExclusive);
     }
 
     private final class RangeIterator implements Iterator<Entry<V>> {
+        // the internal nodes above leaf, each with the index of the child the scan is in
+        private final List<Step> path = new ArrayList<>();
         private LeafNode leaf;
         private int pos;
         private final String toExclusive;
 
-        RangeIterator(LeafNode leaf, int pos, String toExclusive) {
-            this.leaf = leaf;
-            this.pos = pos;
+        RangeIterator(String fromInclusive, String toExclusive) {
             this.toExclusive = toExclusive;
+            Node n = store.read(root);
+            while (!n.isLeaf()) {
+                InternalNode in = (InternalNode) n;
+                int idx = fromInclusive == null ? 0 : childIndex(in, fromInclusive);
+                path.add(new Step(in, idx));
+                n = store.read(in.children[idx]);
+            }
+            leaf = (LeafNode) n;
+            if (fromInclusive != null) {
+                int found = searchLeaf(leaf, fromInclusive);
+                pos = found >= 0 ? found : -found - 1;
+            }
             skipExhaustedLeaves();
         }
 
         private void skipExhaustedLeaves() {
             while (leaf != null && pos >= leaf.keyCount) {
-                leaf = leaf.next == -1 ? null : (LeafNode) store.read(leaf.next);
+                leaf = nextLeaf();
                 pos = 0;
             }
+        }
+
+        private LeafNode nextLeaf() {
+            while (!path.isEmpty()) {
+                Step top = path.remove(path.size() - 1);
+                int idx = top.childIndex + 1;
+                if (idx < top.node.keyCount) {
+                    path.add(new Step(top.node, idx));
+                    Node n = store.read(top.node.children[idx]);
+                    while (!n.isLeaf()) {
+                        path.add(new Step((InternalNode) n, 0));
+                        n = store.read(((InternalNode) n).children[0]);
+                    }
+                    return (LeafNode) n;
+                }
+            }
+            return null;
         }
 
         @Override
@@ -658,13 +564,9 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
 
     private long computeSize() {
         long count = 0;
-        LeafNode leaf = firstLeaf();
-        while (true) {
-            count += leaf.keyCount;
-            if (leaf.next == -1)
-                return count;
-            leaf = (LeafNode) store.read(leaf.next);
-        }
+        for (Iterator<Entry<V>> it = iterator(); it.hasNext(); it.next())
+            count++;
+        return count;
     }
 
     /*
@@ -679,20 +581,9 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
         int leafDepth = 0;
         for (Node n = rootNode; !n.isLeaf(); n = store.read(((InternalNode) n).children[0]))
             leafDepth++;
-        List<Integer> leafIds = new ArrayList<>();
-        long counted = checkNode(rootNode, true, null, null, 0, leafDepth, leafIds);
+        long counted = checkNode(rootNode, true, null, null, 0, leafDepth);
         if (counted != size)
             throw new IllegalStateException("Size mismatch: counted " + counted + " but size = " + size);
-        // verify the leaf chain matches the in-order leaves
-        for (int i = 0; i < leafIds.size(); i++) {
-            LeafNode leaf = (LeafNode) store.read(leafIds.get(i));
-            int expectedPrev = i == 0 ? -1 : leafIds.get(i - 1);
-            int expectedNext = i == leafIds.size() - 1 ? -1 : leafIds.get(i + 1);
-            if (leaf.prev != expectedPrev)
-                throw new IllegalStateException("Leaf " + leaf.id + " prev = " + leaf.prev + ", expected " + expectedPrev);
-            if (leaf.next != expectedNext)
-                throw new IllegalStateException("Leaf " + leaf.id + " next = " + leaf.next + ", expected " + expectedNext);
-        }
     }
 
     private long checkNode(Node n,
@@ -700,8 +591,7 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
                            String lowerInclusive,
                            String upperExclusive,
                            int depth,
-                           int leafDepth,
-                           List<Integer> leafIds) {
+                           int leafDepth) {
         for (int i = 1; i < n.keyCount; i++)
             if (n.keys[i - 1].compareTo(n.keys[i]) >= 0)
                 throw new IllegalStateException("Keys not strictly ascending in node " + n.id);
@@ -716,21 +606,20 @@ public class BPlusTree<V> implements Iterable<BPlusTree.Entry<V>> {
                 throw new IllegalStateException("Leaf " + n.id + " at depth " + depth + ", expected " + leafDepth);
             if (n.keyCount > leafCapacity)
                 throw new IllegalStateException("Leaf " + n.id + " over capacity");
-            if (!isRoot && n.keyCount < minLeafKeys)
-                throw new IllegalStateException("Leaf " + n.id + " under min occupancy");
-            leafIds.add(n.id);
+            if (!isRoot && n.keyCount == 0)
+                throw new IllegalStateException("Leaf " + n.id + " is empty");
             return n.keyCount;
         }
         InternalNode in = (InternalNode) n;
         if (in.keyCount > internalCapacity)
             throw new IllegalStateException("Internal " + n.id + " over capacity");
-        if (in.keyCount < (isRoot ? 2 : minInternalChildren))
-            throw new IllegalStateException("Internal " + n.id + " under min occupancy");
+        if (in.keyCount == 0)
+            throw new IllegalStateException("Internal " + n.id + " has no children");
         long count = 0;
         for (int i = 0; i < in.keyCount; i++) {
             String childLower = i == 0 ? lowerInclusive : in.keys[i];
             String childUpper = i == in.keyCount - 1 ? upperExclusive : in.keys[i + 1];
-            count += checkNode(store.read(in.children[i]), false, childLower, childUpper, depth + 1, leafDepth, leafIds);
+            count += checkNode(store.read(in.children[i]), false, childLower, childUpper, depth + 1, leafDepth);
         }
         return count;
     }

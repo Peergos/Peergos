@@ -221,4 +221,69 @@ public class BPlusTreeTests {
         }
         assertSameContents(reference, tree);
     }
+
+    private static final class RecordingStore implements BPlusTree.NodeStore {
+        final BPlusTree.RamNodeStore inner = new BPlusTree.RamNodeStore();
+        final Set<Integer> read = new HashSet<>(), written = new HashSet<>(), allocated = new HashSet<>(), freed = new HashSet<>();
+
+        void reset() {
+            read.clear();
+            written.clear();
+            allocated.clear();
+            freed.clear();
+        }
+
+        public BPlusTree.Node read(int id) {
+            read.add(id);
+            return inner.read(id);
+        }
+
+        public void write(int id, BPlusTree.Node node) {
+            written.add(id);
+            inner.write(id, node);
+        }
+
+        public int allocate(BPlusTree.Node node) {
+            int id = inner.allocate(node);
+            allocated.add(id);
+            return id;
+        }
+
+        public void free(int id) {
+            freed.add(id);
+            inner.free(id);
+        }
+    }
+
+    @Test
+    public void writesOnlyTouchTheSearchPath() {
+        Random rnd = new Random(11);
+        RecordingStore store = new RecordingStore();
+        BPlusTree<String> tree = new BPlusTree<>(store, 4, 4);
+        TreeMap<String, String> reference = new TreeMap<>();
+        for (int i = 0; i < 200_000; i++) {
+            String key = "k" + rnd.nextInt(3_000);
+            store.reset();
+            if (rnd.nextInt(10) < (i < 100_000 ? 6 : 3))
+                Assert.assertEquals(reference.put(key, "v" + i), tree.put(key, "v" + i));
+            else
+                Assert.assertEquals(reference.remove(key), tree.remove(key));
+            // a search for key reads exactly one node per level, plus the root's lone child if it is absorbed
+            Assert.assertTrue(store.read.size() <= 2 + depth(store.inner, tree.rootId()));
+            for (int id : store.written)
+                Assert.assertTrue("wrote unread node " + id, store.read.contains(id) || store.allocated.contains(id));
+            Assert.assertTrue(store.read.containsAll(store.freed));
+            if (i % 1000 == 0)
+                tree.checkInvariants();
+        }
+        tree.checkInvariants();
+        assertSameContents(reference, tree);
+    }
+
+    private static int depth(BPlusTree.RamNodeStore store, int root) {
+        int d = 0;
+        for (BPlusTree.Node n = store.read(root); !n.isLeaf(); n = store.read(((BPlusTree.InternalNode) n).children[0]))
+            d++;
+        return d;
+    }
 }
