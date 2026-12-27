@@ -7374,17 +7374,11 @@ public class UserContext {
             progress.accept("Deriving keys from your recovery key");
             return RecoveryKey.derive(recoveryKey, owner, crypto).thenCompose(derived -> {
                 SigningKeyPair next = derived.nextIdentity;
-                return next.secretSigningKey.signMessage(new IdentityRouting.RecoveryRequest(owner, System.currentTimeMillis()).serialize(), SigningDomain.RECOVERY_REQUEST)
-                        .thenCompose(signedReq -> network.identityRouting.recoveryData(owner, next.publicSigningKey, signedReq))
-                        .thenCompose(data -> {
-                            progress.accept("Restoring your login data");
-                            BoxingKeyPair recovery = data.wrapped.unwrap(derived.wrapKey);
-                            return restoreEntryPoints(data.copies, recovery)
-                                    .thenCompose(restored -> resolvableEntries(restored, username, passwordStolen, network))
-                                    .thenCompose(restored -> RecoveryKey.derive(newRecoveryKey, owner, crypto)
-                                            .thenCompose(nextDerived -> rotate(username, owner, next, restored, nextDerived,
-                                                    newPassword, network, crypto, progress)));
-                        });
+                return network.identityRouting.rotations(owner)
+                        .thenCompose(records -> IdentityKeys.rotated(owner, records, crypto.hasher))
+                        .thenCompose(current -> current.isPresent() && current.get().equals(next.publicSigningKey) ?
+                                finishRotatedRecovery(username, owner, next, newRecoveryKey, newPassword, network, crypto, progress) :
+                                startRecovery(username, owner, derived, newRecoveryKey, newPassword, passwordStolen, network, crypto, progress));
             });
         }).thenCompose(x -> {
             progress.accept("Logging in");
@@ -7399,6 +7393,58 @@ public class UserContext {
                     })
                     .thenCompose(x -> passwordStolen ? context.rotateAllKeys(newPassword, progress) : Futures.of(context));
         });
+    }
+
+    /** A recovery stopped after the identity rotated, before the login data was stored: the identity's key is
+     *  already the one this recovery key derives, and the login data is restored from the copy stored with the new
+     *  recovery key it committed to, which the user must give again.
+     */
+    private static CompletableFuture<Boolean> finishRotatedRecovery(String username,
+                                                                    PublicKeyHash owner,
+                                                                    SigningKeyPair next,
+                                                                    String newRecoveryKey,
+                                                                    String newPassword,
+                                                                    NetworkAccess network,
+                                                                    Crypto crypto,
+                                                                    Consumer<String> progress) {
+        progress.accept("Finishing an earlier recovery");
+        return RecoveryKey.derive(newRecoveryKey, owner, crypto).thenCompose(nextDerived -> nextDerived.nextIdentity.secretSigningKey
+                .signMessage(new IdentityRouting.RecoveryRequest(owner, System.currentTimeMillis()).serialize(), SigningDomain.RECOVERY_REQUEST)
+                .thenCompose(signedReq -> network.identityRouting.recoveryData(owner, nextDerived.nextIdentity.publicSigningKey, signedReq))
+                .exceptionally(t -> {
+                    throw new IllegalStateException("An earlier recovery with this key replaced your identity key but didn't finish. " +
+                            "Give the new recovery key you saved then, or use it as your recovery key.", t);
+                })
+                .thenCompose(data -> restoreEntryPoints(data.copies, data.wrapped.unwrap(nextDerived.wrapKey)))
+                .thenCompose(entries -> {
+                    if (network.dhtClient.identityKeys() instanceof IdentityKeys.Verifying)
+                        ((IdentityKeys.Verifying) network.dhtClient.identityKeys()).invalidate(owner);
+                    progress.accept("Setting your new password");
+                    return setRecoveredLogin(username, owner, next, entries.withIdentity(Optional.of(next)), newPassword, network, crypto);
+                }));
+    }
+
+    private static CompletableFuture<Boolean> startRecovery(String username,
+                                                            PublicKeyHash owner,
+                                                            RecoveryKey derived,
+                                                            String newRecoveryKey,
+                                                            String newPassword,
+                                                            boolean passwordStolen,
+                                                            NetworkAccess network,
+                                                            Crypto crypto,
+                                                            Consumer<String> progress) {
+        SigningKeyPair next = derived.nextIdentity;
+        return next.secretSigningKey.signMessage(new IdentityRouting.RecoveryRequest(owner, System.currentTimeMillis()).serialize(), SigningDomain.RECOVERY_REQUEST)
+                .thenCompose(signedReq -> network.identityRouting.recoveryData(owner, next.publicSigningKey, signedReq))
+                .thenCompose(data -> {
+                    progress.accept("Restoring your login data");
+                    BoxingKeyPair recovery = data.wrapped.unwrap(derived.wrapKey);
+                    return restoreEntryPoints(data.copies, recovery)
+                            .thenCompose(restored -> resolvableEntries(restored, username, passwordStolen, network))
+                            .thenCompose(restored -> RecoveryKey.derive(newRecoveryKey, owner, crypto)
+                                    .thenCompose(nextDerived -> rotate(username, owner, next, restored, nextDerived,
+                                            newPassword, network, crypto, progress)));
+                });
     }
 
     /** After a recovery from a thief who had our password, and with it our home's keys: every key below our home is
@@ -7417,38 +7463,69 @@ public class UserContext {
         // Every root of ours is rotated, not only the home: a thief could have added recovery copies naming others,
         // or a home of their own making, whose keys they know.
         List<EntryPoint> roots = new ArrayList<>();
+        List<RotatedRoot> done = new ArrayList<>();
         return updateLoginEntries(password, noMfa, entries -> {
                     entries.entries.stream().filter(e -> e.ownerName.equals(username)).forEach(roots::add);
                     return entries;
                 })
                 .thenCompose(x -> getWriterQuotas(owner))
-                .thenCompose(quotas -> Futures.reduceAll(roots, new ArrayList<WritableAbsoluteCapability>(),
-                                (acc, root) -> rotateRoot(root, rotatedSigners).thenApply(cap -> {
-                                    cap.ifPresent(acc::add);
-                                    return acc;
-                                }),
-                                (a, b) -> b)
-                        .thenCompose(rotated -> carryOverWriterQuotas(quotas, rotatedSigners)
-                                .thenCompose(x -> updateLoginEntries(password, noMfa, entries -> entries.withEntries(rotated.stream()
-                                        .map(cap -> new EntryPoint(cap, username))
-                                        .collect(Collectors.toList()))))
-                                .thenCompose(x -> removeOtherWriters(rotated.stream()
-                                        .map(cap -> cap.writer)
-                                        .collect(Collectors.toSet())))))
+                // nothing old is deleted or taken away until every root has a new tree and the login data names them,
+                // so a refused write or a closed tab leaves the drive as it was
+                .thenCompose(quotas -> Futures.asyncExceptionally(() -> Futures.reduceAll(roots, done,
+                                        (acc, root) -> rotateRoot(root, rotatedSigners).thenApply(r -> {
+                                            r.ifPresent(acc::add);
+                                            return acc;
+                                        }),
+                                        (a, b) -> b),
+                                t -> removeNewWriters(done).thenCompose(x -> Futures.<List<RotatedRoot>>errored(new IllegalStateException(
+                                        "Couldn't replace every key in your drive, so nothing was changed: " + t.getMessage(), t))))
+                        .thenCompose(rotated -> carryOverWriterQuotas(quotas, rotatedSigners).thenApply(x -> rotated)))
+                .thenCompose(rotated -> {
+                    List<EntryPoint> newRoots = rotated.stream()
+                            .map(r -> new EntryPoint(r.newCap, username))
+                            .collect(Collectors.toList());
+                    AtomicReference<UserStaticData.EntryPoints> stored = new AtomicReference<>();
+                    return updateLoginEntries(password, noMfa, entries -> {
+                                UserStaticData.EntryPoints updated = entries.withEntries(newRoots);
+                                stored.set(updated);
+                                return updated;
+                            })
+                            .thenCompose(x -> writeRecoveryCopy(stored.get(), signer, network, crypto))
+                            .thenCompose(x -> Futures.reduceAll(rotated, true,
+                                    (b, r) -> removeOldRoot(r),
+                                    (a, b) -> a && b))
+                            .thenCompose(x -> removeOtherWriters(rotated.stream()
+                                    .map(r -> r.newCap.writer)
+                                    .collect(Collectors.toSet())));
+                })
                 .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
                 .thenCompose(ctx -> ctx.replaceSocialKeys(password, noMfa, progress))
                 .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
                 .thenCompose(ctx -> ctx.sendAgainAfterRotatingAllKeys(progress).thenApply(x -> ctx));
     }
 
-    /** Rotates every key below one of our roots into a new writer owned by the identity, removing the old writer. */
-    private CompletableFuture<Optional<WritableAbsoluteCapability>> rotateRoot(EntryPoint entry, Map<PublicKeyHash, PublicKeyHash> rotatedSigners) {
+    private static final class RotatedRoot {
+        final WritableAbsoluteCapability oldCap, newCap;
+        final SigningPrivateKeyAndPublicHash oldSigner;
+
+        RotatedRoot(WritableAbsoluteCapability oldCap, SigningPrivateKeyAndPublicHash oldSigner, WritableAbsoluteCapability newCap) {
+            this.oldCap = oldCap;
+            this.oldSigner = oldSigner;
+            this.newCap = newCap;
+        }
+    }
+
+    /** Writes a root's whole tree again under new keys and a new writer owned by the identity, beside the old one,
+     *  which stays until the login data names the new root.
+     *
+     * @return empty for a root that is a folder inside another tree, which is rotated with that tree
+     */
+    private CompletableFuture<Optional<RotatedRoot>> rotateRoot(EntryPoint entry, Map<PublicKeyHash, PublicKeyHash> rotatedSigners) {
         PublicKeyHash owner = signer.publicKeyHash;
         return NetworkAccess.getLatestEntryPoint(entry, network).thenCompose(r -> {
             FileWrapper root = r.file;
-            // one inside another tree is rotated with that tree; rotating it alone would delete it from there
             if (root.getPointer().fileAccess.hasParentLink(root.getPointer().capability.rBaseKey))
-                return Futures.of(Optional.<WritableAbsoluteCapability>empty());
+                return Futures.of(Optional.<RotatedRoot>empty());
             WritableAbsoluteCapability oldCap = root.writableFilePointer();
             SigningPrivateKeyAndPublicHash oldSigner = root.signingPair();
             return writeSynchronizer.applyComplexComputation(owner, signer,
@@ -7466,18 +7543,43 @@ public class UserContext {
                                         return root.getPointer().fileAccess.rotateAllKeys(true, new CryptreeNode.CapAndSigner(oldCap, oldSigner),
                                                         new CryptreeNode.CapAndSigner(newCap, newSigner), identity, identity, Optional.empty(),
                                                         Optional.empty(), mirrorBatId(), true, rotatedSigners, network, crypto, made.left, c)
-                                                .thenCompose(rotated -> IpfsTransaction.call(owner, tid -> FileWrapper.deleteAllChunks(oldCap,
-                                                        oldSigner, true, tid, crypto.hasher, network, rotated.left, c), network.dhtClient))
-                                                .thenCompose(v -> oldSigner.publicKeyHash.equals(owner) ?
-                                                        Futures.of(v) :
-                                                        CryptreeNode.deAuthoriseSigner(owner, signer, oldSigner.publicKeyHash, network, v, c))
-                                                .thenApply(v -> new Pair<>(v, newCap));
+                                                .thenApply(rotated -> new Pair<>(rotated.left, new RotatedRoot(oldCap, oldSigner, newCap)));
                                     }))
-                    .thenApply(done -> Optional.of(done.right));
-        }).exceptionally(t -> {
-            LOG.log(Level.WARNING, "Couldn't rotate the root " + entry.ownerName + " " + entry.pointer.writer + ", dropping it", t);
-            return Optional.empty();
+                    .thenApply(res -> Optional.of(res.right));
         });
+    }
+
+    /** Once the login data names a root's new tree: the old tree is deleted and its writer taken away. */
+    private CompletableFuture<Boolean> removeOldRoot(RotatedRoot r) {
+        PublicKeyHash owner = signer.publicKeyHash;
+        return writeSynchronizer.applyComplexUpdate(owner, r.oldSigner,
+                        (s, c) -> IpfsTransaction.call(owner, tid -> FileWrapper.deleteAllChunks(r.oldCap, r.oldSigner, true, tid,
+                                crypto.hasher, network, s, c), network.dhtClient))
+                .thenApply(x -> true)
+                .exceptionally(t -> {
+                    // taking the writer away below is what matters; its blocks are then unreachable
+                    LOG.log(Level.WARNING, "Couldn't delete the old tree of " + r.oldCap.writer, t);
+                    return false;
+                })
+                .thenCompose(x -> r.oldSigner.publicKeyHash.equals(owner) ?
+                        Futures.of(true) :
+                        writeSynchronizer.applyComplexUpdate(owner, signer,
+                                (s, c) -> CryptreeNode.deAuthoriseSigner(owner, signer, r.oldSigner.publicKeyHash, network, s, c))
+                                .thenApply(v -> true));
+    }
+
+    /** After a failed rotation, the new trees made so far are let go, as the login data never named them. */
+    private CompletableFuture<Boolean> removeNewWriters(List<RotatedRoot> made) {
+        PublicKeyHash owner = signer.publicKeyHash;
+        return Futures.reduceAll(made, true,
+                (b, r) -> writeSynchronizer.applyComplexUpdate(owner, signer,
+                                (s, c) -> CryptreeNode.deAuthoriseSigner(owner, signer, r.newCap.writer, network, s, c))
+                        .thenApply(v -> true)
+                        .exceptionally(t -> {
+                            LOG.log(Level.WARNING, "Couldn't remove the unused writer " + r.newCap.writer, t);
+                            return false;
+                        }),
+                (a, b) -> a && b);
     }
 
     /** The peergos account's pki key is named on its identity, and only there means anything. */

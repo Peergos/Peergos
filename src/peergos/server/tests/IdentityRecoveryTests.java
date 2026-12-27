@@ -149,7 +149,8 @@ public class IdentityRecoveryTests {
         Assert.assertTrue("the thief's password no longer logs in", failed(() -> UserContext.signIn(username, "thiefs-password",
                 UserTests::noMfa, Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join()));
         Assert.assertTrue("the used recovery key no longer recovers", failed(() -> UserContext.recoverAccount(username, recoveryKey,
-                "x", newRecoveryKey, false, Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join()));
+                "x", "cabin-cable-cactus-cage-cake-call-calm-camera-camp-canal-cancel-candy", false,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join()));
 
         UserContext again = UserContext.signIn(username, "new-password", UserTests::noMfa,
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
@@ -207,6 +208,82 @@ public class IdentityRecoveryTests {
         UserContext again = UserContext.signIn(username, "third-password", UserTests::noMfa,
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
         UserTests.checkFileContents(more, again.getByPath(PathUtil.get(username, "b.txt")).join().get(), again);
+    }
+
+    /** Fails the first call of one method once armed, once, on a network otherwise as given. */
+    private static NetworkAccess failing(NetworkAccess base, String method, java.util.concurrent.atomic.AtomicBoolean armed) {
+        java.util.function.BiFunction<Class<?>, Object, Object> wrap = (iface, target) -> java.lang.reflect.Proxy.newProxyInstance(
+                iface.getClassLoader(), new Class[]{iface}, (proxy, m, a) -> {
+                    if (m.getName().equals(method) && armed.compareAndSet(true, false))
+                        return Futures.errored(new RuntimeException("injected failure of " + method));
+                    try {
+                        return m.invoke(target, a);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        ContentAddressedStorage blocks = (ContentAddressedStorage) wrap.apply(ContentAddressedStorage.class, ((BufferedStorage) base.dhtClient).target());
+        return NetworkAccess.buildBuffered(blocks, base.batCave, base.coreNode, (Account) wrap.apply(Account.class, base.account),
+                base.mutable, 0, base.social, base.instanceAdmin, base.spaceUsage, base.serverMessager, base.identityRouting,
+                base.hasher, base.usernames, false, false);
+    }
+
+    @Test
+    public void aFullRecoveryThatCantReplaceEveryKeyChangesNothingAndCanBeRunAgain() throws Exception {
+        String username = "refused" + (System.currentTimeMillis() % 100_000);
+        String key = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
+        UserContext user = UserContext.signUp(username, "first-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        byte[] data = "keep me".getBytes();
+        user.getUserRoot().join().uploadOrReplaceFile("a.txt", AsyncReader.build(data), data.length,
+                user.network, crypto, () -> false, l -> {}).join();
+        Assert.assertTrue(user.commitRecoveryKey(key).join());
+        PublicKeyHash home = user.getUserRoot().join().writer();
+
+        // the commit that writes the home's new tree is refused, as when the drive is near its quota
+        java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
+        NetworkAccess net = failing(Builder.buildLocalJavaNetworkAccess(port).join(), "bulkCommit", armed);
+        Assert.assertTrue(failed(() -> UserContext.recoverAccount(username, key, "new-password",
+                "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist", true, net, crypto, s -> {
+                    if (s.startsWith("Replacing every key"))
+                        armed.set(true);
+                }).join()));
+        Assert.assertFalse("the rotation's commit was the one refused", armed.get());
+
+        UserContext after = UserContext.signIn(username, "new-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        Assert.assertEquals("the home is the one from before", home, after.getUserRoot().join().writer());
+        UserTests.checkFileContents(data, after.getByPath(PathUtil.get(username, "a.txt")).join().get(), after);
+        PublicKeyHash owner = after.signer.publicKeyHash;
+        Set<PublicKeyHash> owned = WriterData.getWriterData(owner, owner, after.network.mutable, after.network.dhtClient).join()
+                .props.get().directOwnedKeys(owner, after.network.dhtClient, crypto.hasher).join();
+        Assert.assertTrue("the home keeps its writer", owned.contains(home));
+
+        UserContext finished = after.rotateAllKeys("new-password", s -> {}).join();
+        Assert.assertNotEquals(home, finished.getUserRoot().join().writer());
+        UserTests.checkFileContents(data, finished.getByPath(PathUtil.get(username, "a.txt")).join().get(), finished);
+    }
+
+    @Test
+    public void aRecoveryStoppedAfterTheRotationFinishesWhenRunAgain() throws Exception {
+        String username = "stopped" + (System.currentTimeMillis() % 100_000);
+        String key = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
+        String newKey = "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist";
+        UserContext user = UserContext.signUp(username, "first-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        byte[] data = "keep me".getBytes();
+        user.getUserRoot().join().uploadOrReplaceFile("a.txt", AsyncReader.build(data), data.length,
+                user.network, crypto, () -> false, l -> {}).join();
+        Assert.assertTrue(user.commitRecoveryKey(key).join());
+
+        NetworkAccess net = failing(Builder.buildLocalJavaNetworkAccess(port).join(), "setLoginData", new java.util.concurrent.atomic.AtomicBoolean(true));
+        Assert.assertTrue(failed(() -> UserContext.recoverAccount(username, key, "new-password", newKey, false, net, crypto, s -> {}).join()));
+
+        // pressed again with the same fields
+        UserContext recovered = UserContext.recoverAccount(username, key, "new-password", newKey, false,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+        UserTests.checkFileContents(data, recovered.getByPath(PathUtil.get(username, "a.txt")).join().get(), recovered);
+        UserContext again = UserContext.signIn(username, "new-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        UserTests.checkFileContents(data, again.getByPath(PathUtil.get(username, "a.txt")).join().get(), again);
     }
 
     @Test
