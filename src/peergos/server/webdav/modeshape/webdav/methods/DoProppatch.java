@@ -22,7 +22,6 @@ import peergos.server.webdav.modeshape.webdav.WebdavStatus;
 import peergos.server.webdav.modeshape.webdav.exceptions.AccessDeniedException;
 import peergos.server.webdav.modeshape.webdav.exceptions.LockFailedException;
 import peergos.server.webdav.modeshape.webdav.exceptions.WebdavException;
-import peergos.server.webdav.modeshape.webdav.fromcatalina.RequestUtil;
 import peergos.server.webdav.modeshape.webdav.fromcatalina.XMLHelper;
 import peergos.server.webdav.modeshape.webdav.fromcatalina.XMLWriter;
 import peergos.server.webdav.modeshape.webdav.locking.LockedObject;
@@ -36,6 +35,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import javax.xml.parsers.DocumentBuilder;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.*;
 import java.util.logging.Level;
@@ -124,10 +124,12 @@ public class DoProppatch extends AbstractMethod {
                 Node tosetNode = null;
                 Node toremoveNode = null;
 
-                if (RequestUtil.streamNotConsumed(req)) {
+                // available() is 0 until the body reaches the socket, so read it to know if there is one
+                byte[] body = req.getInputStream().readAllBytes();
+                if (body.length > 0) {
                     DocumentBuilder documentBuilder = getDocumentBuilder();
                     try {
-                        Document document = documentBuilder.parse(new InputSource(req.getInputStream()));
+                        Document document = documentBuilder.parse(new InputSource(new ByteArrayInputStream(body)));
                         // Get the root element of the document
                         Element rootElement = document.getDocumentElement();
 
