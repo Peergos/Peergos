@@ -1,6 +1,7 @@
 package peergos.server.tests;
 
 import org.junit.*;
+import peergos.shared.cbor.*;
 import peergos.server.*;
 import peergos.server.util.*;
 import peergos.shared.*;
@@ -31,6 +32,7 @@ public class DirTreeTests {
     @After
     public void reset() {
         CryptreeNode.setMaxChildLinkPerBlob(500);
+        DirTree.setBase(DirTree.DEFAULT_BASE);
         DirTree.setNewDirsAreTrees(false);
     }
 
@@ -506,59 +508,85 @@ public class DirTreeTests {
         check(signIn(user.username), "g", expected, new Random(9));
     }
 
-    private static int allocated(UserContext user, String dirName) {
+    private static DirTree tree(UserContext user, String dirName) {
         FileWrapper dir = dir(user, dirName);
-        return DirTree.load(dir.getPointer().fileAccess, dir.getPointer().capability, dir.version, network).join().allocated();
+        return DirTree.load(dir.getPointer().fileAccess, dir.getPointer().capability, dir.version, network).join();
     }
 
-    /** Below half full, a tree is rebuilt, so a listing reads few nodes again. */
+    /** Deletes shrink a tree by themselves, as its shape depends only on its names, and freed ids are reused. */
     @Test
-    public void sparseTreeIsCompacted() {
+    public void deletesGiveNodesBack() {
         CryptreeNode.setMaxChildLinkPerBlob(4);
         DirTree.setNewDirsAreTrees(true);
         UserContext user = newUser();
         user.getUserRoot().join().mkdir("s", network, false, user.mirrorBatId(), crypto).join();
         List<String> names = IntStream.range(0, 200).mapToObj(i -> String.format("f%03d", i)).collect(Collectors.toList());
         upload(user, "s", names);
-        int peak = allocated(user, "s");
+        DirTree full = tree(user, "s");
         Random r = new Random(10);
         Set<String> expected = new TreeSet<>(names);
         Path path = PathUtil.get(user.username, "s");
-        // every other one, so no node empties and only a rebuild gives nodes back
         for (int i = 0; i < 200; i += 2) {
             String name = names.get(i);
             user.getByPath(path.resolve(name)).join().get().remove(dir(user, "s"), path.resolve(name), user).join();
             expected.remove(name);
         }
-        int after = allocated(user, "s");
-        Assert.assertTrue(peak + " nodes before, " + after + " after", after < peak * 3 / 4);
+        DirTree half = tree(user, "s");
+        Assert.assertTrue(full.nodesInUse() + " nodes before, " + half.nodesInUse() + " after",
+                half.nodesInUse() < full.nodesInUse() * 3 / 4);
         check(signIn(user.username), "s", expected, r);
 
         for (String name : new ArrayList<>(expected)) {
             user.getByPath(path.resolve(name)).join().get().remove(dir(user, "s"), path.resolve(name), user).join();
             expected.remove(name);
         }
-        Assert.assertTrue(allocated(user, "s") <= 2);
+        Assert.assertEquals(1, tree(user, "s").nodesInUse());
         check(signIn(user.username), "s", expected, r);
-        upload(user, "s", names.subList(0, 30));
-        check(signIn(user.username), "s", new TreeSet<>(names.subList(0, 30)), r);
+        upload(user, "s", names);
+        DirTree again = tree(user, "s");
+        Assert.assertEquals(full.nodesInUse(), again.nodesInUse());
+        Assert.assertEquals(full.allocated(), again.allocated());
+        check(signIn(user.username), "s", new TreeSet<>(names), r);
     }
 
-    /** A rebuild rewrites every node, but changes only the name deleted, so an edit made elsewhere still merges. */
+    /** Deletes elsewhere that join and free nodes still merge with an add. */
     @Test
-    public void compactionMerges() {
+    public void manyDeletesMerge() {
         List<String> initial = IntStream.range(0, 40).mapToObj(i -> String.format("f%02d", i)).collect(Collectors.toList());
         Pair<UserContext, FileWrapper> a = staleDevice(initial, 4);
-        int before = allocated(a.left, "d");
+        int before = tree(a.left, "d").nodesInUse();
         UserContext b = signIn(a.left.username);
         Set<String> expected = new TreeSet<>(initial);
         for (int i = 0; i < 40; i += 2) {
             delete(b, "d", initial.get(i));
             expected.remove(initial.get(i));
         }
-        Assert.assertTrue(allocated(b, "d") < before);
+        Assert.assertTrue(tree(b, "d").nodesInUse() < before);
         uploadVia(a.right, a.left, "g");
         expected.add("g");
         check(signIn(a.left.username), "d", expected, new Random(12));
+    }
+
+    /** A node bigger than a commit call carries, in several fragments. */
+    @Test
+    public void nodeBiggerThanACommit() {
+        CryptreeNode.setMaxChildLinkPerBlob(1 << 16);
+        DirTree.setBase(1 << 16);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("big", network, false, user.mirrorBatId(), crypto).join();
+        String longName = "\u4E2D".repeat(250);
+        List<String> names = IntStream.range(0, 3000).mapToObj(i -> String.format("%s%04d", longName, i)).collect(Collectors.toList());
+        upload(user, "big", names);
+        DirTree t = tree(user, "big");
+        Assert.assertEquals(1, t.nodesInUse());
+        FileWrapper dir = dir(user, "big");
+        int fragments = ((CborObject.CborList) ((CborObject.CborMap) ((CborObject.CborMap) dir.getPointer().fileAccess.toCbor())
+                .get("d")).get("f")).value.size();
+        Assert.assertTrue(fragments + " fragments", fragments > 2);
+        uploadVia(dir, user, "g");
+        Set<String> expected = new TreeSet<>(names);
+        expected.add("g");
+        check(signIn(user.username), "big", expected, new Random(13));
     }
 }

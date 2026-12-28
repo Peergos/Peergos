@@ -26,8 +26,7 @@ import java.util.stream.Stream;
  * <pre>
  *   java -cp Peergos.jar peergos.server.tests.DirBench [files] [delayMillis] [tree|chunks]
  * </pre>
- * With -Dbench.rebuild=true, it then deletes random files until a tree is a few deletes short of being rebuilt, and
- * times single deletes through the rebuild.
+ * With -Dbench.deletes=n, it then times n single deletes of random files, for the spread of their times.
  */
 public class DirBench {
 
@@ -106,80 +105,30 @@ public class DirBench {
             return f.remove(d.dir(), dir.resolve(toDelete), d.ctx()).join();
         });
         results.print();
-        if (tree && Boolean.getBoolean("bench.rebuild"))
-            rebuild(writer, direct, crypto, dir, session, results, files);
+        int deletes = Integer.getInteger("bench.deletes", 0);
+        if (deletes > 0)
+            deletes(names.subList(files / 2 + 1, files / 2 + 1 + deletes), dir, session, results, files);
         System.exit(0);
     }
 
-    /** The fewest nodes that can hold size children, as DirTree counts them. */
-    static int minNodes(long size) {
-        int cap = peergos.shared.user.fs.cryptree.CryptreeNode.getMaxChildLinksPerBlob();
-        long level = Math.max(1, (size + cap - 1) / cap);
-        long total = level;
-        while (level > 1) {
-            level = (level + cap - 1) / cap;
-            total += level;
-        }
-        return (int) total;
-    }
-
-    static int allocated(UserContext ctx, Path dir) {
-        FileWrapper d = ctx.getByPath(dir).join().orElseThrow();
-        return DirTree.load(d.getPointer().fileAccess, d.getPointer().capability, d.version, ctx.network).join().allocated();
-    }
-
-    static void rebuild(UserContext writer, NetworkAccess direct, Crypto crypto, Path dir, Session session, Results results, int files) {
-        int margin = Integer.getInteger("bench.rebuildMargin", 40), after = 10;
-        List<peergos.shared.user.fs.NamedAbsoluteCapability> left = new ArrayList<>(
-                writer.getByPath(dir).join().orElseThrow().getChildrenCapabilities(crypto.hasher, direct).join());
-        Collections.shuffle(left, new Random(7));
-        int allocated = allocated(writer, dir);
-        // the largest count at which a delete rebuilds the tree
-        long trigger = left.size();
-        while (trigger > 0 && allocated <= 2 * minNodes(trigger))
-            trigger--;
-        long target = trigger + margin;
-        System.out.println("\n" + left.size() + " children in " + allocated + " node ids; a rebuild at " + trigger
-                + " children, deleting down to " + target + " in process");
-        long t0 = System.currentTimeMillis();
-        while (left.size() > target) {
-            int n = (int) Math.min(SEED_BATCH, left.size() - target);
-            List<peergos.shared.user.fs.NamedAbsoluteCapability> batch = new ArrayList<>(left.subList(left.size() - n, left.size()));
-            left.subList(left.size() - n, left.size()).clear();
-            FileWrapper d = writer.getByPath(dir).join().orElseThrow();
-            direct.synchronizer.applyComplexUpdate(d.owner(), d.signingPair(),
-                    (v, c) -> d.getPointer().fileAccess.removeChildren(v, c, batch, d.writableFilePointer(), Optional.of(d.signingPair()),
-                            direct, crypto.random, crypto.hasher)).join();
-            System.out.println("Deleted down to " + left.size() + " after " + (System.currentTimeMillis() - t0) + " ms");
-        }
-        if (allocated(writer, dir) != allocated)
-            throw new IllegalStateException("Rebuilt during the bulk deletes");
-
+    static void deletes(List<String> toDelete, Path dir, Session session, Results results, int files) {
         List<Long> times = new ArrayList<>();
-        int sinceRebuild = -1;
         long worst = 0;
         String worstLine = "";
-        while (sinceRebuild < after) {
-            String name = left.remove(left.size() - 1).name.name;
+        for (String name : toDelete) {
             Dir d = session.open();
             long requests = results.proxy.requests.get();
             long start = System.nanoTime();
             FileWrapper f = d.getChild(name).join().orElseThrow();
             f.remove(d.dir(), dir.resolve(name), d.ctx()).join();
             long ms = (System.nanoTime() - start) / 1_000_000;
-            long req = results.proxy.requests.get() - requests;
-            int nowAllocated = allocated(writer, dir);
-            String line = String.format("delete at %7d children   %9d ms %7d requests   %7d node ids", left.size(), ms, req, nowAllocated);
+            String line = String.format("delete %s %9d ms %7d requests", name, ms, results.proxy.requests.get() - requests);
             System.out.println(line);
             times.add(ms);
             if (ms > worst) {
                 worst = ms;
                 worstLine = line;
             }
-            if (sinceRebuild >= 0)
-                sinceRebuild++;
-            else if (nowAllocated < allocated)
-                sinceRebuild = 0;
         }
         List<Long> sorted = new ArrayList<>(times);
         Collections.sort(sorted);
@@ -187,7 +136,7 @@ public class DirBench {
         for (long t : times)
             buckets.merge(t / 10 * 10, 1, Integer::sum);
         long mode = buckets.entrySet().stream().max(Map.Entry.comparingByValue()).get().getKey();
-        System.out.println("\n=== rebuild, " + files + " files, " + times.size() + " single deletes ===");
+        System.out.println("\n=== " + results.format + ", " + files + " files, " + times.size() + " single deletes ===");
         System.out.println("median " + sorted.get(sorted.size() / 2) + " ms, mode " + mode + "-" + (mode + 9) + " ms, worst " + worst + " ms");
         System.out.println("worst: " + worstLine);
     }
