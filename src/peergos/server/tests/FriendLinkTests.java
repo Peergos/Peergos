@@ -52,6 +52,35 @@ public class FriendLinkTests {
     }
 
     @Test
+    public void anUnsignedSharingDirFromSomeoneElseIsNotTaken() {
+        UserContext alice = signUp("fga");
+        UserContext bob = signUp("fgb");
+        UserContext carol = signUp("fgc");
+        PeergosNetworkUtils.friendBetweenGroups(List.of(alice), List.of(bob, carol));
+        alice.getUserRoot().join().mkdir("forbob", alice.network, false, alice.mirrorBatId(), crypto).join();
+        alice.getUserRoot().join().mkdir("forcarol", alice.network, false, alice.mirrorBatId(), crypto).join();
+        byte[] data = "for bob".getBytes();
+        alice.getByPath(PathUtil.get(alice.username, "forbob")).join().get().uploadOrReplaceFile("a.txt", AsyncReader.build(data),
+                data.length, alice.network, crypto, () -> false, l -> {}).join();
+        alice.shareReadAccessWith(PathUtil.get(alice.username, "forbob"), Set.of(bob.username)).join();
+        alice.shareReadAccessWith(PathUtil.get(alice.username, "forcarol"), Set.of(carol.username)).join();
+
+        // carol passes off the one folder of alice's she can read as alice's sharing dir, unsigned
+        UserContext carol1 = UserContext.signIn(carol.username, "password", UserTests::noMfa, Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        AbsoluteCapability cap = carol1.getByPath(PathUtil.get(alice.username, "forcarol")).join().get().getPointer().capability.readOnly();
+        FollowRequest forged = new FollowRequest(Optional.of(new EntryPoint(cap, alice.username)), Optional.empty());
+        Pair<PublicKeyHash, PublicBoxingKey> bobKeys = carol1.getPublicKeys(bob.username).join().get();
+        BlindFollowRequest blind = BlindFollowRequest.build(bobKeys.right, forged, crypto).join();
+        Assert.assertTrue(carol1.network.social.sendFollowRequest(bobKeys.left, blind.serialize()).join());
+
+        UserContext bob1 = UserContext.signIn(bob.username, "password", UserTests::noMfa, Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        bob1.processFollowRequests().join();
+        UserContext bob2 = UserContext.signIn(bob.username, "password", UserTests::noMfa, Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        Assert.assertTrue(bob2.getSocialState().join().getFollowing().contains(alice.username));
+        UserTests.checkFileContents(data, bob2.getByPath(PathUtil.get(alice.username, "forbob", "a.txt")).join().get(), bob2);
+    }
+
+    @Test
     public void aLinkFetchesItsSignedBundle() {
         UserContext alice = signUp("fla");
         UserContext bob = signUp("flb");

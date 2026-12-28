@@ -4776,10 +4776,26 @@ public class UserContext {
     /** A friend whose keys all rotated, after a recovery, sends us their new sharing directory for us, as the one we
      *  hold no longer resolves. It must be owned by their identity, as any entry point from a friend.
      */
-    private CompletableFuture<Boolean> adoptSharingDir(EntryPoint theirs) {
+    /** Only from a message signed by their identity, which isValidLinked checked, and only in place of a directory
+     *  that no longer opens: anyone holding one of their folders could otherwise pass it off as their sharing dir.
+     */
+    private CompletableFuture<Boolean> adoptSharingDir(FollowRequest req) {
+        EntryPoint theirs = req.entry.get();
+        if (req.linked.isEmpty())
+            return Futures.of(false);
         TrieNode held = entrie.getChildNode(theirs.ownerName);
-        if (held instanceof FriendSourcedTrieNode && ((FriendSourcedTrieNode) held).sharedDir().equals(theirs))
+        if (! (held instanceof FriendSourcedTrieNode))
+            return adopt(theirs);
+        EntryPoint current = ((FriendSourcedTrieNode) held).sharedDir();
+        if (current.equals(theirs))
             return Futures.of(true);
+        return NetworkAccess.getLatestEntryPoint(current, network)
+                .thenApply(r -> true)
+                .exceptionally(t -> false)
+                .thenCompose(opens -> opens ? Futures.of(false) : adopt(theirs));
+    }
+
+    private CompletableFuture<Boolean> adopt(EntryPoint theirs) {
         return addExternalEntryPoint(theirs)
                 .thenCompose(x -> retrieveAndAddEntryPointToTrie(entrie, theirs))
                 .thenApply(root -> {
@@ -6057,7 +6073,7 @@ public class UserContext {
             // reply to a request we are no longer waiting on
             boolean replyShaped = p.req.key.isEmpty() || p.req.entry.get().pointer.isNull();
             // or the new sharing directory of someone we follow, whose keys all rotated after a recovery
-            if (replyShaped && ! p.req.entry.get().pointer.isNull() && following.contains(from)) {
+            if (replyShaped && ! p.req.entry.get().pointer.isNull() && following.contains(from) && p.req.linked.isPresent()) {
                 toAdopt.add(p);
                 continue;
             }
@@ -6147,7 +6163,7 @@ public class UserContext {
                         (b, p) -> replyToFollowRequest(p, false, false).exceptionally(t -> false),
                         (a, b) -> a))
                 .thenCompose(x -> Futures.reduceAll(toAdopt, true,
-                        (b, p) -> adoptSharingDir(p.req.entry.get())
+                        (b, p) -> adoptSharingDir(p.req)
                                 .exceptionally(t -> {
                                     LOG.log(Level.WARNING, "Couldn't take the sharing directory " + p.req.entry.get().ownerName + " sent", t);
                                     return false;
@@ -6156,7 +6172,7 @@ public class UserContext {
                                 .exceptionally(t -> false),
                         (a, b) -> a))
                 .thenCompose(x -> Futures.reduceAll(toReaffirm, true,
-                        (b, p) -> adoptSharingDir(p.req.entry.get())
+                        (b, p) -> adoptSharingDir(p.req)
                                 .exceptionally(t -> {
                                     LOG.log(Level.WARNING, "Couldn't take the sharing directory " + p.req.entry.get().ownerName + " sent", t);
                                     return false;
@@ -6230,8 +6246,9 @@ public class UserContext {
             return Futures.of(false);
         if (linkId.isPresent() && ! Arrays.equals(h.targetLink.get(), linkId.get()))
             return Futures.of(false);
-        // only an offer may come over the legacy receiver signed
-        if (linkId.isEmpty() && ! req.backChannelOnly)
+        // over the legacy receiver only an offer, or a contact's new sharing dir, comes signed
+        boolean newSharingDir = req.key.isEmpty() && ! req.entry.get().pointer.isNull();
+        if (linkId.isEmpty() && ! req.backChannelOnly && ! newSharingDir)
             return Futures.of(false);
         if (link.map(e -> e.kind == FriendLinkStore.Kind.REPLY && ! e.peer.equals(Optional.of(h.from))).orElse(false))
             return Futures.of(false);
@@ -6242,7 +6259,12 @@ public class UserContext {
                 .thenCompose(key -> key.isEmpty() ? Futures.of(false) : req.isSignedBy(key.get()))
                 .thenCompose(signed -> ! signed ?
                         Futures.of(false) :
-                        network.coreNode.getPublicKeyHash(entry.ownerName).thenApply(id -> id.equals(Optional.of(h.from))));
+                        network.coreNode.getPublicKeyHash(entry.ownerName).thenCompose(id -> id.equals(Optional.of(h.from)) ?
+                                Futures.of(true) :
+                                // they may have moved to a new identity since we first saw them
+                                network.coreNode.updateUser(entry.ownerName)
+                                        .thenCompose(x -> network.coreNode.getPublicKeyHash(entry.ownerName))
+                                        .thenApply(now -> now.equals(Optional.of(h.from)))));
     }
 
     /** Keeps the back-channel from anything signed by a contact, or sent on the reply link we made for its sender, and
@@ -7778,9 +7800,9 @@ public class UserContext {
                                                             Optional.empty()))) :
                                             Futures.of(Optional.<FollowRequest>empty()))
                                             .thenCompose(req -> channelTo(name).thenCompose(channel ->
-                                                    // only an offer may go signed over a legacy receiver
+                                                    // over a legacy receiver the new reply key goes in an offer of its own
                                                     req.isPresent() && channel.linkId.isEmpty() ?
-                                                            sendOn(channel, req.get(), 3).thenCompose(x -> sendSigned(channel, FollowRequest.backChannelOffer(username))) :
+                                                            sendSigned(channel, req.get()).thenCompose(x -> sendSigned(channel, FollowRequest.backChannelOffer(username))) :
                                                             sendSigned(channel, req.orElseGet(() -> FollowRequest.backChannelOffer(username))))),
                                     t -> {
                                         LOG.log(Level.WARNING, "Couldn't send " + name + " our new keys", t);
