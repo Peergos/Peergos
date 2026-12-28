@@ -222,7 +222,7 @@ public class RoutingDaemonTests {
                     .with(IpfsWrapper.IPFS_BOOTSTRAP_NODES, Main.getLocalBootstrapAddress(pkiArgs.getInt("ipfs-swarm-port"), pkiNodeId).toString())
                     .with(RoutingService.ARG_ROUTING_LOG.name, "true")
                     .with(RoutingService.ARG_ROUTING_WORK_BITS.name, "16")
-                    .with(RoutingService.ARG_ROUTING_PEERS.name, pkiNodeId.toString())
+                    // no routing peers: it syncs with the pki node
                     .with(RoutingService.ARG_ROUTING_LEGACY_STATE_HASH.name, pinned.toString());
             dirs.add(nodeArgs);
             ServerProcesses node = Main.PEERGOS.main(nodeArgs);
@@ -267,6 +267,15 @@ public class RoutingDaemonTests {
             } catch (IpfsCoreNode.UnreadableChain expected) {}
             waitFor("the server learns the pki's records", () -> ! nodeStore.get(Subject.server(pkiNodeId)).isEmpty(), 60_000);
             waitFor("the pki learns the server's records", () -> ! pkiStore.get(Subject.server(nodeId)).isEmpty(), 180_000);
+            NetworkAccess nodeNet = Builder.buildLocalJavaNetworkAccess(nodeArgs.getInt("port")).join();
+            waitFor("the server syncs, so answers for an identity hosted elsewhere", () -> {
+                try {
+                    nodeNet.identityRouting.records(peergosId).join();
+                    return true;
+                } catch (Exception notYet) {
+                    return false;
+                }
+            }, 180_000);
         } finally {
             for (ServerProcesses s : services) {
                 try { s.localApi.stop(); } catch (Exception e) {}

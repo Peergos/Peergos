@@ -42,7 +42,7 @@ public class RoutingService {
     public static final Command.Arg ARG_ROUTING_SQL_FILE = new Command.Arg("routing-sql-file",
             "The filename for the routing log datastore", false, "routing.sql");
     public static final Command.Arg ARG_ROUTING_PEERS = new Command.Arg("routing-peers",
-            "Comma separated peerids of the full nodes this server syncs the routing log with", false);
+            "Comma separated peerids of the full nodes this server syncs the routing log with. Without any, the pki node", false);
     public static final Command.Arg ARG_ROUTING_POW_THREADS = new Command.Arg("routing-pow-threads",
             "Cores used for the proof of work on identities signing up here", false);
     public static final Command.Arg ARG_ROUTING_INCEPTIONS_PER_DAY = new Command.Arg("routing-inceptions-per-day",
@@ -177,14 +177,20 @@ public class RoutingService {
         RoutingNode node = new RoutingNode(server.replica, crypto.hasher, System::currentTimeMillis,
                 a.getInt(ARG_ROUTING_INCEPTIONS_PER_DAY.name, RateLimits.DEFAULT_INCEPTIONS_PER_DAY),
                 buckets::bucket, peer -> new HttpRoutingPeer(peer, p2p), work);
-        List<RoutingPeer> peers = new ArrayList<>();
-        for (String peer : a.getOptionalArg(ARG_ROUTING_PEERS.name).map(s -> s.split(",")).orElse(new String[0]))
-            if (! peer.isBlank())
-                peers.add(new HttpRoutingPeer(Cid.decodePeerId(peer.trim()).bareMultihash(), p2p));
-        node.setSelf(Subject.server(server.peerId));
-        node.setSeed(a.getBoolean(ARG_ROUTING_SEED.name, false) || a.getOptionalArg("pki-node-id")
+        boolean seed = a.getBoolean(ARG_ROUTING_SEED.name, false) || a.getOptionalArg("pki-node-id")
                 .map(id -> Cid.decodePeerId(id).bareMultihash().equals(server.peerId.bareMultihash()))
-                .orElse(false));
+                .orElse(false);
+        List<RoutingPeer> peers = new ArrayList<>();
+        for (Multihash peer : peerIds(a, ARG_ROUTING_PEERS))
+            peers.add(new HttpRoutingPeer(peer.bareMultihash(), p2p));
+        // with nobody to sync from it would never be synced, and couldn't look up anyone hosted elsewhere
+        if (peers.isEmpty() && ! seed) {
+            Multihash pki = Builder.getPkiServerId(a).bareMultihash();
+            LOG.info("No -" + ARG_ROUTING_PEERS.name + " given, so the routing log syncs with the pki node " + pki);
+            peers.add(new HttpRoutingPeer(pki, p2p));
+        }
+        node.setSelf(Subject.server(server.peerId));
+        node.setSeed(seed);
         node.setPlacer(buckets::place);
         SyncPeers syncPeers = new SyncPeers(node, buckets, peers, server.peerId, light, new Random());
         RoutingLookup lookup;
