@@ -63,17 +63,33 @@ public class UserStaticData implements Cborable {
         public final Optional<SigningKeyPair> identity; // this is only absent on legacy accounts
         // the identity being replaced, until the chain names the new one, which needs both
         public final Optional<SigningKeyPair> previousIdentity;
+        /** How far a recovery after a stolen password has got, until it is finished. */
+        public final Optional<Long> securing;
+
+        public EntryPoints(long version,
+                           List<EntryPoint> entries,
+                           Optional<SigningKeyPair> identity,
+                           Optional<BoxingKeyPair> boxer,
+                           Optional<SigningKeyPair> previousIdentity,
+                           Optional<Long> securing) {
+            this.version = version;
+            this.entries = entries;
+            this.identity = identity;
+            this.boxer = boxer;
+            this.previousIdentity = previousIdentity;
+            this.securing = securing;
+        }
 
         public EntryPoints(long version,
                            List<EntryPoint> entries,
                            Optional<SigningKeyPair> identity,
                            Optional<BoxingKeyPair> boxer,
                            Optional<SigningKeyPair> previousIdentity) {
-            this.version = version;
-            this.entries = entries;
-            this.identity = identity;
-            this.boxer = boxer;
-            this.previousIdentity = previousIdentity;
+            this(version, entries, identity, boxer, previousIdentity, Optional.empty());
+        }
+
+        public EntryPoints withSecuring(Optional<Long> stage) {
+            return new EntryPoints(version, entries, identity, boxer, previousIdentity, stage);
         }
 
         public EntryPoints(long version,
@@ -86,17 +102,17 @@ public class UserStaticData implements Cborable {
         public EntryPoints rotatingTo(SigningKeyPair newIdentity) {
             if (previousIdentity.isPresent())
                 throw new IllegalStateException("Already replacing an identity");
-            return new EntryPoints(version, entries, Optional.of(newIdentity), boxer, identity);
+            return new EntryPoints(version, entries, Optional.of(newIdentity), boxer, identity, securing);
         }
 
         public EntryPoints rotated() {
-            return new EntryPoints(version, entries, identity, boxer, Optional.empty());
+            return new EntryPoints(version, entries, identity, boxer, Optional.empty(), securing);
         }
 
         public EntryPoints withBoxer(BoxingKeyPair newBoxer) {
             if (!(newBoxer.publicBoxingKey instanceof HybridCurve25519MLKEMPublicKey))
                 throw new IllegalStateException("You can only upgrade to post-quantum friending!");
-            return new EntryPoints(version, entries, identity, Optional.of(newBoxer), previousIdentity);
+            return new EntryPoints(version, entries, identity, Optional.of(newBoxer), previousIdentity, securing);
         }
 
         public EntryPoints replaceEntryPoint(Predicate<EntryPoint> existing, EntryPoint updated) {
@@ -105,25 +121,25 @@ public class UserStaticData implements Cborable {
                     .collect(Collectors.toList());
             if (replaced.equals(entries))
                 throw new IllegalStateException("No such entry point to replace");
-            return new EntryPoints(version, replaced, identity, boxer, previousIdentity);
+            return new EntryPoints(version, replaced, identity, boxer, previousIdentity, securing);
         }
 
         public EntryPoints withIdentity(Optional<SigningKeyPair> identity) {
-            return new EntryPoints(version, entries, identity, boxer, previousIdentity);
+            return new EntryPoints(version, entries, identity, boxer, previousIdentity, securing);
         }
 
         /** Without any identity key, the current one or one being replaced. */
         public EntryPoints withoutIdentities() {
-            return new EntryPoints(version, entries, Optional.empty(), boxer, Optional.empty());
+            return new EntryPoints(version, entries, Optional.empty(), boxer, Optional.empty(), securing);
         }
 
         public EntryPoints withEntries(List<EntryPoint> entries) {
-            return new EntryPoints(version, entries, identity, boxer, previousIdentity);
+            return new EntryPoints(version, entries, identity, boxer, previousIdentity, securing);
         }
 
         public EntryPoints addEntryPoint(EntryPoint entry) {
             List<EntryPoint> updated = Stream.concat(entries.stream(), Stream.of(entry)).collect(Collectors.toList());
-            return new EntryPoints(version, updated, identity, boxer, previousIdentity);
+            return new EntryPoints(version, updated, identity, boxer, previousIdentity, securing);
         }
 
         @Override
@@ -136,6 +152,7 @@ public class UserStaticData implements Cborable {
             boxer.ifPresent(p -> res.put("b", p));
             identity.ifPresent(p -> res.put("i", p));
             previousIdentity.ifPresent(p -> res.put("p", p));
+            securing.ifPresent(n -> res.put("s", new CborObject.CborLong(n)));
             return CborObject.CborMap.build(res);
         }
 
@@ -149,6 +166,7 @@ public class UserStaticData implements Cborable {
             Optional<BoxingKeyPair> boxer = m.getOptional("b", BoxingKeyPair::fromCbor);
             Optional<SigningKeyPair> identity = m.getOptional("i", SigningKeyPair::fromCbor);
             Optional<SigningKeyPair> previousIdentity = m.getOptional("p", SigningKeyPair::fromCbor);
+            Optional<Long> securing = m.getOptionalLong("s");
             return new EntryPoints(version,
                     m.getList("e")
                             .value.stream()
@@ -156,7 +174,8 @@ public class UserStaticData implements Cborable {
                             .collect(Collectors.toList()),
                     identity,
                     boxer,
-                    previousIdentity);
+                    previousIdentity,
+                    securing);
         }
     }
 }

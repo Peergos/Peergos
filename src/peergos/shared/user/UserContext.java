@@ -5466,6 +5466,10 @@ public class UserContext {
     }
 
     public CompletableFuture<Snapshot> reSendAllSharesAndLinksRecursive(Path start, Snapshot in, Committer c) {
+        return reSendAllSharesRecursive(start, true, in, c);
+    }
+
+    private CompletableFuture<Snapshot> reSendAllSharesRecursive(Path start, boolean andLinks, Snapshot in, Committer c) {
         return (start.getParent() == null ? sharedWithCache.getAllShares(username, in) : sharedWithCache.getAllDescendantShares(start, in))
                 .thenCompose(toReshare -> (toReshare.isEmpty() ?
                         Futures.of(Collections.<String>emptySet()) :
@@ -5474,9 +5478,37 @@ public class UserContext {
                         in,
                         (s, e) -> reshare(e.getKey(), e.getValue(), recipients, s, c),
                         (a, b) -> b))
-                        .thenCompose(s2 -> Futures.reduceAll(linksByLabel(toReshare).values(), s2,
+                        .thenCompose(s2 -> ! andLinks ? Futures.of(s2) : Futures.reduceAll(linksByLabel(toReshare).values(), s2,
                                 (s, link) -> updateSecretLinkAgain(link.left, link.right, s, c),
                                 (a, b) -> b)));
+    }
+
+    /** Each secret link is made again with a new label and password, so the old text opens nothing, and the old one
+     *  is forgotten: after a full rotation what it held is unreachable, so nothing needs revoking.
+     */
+    private CompletableFuture<Boolean> renewSecretLinks() {
+        return getAllSecretLinks().thenCompose(links -> {
+            Map<Long, SecretLinkSummary> byLabel = new LinkedHashMap<>();
+            for (SecretLinkSummary l : links)
+                if (! byLabel.containsKey(l.props.label) || (byLabel.get(l.props.label).props.members.isEmpty() && ! l.props.members.isEmpty()))
+                    byLabel.put(l.props.label, l);
+            return Futures.reduceAll(byLabel.values(), true, (b, l) -> {
+                LinkProperties props = l.props;
+                List<String> paths = props.members.isEmpty() ?
+                        Arrays.asList(l.paths()) :
+                        props.members.stream().map(m -> m.path).collect(Collectors.toList());
+                List<String> writable = props.members.isEmpty() ?
+                        (props.isLinkWritable ? paths : Collections.emptyList()) :
+                        props.members.stream().filter(m -> m.writable).map(m -> m.path).collect(Collectors.toList());
+                return forgetSecretLink(props.label, paths)
+                        .thenCompose(x -> createSecretLink(paths, writable, props.expiry, props.maxRetrievals, props.userPassword, props.open))
+                        .thenApply(x -> true)
+                        .exceptionally(t -> {
+                            LOG.log(Level.WARNING, "Couldn't make the secret link to " + paths + " again", t);
+                            return false;
+                        });
+            }, (a, c) -> a && c);
+        });
     }
 
     private CompletableFuture<Set<String>> sharingDirNames(Snapshot s) {
@@ -7391,8 +7423,73 @@ public class UserContext {
                         LOG.log(Level.WARNING, "Couldn't sign the friend links again after recovery", t);
                         return false;
                     })
-                    .thenCompose(x -> passwordStolen ? context.rotateAllKeys(newPassword, progress) : Futures.of(context));
+                    .thenCompose(x -> Futures.asyncExceptionally(() -> context.continueSecuringAccount(newPassword, progress),
+                            t -> Futures.errored(new IllegalStateException("Your account is recovered and its password reset, but replacing " +
+                                    "its keys didn't finish: " + t.getMessage() + ". Sign in with your new password to finish.", t))));
         });
+    }
+
+    /** The stages of securing an account after a recovery from a stolen password, each stored in the login data
+     *  before it starts, so one that stops is taken up again at the next sign in.
+     */
+    public static final long SECURE_ROTATE = 1, SECURE_SOCIAL = 2, SECURE_CONTACTS = 3;
+
+    /** 0 unless a recovery after a stolen password hasn't finished; then the stage it is at. */
+    @JsMethod
+    public int securingStage() {
+        return entryPoints.flatMap(e -> e.securing).map(Long::intValue).orElse(0);
+    }
+
+    /** Replaces every key, then the social keys, leaving the owner to choose which contacts to keep before anything
+     *  is sent again (finishSecuringAccount).
+     */
+    @JsMethod
+    public CompletableFuture<UserContext> continueSecuringAccount(String password, Consumer<String> progress) {
+        int stage = securingStage();
+        if (stage == 0 || stage >= SECURE_CONTACTS)
+            return Futures.of(this);
+        Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> noMfa =
+                req -> Futures.errored(new IllegalStateException("No second factor after recovery"));
+        return (stage <= SECURE_ROTATE ? rotateAllKeys(password, progress) : Futures.of(this))
+                .thenCompose(ctx -> ctx.replaceSocialKeys(password, noMfa, progress)
+                        .thenCompose(x -> ctx.setSecuring(password, noMfa, Optional.of(SECURE_CONTACTS))))
+                .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}));
+    }
+
+    /** Everyone a thief could have added: whoever we follow or follows us. */
+    @JsMethod
+    public CompletableFuture<List<String>> recoveryContacts() {
+        return getFollowing().thenCompose(following -> getFollowerNames().thenCompose(followers -> getBlocked().thenApply(blocked -> {
+            Set<String> contacts = new TreeSet<>(following);
+            contacts.addAll(followers);
+            contacts.removeAll(blocked);
+            contacts.remove(username);
+            return new ArrayList<>(contacts);
+        })));
+    }
+
+    /** The last stage: the contacts the owner doesn't recognise are removed, shares are sent again to the rest, every
+     *  secret link gets a new address, as a thief may have copied the old ones, and contacts are told our new keys.
+     */
+    @JsMethod
+    public CompletableFuture<UserContext> finishSecuringAccount(String password, List<String> remove, Consumer<String> progress) {
+        Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> noMfa =
+                req -> Futures.errored(new IllegalStateException("No second factor after recovery"));
+        progress.accept("Removing the contacts you don't recognise");
+        return getFollowing().thenCompose(following -> getFollowerNames().thenCompose(followers -> Futures.reduceAll(remove, true,
+                        (b, name) -> (followers.contains(name) ? removeFollower(name) : Futures.of(true))
+                                .thenCompose(x -> following.contains(name) ? unfollow(name) : Futures.of(true)),
+                        (a, b) -> a && b)))
+                .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
+                .thenCompose(ctx -> ctx.sendAgainAfterRotatingAllKeys(progress)
+                        .thenCompose(x -> ctx.setSecuring(password, noMfa, Optional.empty())))
+                .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}));
+    }
+
+    private CompletableFuture<Boolean> setSecuring(String password,
+                                                   Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> mfa,
+                                                   Optional<Long> stage) {
+        return updateLoginEntries(password, mfa, e -> e.withSecuring(stage));
     }
 
     /** A recovery stopped after the identity rotated, before the login data was stored: the identity's key is
@@ -7441,6 +7538,7 @@ public class UserContext {
                     BoxingKeyPair recovery = data.wrapped.unwrap(derived.wrapKey);
                     return restoreEntryPoints(data.copies, recovery)
                             .thenCompose(restored -> resolvableEntries(restored, username, passwordStolen, network))
+                            .thenApply(restored -> restored.withSecuring(passwordStolen ? Optional.of(SECURE_ROTATE) : Optional.empty()))
                             .thenCompose(restored -> RecoveryKey.derive(newRecoveryKey, owner, crypto)
                                     .thenCompose(nextDerived -> rotate(username, owner, next, restored, nextDerived,
                                             newPassword, network, crypto, progress)));
@@ -7486,7 +7584,7 @@ public class UserContext {
                             .collect(Collectors.toList());
                     AtomicReference<UserStaticData.EntryPoints> stored = new AtomicReference<>();
                     return updateLoginEntries(password, noMfa, entries -> {
-                                UserStaticData.EntryPoints updated = entries.withEntries(newRoots);
+                                UserStaticData.EntryPoints updated = entries.withEntries(newRoots).withSecuring(Optional.of(SECURE_SOCIAL));
                                 stored.set(updated);
                                 return updated;
                             })
@@ -7498,10 +7596,7 @@ public class UserContext {
                                     .map(r -> r.newCap.writer)
                                     .collect(Collectors.toSet())));
                 })
-                .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
-                .thenCompose(ctx -> ctx.replaceSocialKeys(password, noMfa, progress))
-                .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}))
-                .thenCompose(ctx -> ctx.sendAgainAfterRotatingAllKeys(progress).thenApply(x -> ctx));
+                .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}));
     }
 
     private static final class RotatedRoot {
@@ -7645,7 +7740,8 @@ public class UserContext {
         progress.accept("Sending your shares and links again");
         return getUserRoot()
                 .thenCompose(home -> writeSynchronizer.applyComplexUpdate(signer.publicKeyHash, home.signingPair(),
-                        (s, c) -> reSendAllSharesAndLinksRecursive(PathUtil.get(username), s, c)))
+                        (s, c) -> reSendAllSharesRecursive(PathUtil.get(username), false, s, c)))
+                .thenCompose(x -> renewSecretLinks())
                 .thenCompose(x -> republish())
                 .thenCompose(x -> writeRecoveryCopy(entryPoints.get(), signer, network, crypto))
                 .thenCompose(x -> {

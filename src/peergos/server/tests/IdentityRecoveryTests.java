@@ -339,11 +339,19 @@ public class IdentityRecoveryTests {
         user.shareReadAccessWith(shared, Set.of(friend.username, follower.username)).join();
         FriendLink link = user.createFriendLink("anyone", Optional.empty(), 0).join();
         PublicBoxingKey oldLinkKey = friend.fetchFriendLink(link.toLink()).join().boxer;
+        LinkProperties ownersLink = user.createSecretLink(shared.toString(), false, Optional.empty(), "", "", false).join();
         Assert.assertTrue(user.commitRecoveryKey(recoveryKey).join());
 
         UserContext thief = UserContext.signIn(username, password, UserTests::noMfa,
                 Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
         FileWrapper thiefsHome = thief.getUserRoot().join();
+        // links and shares a thief makes for themselves, which a recovery mustn't make again for them
+        String thiefsLink = thief.createSecretLink(PathUtil.get(username, "docs").toString(), false, Optional.empty(), "", "", false)
+                .join().toLinkString(thief.signer.publicKeyHash);
+        String copiedLink = ownersLink.toLinkString(thief.signer.publicKeyHash);
+        UserContext mallory = UserContext.signUp("mallory" + suffix, "mallory-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        PeergosNetworkUtils.friendBetweenGroups(List.of(thief), List.of(mallory));
+        thief.shareReadAccessWith(PathUtil.get(username, "docs"), Set.of(mallory.username)).join();
 
         // the thief gives the identity a writer of their own, and plants a recovery copy naming a folder inside the
         // home as a root, and a root in their own space
@@ -372,6 +380,34 @@ public class IdentityRecoveryTests {
         Assert.assertFalse("the thief's writer is taken away", owned.contains(thiefsWriter.publicKeyHash));
         Assert.assertEquals("only the new home's writer is the identity's", Set.of(recovered.getUserRoot().join().writer()), owned);
         Assert.assertTrue("a root in the thief's space isn't restored", recovered.getByPath(PathUtil.get(thiefsOwn.username)).join().isEmpty());
+
+        Assert.assertEquals("the owner chooses which contacts to keep before anything is sent", UserContext.SECURE_CONTACTS, recovered.securingStage());
+        List<String> contacts = recovered.recoveryContacts().join();
+        Assert.assertTrue(contacts.containsAll(List.of(friend.username, follower.username, mallory.username)));
+        recovered = recovered.finishSecuringAccount("new-password", List.of(mallory.username), s -> {}).join();
+        Assert.assertEquals(0, recovered.securingStage());
+        byte[] after = "written after the recovery".getBytes();
+        recovered.getByPath(PathUtil.get(username, "docs")).join().get().uploadOrReplaceFile("after.txt", AsyncReader.build(after),
+                after.length, recovered.network, crypto, () -> false, l -> {}).join();
+        for (String old : List.of(thiefsLink, copiedLink))
+            Assert.assertTrue("a link from before opens nothing", failed(() -> {
+                UserContext viewer = UserContext.fromSecretLinkV2(old, () -> Futures.of(""), Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+                if (viewer.getByPath(PathUtil.get(username, "docs", "after.txt")).join().isEmpty()
+                        && viewer.getByPath(shared).join().isEmpty())
+                    throw new IllegalStateException("nothing there");
+            }));
+        List<SecretLinkSummary> links = recovered.getAllSecretLinks().join();
+        Assert.assertTrue("the owner's link is made again, with a new address", links.stream()
+                .anyMatch(l -> l.paths()[0].equals(shared.toString()) && l.props.label != ownersLink.label));
+        SecretLinkSummary renewed = links.stream().filter(l -> l.paths()[0].equals(shared.toString())).findFirst().get();
+        UserContext viewer = UserContext.fromSecretLinkV2(renewed.props.toLinkString(owner), () -> Futures.of(""),
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        UserTests.checkFileContents(data, viewer.getByPath(shared).join().get(), viewer);
+        UserContext malloryAgain = UserContext.signIn(mallory.username, "mallory-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        malloryAgain.processFollowRequests().join();
+        Assert.assertTrue("a contact the owner removed reads nothing new",
+                malloryAgain.getByPath(PathUtil.get(username, "docs", "after.txt")).join().isEmpty());
 
         byte[] planted = "the thief's".getBytes();
         boolean wrote = ! failed(() -> thiefsHome.uploadOrReplaceFile("planted.txt", AsyncReader.build(planted), planted.length,
