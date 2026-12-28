@@ -216,6 +216,26 @@ public class ReplicationTests {
         Assert.assertEquals(1, b.replica.identity(movedSubject).get().records.update.get().record.counter);
     }
 
+    /** A node a release behind on pins sees a newly pinned identity's inception, which carries no work, as lacking it.
+     *  That mustn't cost its sender: else after a few the node takes nothing more from an upgraded peer. */
+    @Test
+    public void inceptionsShapedAsPinnedDontCostTheirSender() {
+        Network net = new Network();
+        Node a = net.node(10_000), b = net.node(10_000);
+        Server x = new Server();
+        b.replica.add(x.subject, x.inception);
+        Multihash sender = a.id;
+        for (int i = 0; i < 40; i++) {
+            SigningKeyPair id = identityKey();
+            IdentityInception pinned = IdentityInception.build(id, List.of(x.peerId), identityKey().publicSigningKey, crypto.hasher).join()
+                    .withAdmission(Admission.build(id.publicSigningKey, new byte[0], x.key.secretSigningKey).join());
+            Assert.assertNotEquals(Outcome.Added, b.routing.offered(sender, Subject.identity(pinned.identityHash()), List.of(pinned)));
+        }
+        IdentityInception ordinary = x.admit(identityKey());
+        Assert.assertNotEquals("the sender is still heard", Outcome.Rejected,
+                b.routing.offered(sender, Subject.identity(ordinary.identityHash()), List.of(ordinary)));
+    }
+
     @Test
     public void aBusySecondsChangesAreAnnouncedAndFetchedInAFewCalls() throws Exception {
         Network net = new Network();

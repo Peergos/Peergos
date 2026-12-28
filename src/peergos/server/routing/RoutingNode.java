@@ -841,6 +841,21 @@ public class RoutingNode {
         return holders.stream().anyMatch(chosen::contains) || syncPeers.keySet().stream().noneMatch(chosen::contains);
     }
 
+    private static boolean looksPinned(SignedRecord inception) {
+        return inception instanceof IdentityInception
+                && ((IdentityInception) inception).admission.map(a -> a.proof.length == 0).orElse(false);
+    }
+
+    private volatile long lastBehindWarning = 0;
+
+    private void behindOnPins(Multihash sender) {
+        long now = clock.getAsLong();
+        if (now - lastBehindWarning < 3600_000L)
+            return;
+        lastBehindWarning = now;
+        LOG.warning("Peer " + sender + " has identities from a pin this server lacks: upgrade to the release that carries it");
+    }
+
     /** Applies a peer's records for a subject. A subject new to this node needs a proven inception, and then waits
      *  its turn in its admitting server's address bucket unless it comes from that queue or is catch-up.
      */
@@ -879,6 +894,12 @@ public class RoutingNode {
             // new servers gets one turn, not a thousand ahead of an honest one's.
             Multihash turn = admitter.orElse(sender);
             if (! pulled && ! replica.isWorkDone(s, inception.get())) {
+                // A pinned identity's admission carries no work, so a node yet to import its pin can't tell one
+                // from spam: it ignores it, without cost to the sender, until it has the pin.
+                if (looksPinned(inception.get())) {
+                    behindOnPins(sender);
+                    return Outcome.Ignored;
+                }
                 rejections.tryTake(sender);
                 return Outcome.Rejected;
             }
