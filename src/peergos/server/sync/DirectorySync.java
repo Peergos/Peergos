@@ -60,6 +60,8 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 public class DirectorySync {
+    private static final int MIN_FILES_TO_DOUBT_EMPTY = 10;
+
     private static final Logger LOG = Logging.LOG();
     private static final String TEMP_STATE_PREFIX = "peergos-sync";
     static Set<String> IGNORED_FILENAMES = Stream.of(".DS_Store")
@@ -504,6 +506,15 @@ public class DirectorySync {
         return goneFromDrive <= leftOut;
     }
 
+    private static boolean isLinkHere(SyncFilesystem localFS, String path) {
+        try {
+            localFS.checkWritable(localFS.resolve(path));
+            return false;
+        } catch (UnrepresentableNameException e) {
+            return true;
+        }
+    }
+
     /** What a folder says about the files it skipped because this device can't store their names, written
      *  printable */
     static String unstorableNames(Set<String> relPaths) {
@@ -684,6 +695,12 @@ public class DirectorySync {
             buildDirState(localFS, localState, syncedVersions, chunkSizesForNewFiles(remoteFS), isCancelled);
             long t2 = System.currentTimeMillis();
             LOG.accept("Found " + localState.filesCount() + " local files in " + (t2-t1)/1_000 + "s");
+            // An empty folder where there was a full one is far more often a disk that isn't there than a wish to
+            // delete everything, for everyone it is shared with
+            if (syncLocalDeletes && localState.filesCount() == 0 && localState.getDirs().isEmpty() &&
+                    syncedVersions.filesCount() >= MIN_FILES_TO_DOUBT_EMPTY)
+                throw new IllegalStateException("The folder on this device is empty, but had " + syncedVersions.filesCount() +
+                        " files. Nothing was deleted. Bring its files back, or delete them in Drive, or stop syncing it here.");
 
             Snapshot syncedVersion = syncedVersions.getSnapshot(remoteFS.getRoot());
             Snapshot remoteVersion = network == null ?
@@ -815,6 +832,14 @@ public class DirectorySync {
                     allChangedPaths.remove(path);
                 }
             }
+            // The scan leaves out symlinks, so a synced file or folder that was replaced with one would read as deleted here
+            Set<String> replacedWithLink = new HashSet<>();
+            for (String path : new ArrayList<>(allChangedPaths))
+                if (localState.byPath(path) == null && syncedVersions.byPath(path) != null && isLinkHere(localFS, path)) {
+                    LOG.accept("Sync: leaving " + path + " in Drive, as there is a symlink in its place here");
+                    allChangedPaths.remove(path);
+                    replacedWithLink.add(path);
+                }
             Set<String> doneFiles = Collections.synchronizedSet(new HashSet<>());
             // what was synced before this pass changed it, as a moved file's new path can't be one of these
             Set<String> syncedBefore = syncedVersions.allFilePaths();
@@ -1102,6 +1127,13 @@ public class DirectorySync {
             Set<String> holdingUnstorable = new HashSet<>();
             for (String file : unstorable)
                 holdingUnstorable.addAll(ancestors(file));
+            for (String file : replacedWithLink)
+                holdingUnstorable.addAll(ancestors(file));
+            for (String dir : syncedVersions.getDirs())
+                if (! localState.hasDir(dir) && isLinkHere(localFS, dir)) {
+                    holdingUnstorable.add(dir);
+                    holdingUnstorable.addAll(ancestors(dir));
+                }
             for (String dirPath : allDirs) {
                 if (holdingSkipped.contains(dirPath))
                     continue;
