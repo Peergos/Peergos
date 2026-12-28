@@ -401,7 +401,14 @@ public class IpfsCoreNode implements CoreNode {
                                          Map<String, List<UserPublicKeyLink>> chains,
                                          Map<PublicKeyHash, String> reverseLookup,
                                          List<String> usernames) {
-        updateAllMappings(peerIds, owner, currentChampRoot, newChampRoot, ourId, hasher, ipfs, chains, reverseLookup, usernames, 2);
+        updateAllMappings(peerIds, owner, currentChampRoot, newChampRoot, ourId, hasher, ipfs, chains, reverseLookup, usernames, 2, false);
+    }
+
+    /** A chain that couldn't be read, as opposed to one that was read and is invalid. */
+    public static class UnreadableChain extends RuntimeException {
+        public UnreadableChain(String msg) {
+            super(msg);
+        }
     }
 
     public static void updateAllMappings(List<Multihash> peerIds,
@@ -414,19 +421,23 @@ public class IpfsCoreNode implements CoreNode {
                                          Map<String, List<UserPublicKeyLink>> chains,
                                          Map<PublicKeyHash, String> reverseLookup,
                                          List<String> usernames,
-                                         int timeoutMinutes) {
+                                         int timeoutMinutes,
+                                         boolean strict) {
         try {
             MaybeMultihash currentTree = getTreeRoot(peerIds, owner, currentChampRoot, ourId, hasher, ipfs);
             MaybeMultihash updatedTree = getTreeRoot(peerIds, owner, newChampRoot, ourId, hasher, ipfs);
             LOG.info("Updating pki to new tree root " + updatedTree);
             Consumer<Triple<ByteArrayWrapper, Optional<CborObject.CborMerkleLink>, Optional<CborObject.CborMerkleLink>>> consumer =
-                    t -> updateMapping(peerIds, owner, t.left, t.middle, t.right, ipfs, chains, reverseLookup, usernames, ourId, hasher);
+                    t -> updateMapping(peerIds, owner, t.left, t.middle, t.right, ipfs, chains, reverseLookup, usernames, ourId, hasher, strict);
             Function<Cborable, CborObject.CborMerkleLink> fromCbor = c -> (CborObject.CborMerkleLink)c;
             IpfsCoreNode.applyToDiff(peerIds, ourId, owner, currentTree, updatedTree, 0, IpfsCoreNode::keyHash,
                     Collections.emptyList(), Collections.emptyList(),
                     consumer, ChampWrapper.BIT_WIDTH, ipfs, hasher, fromCbor)
                     .orTimeout(timeoutMinutes, TimeUnit.MINUTES).join();
         } catch (Exception e) {
+            for (Throwable c = e; c != null; c = c.getCause())
+                if (c instanceof UnreadableChain)
+                    throw (UnreadableChain) c;
             throw new RuntimeException(e.getMessage(), e);
         }
     }
@@ -442,10 +453,37 @@ public class IpfsCoreNode implements CoreNode {
                                      List<String> usernames,
                                      Cid ourId,
                                      Hasher hasher) {
+        updateMapping(peerIds, owner, key, oldValue, newValue, ipfs, chains, reverseLookup, usernames, ourId, hasher, false);
+    }
+
+    /** @param strict whether a chain that can't be read stops the walk, rather than being left out */
+    public static void updateMapping(List<Multihash> peerIds,
+                                     PublicKeyHash owner,
+                                     ByteArrayWrapper key,
+                                     Optional<CborObject.CborMerkleLink> oldValue,
+                                     Optional<CborObject.CborMerkleLink> newValue,
+                                     DeletableContentAddressedStorage ipfs,
+                                     Map<String, List<UserPublicKeyLink>> chains,
+                                     Map<PublicKeyHash, String> reverseLookup,
+                                     List<String> usernames,
+                                     Cid ourId,
+                                     Hasher hasher,
+                                     boolean strict) {
+        if (newValue.isEmpty())
+            return;
         try {
-            Optional<CborObject> cborOpt = ipfs.get(peerIds, owner, (Cid)newValue.get().target, Optional.empty(), ourId, hasher, true)
-                    .orTimeout(30, TimeUnit.SECONDS).join();
+            Optional<CborObject> cborOpt;
+            try {
+                cborOpt = ipfs.get(peerIds, owner, (Cid)newValue.get().target, Optional.empty(), ourId, hasher, true)
+                        .orTimeout(30, TimeUnit.SECONDS).join();
+            } catch (RuntimeException e) {
+                if (strict)
+                    throw new UnreadableChain("Couldn't read the claim chain " + newValue.get().target + ": " + e.getMessage());
+                throw e;
+            }
             if (!cborOpt.isPresent()) {
+                if (strict)
+                    throw new UnreadableChain("Couldn't read the claim chain " + newValue.get().target);
                 LOG.severe("Couldn't retrieve new claim chain from " + newValue);
                 return;
             }
@@ -456,7 +494,7 @@ public class IpfsCoreNode implements CoreNode {
 
             String username = new String(key.data);
 
-            if (oldValue.isPresent()) {
+            if (oldValue.isPresent() && ! strict) {
                 Optional<CborObject> existingCborOpt = ipfs.get(peerIds, owner, (Cid)oldValue.get().target, Optional.empty(), ourId, hasher, true)
                         .orTimeout(30, TimeUnit.SECONDS).join();
                 if (!existingCborOpt.isPresent()) {
@@ -478,6 +516,8 @@ public class IpfsCoreNode implements CoreNode {
                 // This is a new user
                 usernames.add(username);
             }
+        } catch (UnreadableChain e) {
+            throw e;
         } catch (Exception e) {
             LOG.log(Level.WARNING, e.getMessage(), e);
         }

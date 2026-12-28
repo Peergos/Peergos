@@ -63,7 +63,7 @@ public class LegacyImport {
         List<Multihash> peers = new ArrayList<>(sources);
         peers.add(ourId);
         IpfsCoreNode.updateAllMappings(peers, pkiOwner, since.map(MaybeMultihash::of).orElse(MaybeMultihash.empty()),
-                MaybeMultihash.of(state.pki), ourId, crypto.hasher, storage, chains, new HashMap<>(), new ArrayList<>(), 60);
+                MaybeMultihash.of(state.pki), ourId, crypto.hasher, storage, chains, new HashMap<>(), new ArrayList<>(), 60, true);
         return chains;
     }
 

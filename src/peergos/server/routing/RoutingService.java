@@ -309,10 +309,16 @@ public class RoutingService {
                 List<Multihash> blocks = List.of(new Cid(1, Cid.Codec.LibP2pKey, pki.type, pki.getHash()));
                 Map<String, List<UserPublicKeyLink>> chains;
                 try {
-                    chains = LegacyImport.chains(state, LegacyImport.lastRoot(replica), pkiOwner, blocks, storage, crypto);
+                    try {
+                        chains = LegacyImport.chains(state, LegacyImport.lastRoot(replica), pkiOwner, blocks, storage, crypto);
+                    } catch (Exception e) {
+                        LOG.warning("Can't read the PKI as of the pin imported last, so reading all of it: " + e.getMessage());
+                        chains = LegacyImport.chains(state, Optional.empty(), pkiOwner, blocks, storage, crypto);
+                    }
                 } catch (Exception e) {
-                    LOG.warning("Can't read the PKI as of the pin imported last, so reading all of it: " + e.getMessage());
-                    chains = LegacyImport.chains(state, Optional.empty(), pkiOwner, blocks, storage, crypto);
+                    // every chain or none, else servers would differ on who is legacy, and a later pin wouldn't fill the gap
+                    LOG.warning("Can't read all of the PKI pinned as " + pin + " yet, will try again: " + e.getMessage());
+                    return false;
                 }
                 LegacyImport.run(raw.get(), pin, chains, storage, replica, crypto);
             } catch (Exception e) {

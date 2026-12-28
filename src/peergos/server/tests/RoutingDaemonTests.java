@@ -1,6 +1,10 @@
 package peergos.server.tests;
 
 import org.junit.*;
+import peergos.shared.storage.auth.*;
+import peergos.shared.corenode.*;
+import peergos.shared.cbor.*;
+import peergos.server.corenode.*;
 import peergos.shared.crypto.*;
 import peergos.server.*;
 import peergos.server.routing.*;
@@ -239,6 +243,28 @@ public class RoutingDaemonTests {
                             pki.pki.get().storage(), crypto).keySet());
             Assert.assertTrue(LegacyImport.chains(new LegacyState(laterData, List.of()), Optional.empty(), peergosId, List.of(),
                     pki.pki.get().storage(), crypto).keySet().containsAll(Set.of(later, "peergos")));
+            // a chain that can't be read fails the walk, rather than being left out of the pin
+            DeletableContentAddressedStorage missingOne = new DelegatingDeletableStorage(pki.pki.get().storage()) {
+                @Override
+                public CompletableFuture<Optional<CborObject>> get(List<Multihash> peerIds, PublicKeyHash owner, Cid hash,
+                                                                   Optional<BatWithId> bat, Cid ourId, Hasher h, boolean persistBlock) {
+                    return super.get(peerIds, owner, hash, bat, ourId, h, persistBlock).thenApply(res -> {
+                        boolean laterChain;
+                        try {
+                            laterChain = res.isPresent() && res.get() instanceof CborObject.CborList
+                                    && ((CborObject.CborList) res.get()).value.stream()
+                                    .anyMatch(l -> UserPublicKeyLink.fromCbor(l).claim.username.equals(later));
+                        } catch (RuntimeException notAChain) {
+                            laterChain = false;
+                        }
+                        return laterChain ? Optional.<CborObject>empty() : res;
+                    });
+                }
+            };
+            try {
+                LegacyImport.chains(new LegacyState(laterData, List.of()), Optional.of(writerData), peergosId, List.of(), missingOne, crypto);
+                Assert.fail("a pin with a chain left out");
+            } catch (IpfsCoreNode.UnreadableChain expected) {}
             waitFor("the server learns the pki's records", () -> ! nodeStore.get(Subject.server(pkiNodeId)).isEmpty(), 60_000);
             waitFor("the pki learns the server's records", () -> ! pkiStore.get(Subject.server(nodeId)).isEmpty(), 180_000);
         } finally {
