@@ -97,6 +97,47 @@ public class PeergosSyncIdleTests {
         Assert.assertTrue(p.remote("empty").isPresent());
     }
 
+    /** A name that is never synced has no synced version to match, and one such file kept every pass a full one */
+    @Test
+    public void ignoredFilesStayIdle() throws Exception {
+        SyncedFolder p = populated();
+        for (String name : List.of(".DS_Store", "dir/.DS_Store"))
+            Files.write(p.base.resolve(name), "finder".getBytes());
+        p.settle(true);
+        Assert.assertTrue(p.sync());
+        Assert.assertTrue(p.remote(".DS_Store").isEmpty());
+        Assert.assertTrue(p.remote("dir/.DS_Store").isEmpty());
+        // they don't stand in for a synced file that has gone
+        Files.delete(p.base.resolve("a"));
+        Assert.assertFalse(p.sync());
+        Assert.assertTrue(p.remote("a").isEmpty());
+        p.settle(true);
+    }
+
+    /** One that Drive holds too, as a version from before the name was ignored left it, has a synced version */
+    @Test
+    public void syncedIgnoredFilesStayIdle() throws Exception {
+        SyncedFolder p = populated();
+        p.settle(true);
+        byte[] finder = "finder".getBytes();
+        Files.write(p.base.resolve(".DS_Store"), finder);
+        p.context.getByPath(p.remoteRoot).join().get().uploadOrReplaceFile(".DS_Store", AsyncReader.build(finder), 0,
+                finder.length, p.context.network, crypto, x -> {}).join();
+        // the same bytes at the same time on both sides are recorded as synced, whatever the name
+        PeergosSyncFS drive = DirectorySync.buildRemote(p.link, p.syncNetwork, crypto);
+        p.local.setModificationTime(p.local.resolve(".DS_Store"), drive.getLastModified(drive.resolve(".DS_Store")));
+        p.settle(true);
+        Assert.assertNotNull(p.state.byPath(".DS_Store"));
+        Files.write(p.base.resolve(".DS_Store"), "rewritten".getBytes());
+        Assert.assertTrue(p.sync());
+        Files.delete(p.base.resolve(".DS_Store"));
+        Assert.assertTrue(p.sync());
+        Assert.assertEquals(finder.length, p.remote(".DS_Store").get().getSize());
+        Files.delete(p.base.resolve("a"));
+        Assert.assertFalse(p.sync());
+        Assert.assertTrue(p.remote("a").isEmpty());
+    }
+
     @Test
     public void localEditIsSynced() throws Exception {
         SyncedFolder p = populated();

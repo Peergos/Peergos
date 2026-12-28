@@ -1691,7 +1691,7 @@ public class DirectorySync {
 
     /** Whether a full pass would change nothing, Drive being unchanged since the last one. This device must hold
      *  what that pass left, less only the files whose deletes here weren't synced, which it would just record again.
-     *  Every file either side holds is then a synced one, so none can be taken for a move. */
+     *  Every file either side holds is then a synced one or one with an ignored name, so none can be taken for a move. */
     static boolean unchangedSinceLastPass(Map<String, FileSummary> localFiles,
                                           Set<String> localDirs,
                                           Map<String, FileSummary> syncedFiles,
@@ -1703,13 +1703,18 @@ public class DirectorySync {
         // a file and a folder at one path is a clash to resolve
         if (! Collections.disjoint(syncedFiles.keySet(), syncedDirs))
             return false;
-        for (Map.Entry<String, FileSummary> e : localFiles.entrySet())
-            if (! e.getValue().equals(syncedFiles.get(e.getKey())) || localDeletes.contains(e.getKey()))
+        int local = 0;
+        for (Map.Entry<String, FileSummary> e : localFiles.entrySet()) {
+            if (e.getValue().equals(syncedFiles.get(e.getKey())) && ! localDeletes.contains(e.getKey()))
+                local++;
+            // a full pass leaves an ignored name alone too, whether or not an older version synced it
+            else if (! isIgnored(e.getKey()))
                 return false;
-        if (localFiles.size() < syncedFiles.size())
+        }
+        if (local < syncedFiles.size())
             for (String path : syncedFiles.keySet())
                 // gone from both sides would be dropped from the synced state
-                if (! localFiles.containsKey(path) &&
+                if (! localFiles.containsKey(path) && ! isIgnored(path) &&
                         (syncLocalDeletes || ! localDeletes.contains(path) || remoteDeletes.contains(path)))
                     return false;
         if (syncRemoteDeletes)
@@ -1719,6 +1724,10 @@ public class DirectorySync {
         if (! syncedDirs.containsAll(localDirs))
             return false;
         return syncedDirs.size() == localDirs.size() || ! syncLocalDeletes;
+    }
+
+    private static boolean isIgnored(String path) {
+        return IGNORED_FILENAMES.contains(PathUtil.getUntrimmed(path).getFileName().toString());
     }
 
     public static FileState renameOnConflict(SyncFilesystem fs, Path f, FileState s) {
