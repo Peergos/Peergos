@@ -56,6 +56,18 @@ public class ICalTests {
         Assert.assertEquals(Optional.of(Duration.ofDays(7)), ICal.parseDuration("P1W"));
     }
 
+    /** An entry someone shared must not stop the rest of its calendar from being read. */
+    @Test
+    public void aLengthNoCalendarCanHoldReadsAsNone() {
+        Assert.assertEquals(Optional.empty(), ICal.parseDuration("-PT99999999999999999999M"));
+        // these fit in a number, but reach past the last date there is
+        for (String length : java.util.List.of("P9000000000000000000W", "P100000000000000D", "PT9000000000000000S")) {
+            ICal.Summary summary = ICal.summarise(event("UID:a", "DTSTART:20240315T090000Z", "DURATION:" + length));
+            Assert.assertEquals(Optional.of(Instant.parse("2024-03-15T09:00:00Z")), summary.start);
+            Assert.assertEquals(length, Optional.empty(), summary.end);
+        }
+    }
+
     @Test
     public void shardMatchesTheWebAppsUtcMonth() {
         Assert.assertEquals(Optional.of(YearMonth.of(2024, 3)),

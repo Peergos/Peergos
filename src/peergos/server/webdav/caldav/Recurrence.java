@@ -93,7 +93,12 @@ public final class Recurrence {
         found.add(start);
         int emptyPeriods = 0;
         for (long period = 0; ; period++) {
-            List<LocalDate> dates = candidates(start.toLocalDate(), period);
+            List<LocalDate> dates;
+            try {
+                dates = candidates(start.toLocalDate(), period);
+            } catch (DateTimeException e) {
+                return found; // a step past the last year there is
+            }
             if (dates.isEmpty()) {
                 if (++emptyPeriods > MAX_EMPTY_PERIODS)
                     return found;
@@ -120,7 +125,7 @@ public final class Recurrence {
             return false;
         String value = until.get();
         if (value.length() == 8)
-            return occurrence.toLocalDate().isAfter(LocalDate.parse(value, java.time.format.DateTimeFormatter.BASIC_ISO_DATE));
+            return ICal.localDate(value).map(day -> occurrence.toLocalDate().isAfter(day)).orElse(false);
         Optional<LocalDateTime> local = ICal.localDateTime(value.endsWith("Z") ? value.substring(0, value.length() - 1) : value);
         if (local.isEmpty())
             return false;

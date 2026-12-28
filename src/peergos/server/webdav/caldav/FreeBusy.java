@@ -96,7 +96,7 @@ public final class FreeBusy {
         String value = dtstart.get().value.trim();
         boolean allDay = value.length() == 8;
         Optional<LocalDateTime> start = allDay
-                ? Optional.of(LocalDate.parse(value, DateTimeFormatter.BASIC_ISO_DATE).atStartOfDay())
+                ? ICal.localDate(value).map(LocalDate::atStartOfDay)
                 : ICal.localDateTime(value.endsWith("Z") ? value.substring(0, value.length() - 1) : value);
         if (start.isEmpty())
             return List.of();
@@ -152,8 +152,9 @@ public final class FreeBusy {
         Optional<ICal.Property> dtend = event.property("DTEND");
         if (dtend.isPresent()) {
             String v = dtend.get().value.trim();
-            if (v.length() == 8)
-                return Duration.between(start, LocalDate.parse(v, DateTimeFormatter.BASIC_ISO_DATE).atStartOfDay());
+            Optional<LocalDate> day = ICal.localDate(v);
+            if (day.isPresent())
+                return Duration.between(start, day.get().atStartOfDay());
             Optional<Instant> end = instant(dtend.get(), zones);
             if (end.isPresent()) {
                 Duration exact = Duration.between(place.apply(start), end.get());

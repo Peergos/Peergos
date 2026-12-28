@@ -78,6 +78,19 @@ public class FreeBusyTests {
     }
 
     @Test
+    public void anEventThatCannotBeReadDoesNotHideTheRest() {
+        Assert.assertEquals(List.of(
+                "FREEBUSY;FBTYPE=BUSY:20260105T090000Z/20260105T100000Z",
+                "FREEBUSY;FBTYPE=BUSY:20260107T000000Z/20260108T000000Z",
+                "FREEBUSY;FBTYPE=BUSY:20260131T000000Z/20260201T000000Z"), busy(
+                calendar("BEGIN:VEVENT", "UID:a", "DTSTART;VALUE=DATE:20261399", "END:VEVENT"),
+                calendar("BEGIN:VEVENT", "UID:b", "DTSTART:20260106T090000Z", "DURATION:P9000000000000000000W", "END:VEVENT"),
+                calendar("BEGIN:VEVENT", "UID:c", "DTSTART;VALUE=DATE:20260107", "DTEND;VALUE=DATE:20261399", "END:VEVENT"),
+                calendar("BEGIN:VEVENT", "UID:d", "DTSTART;VALUE=DATE:20260131", "RRULE:FREQ=WEEKLY;UNTIL=20261399", "END:VEVENT"),
+                calendar("BEGIN:VEVENT", "UID:e", "DTSTART:20260105T090000Z", "DTEND:20260105T100000Z", "END:VEVENT")));
+    }
+
+    @Test
     public void aRangeWithNothingInItIsEmpty() {
         String report = FreeBusy.report(List.of(), FROM, TO, NOW);
         Assert.assertTrue(report, report.contains("BEGIN:VFREEBUSY\r\nDTSTAMP:20260101T000000Z\r\n"
