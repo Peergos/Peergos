@@ -489,7 +489,15 @@ public class FileContentAddressedStorage implements DeletableContentAddressedSto
             }
             Path tmp = parent.resolve(target.getFileName() + "-" + rnd.nextInt(Integer.MAX_VALUE) + ".tmp");
             Files.write(tmp, data, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-            Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            try {
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AccessDeniedException e) {
+                // Windows doesn't replace a file that is open: another call is reading or storing this same block
+                boolean stored = Arrays.equals(data, Files.readAllBytes(target));
+                tmp.toFile().delete();
+                if (! stored)
+                    throw e;
+            }
         } catch (IOException e) {
             throw new RuntimeException(e.getMessage(), e);
         }

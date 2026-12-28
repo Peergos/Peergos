@@ -15,10 +15,12 @@ import peergos.shared.storage.TransactionId;
 import peergos.shared.util.Futures;
 import org.peergos.*;
 
+import java.io.*;
 import java.nio.file.*;
 import java.sql.Connection;
 import java.util.concurrent.CompletableFuture;
 import java.util.*;
+import java.util.stream.Stream;
 
 /** getLinks has to say when a block is absent rather than return an empty list, because the gc cannot
  *  otherwise tell an unreadable node from a leaf. Callers that legitimately walk incomplete stores -
@@ -76,5 +78,29 @@ public class FileStorageLinksTests {
         Assert.assertEquals(List.of(leaf), storage.getLinks(owner, root, List.of()).join());
         // a raw block has no links, which is a leaf rather than an absence
         Assert.assertEquals(Collections.emptyList(), storage.getLinks(owner, leaf, List.of()).join());
+    }
+
+    /** Windows doesn't replace a file that is open, so storing a block again failed there while another call read it. */
+    @Test
+    public void aBlockIsStoredAgainWhileItIsRead() throws Exception {
+        Path dir = Files.createTempDirectory("file-storage-again");
+        FileContentAddressedStorage storage = build(dir);
+        PublicKeyHash owner = new PublicKeyHash(Cid.buildCidV1(Cid.Codec.DagCbor, Multihash.Type.sha2_256, new byte[32]));
+        TransactionId tid = storage.startTransaction(owner).join();
+        List<byte[]> block = List.of("again".getBytes());
+
+        List<Cid> stored = storage.putRaw(owner, owner, List.of(new byte[0]), block, tid, x -> {}).join();
+        List<Path> files = filesIn(dir);
+        try (InputStream reading = new FileInputStream(files.get(0).toFile())) {
+            Assert.assertEquals(stored, storage.putRaw(owner, owner, List.of(new byte[0]), block, tid, x -> {}).join());
+        }
+        Assert.assertEquals("only the block itself is left", files, filesIn(dir));
+        Assert.assertArrayEquals(block.get(0), Files.readAllBytes(files.get(0)));
+    }
+
+    private static List<Path> filesIn(Path dir) throws IOException {
+        try (Stream<Path> all = Files.walk(dir)) {
+            return all.filter(Files::isRegularFile).toList();
+        }
     }
 }
