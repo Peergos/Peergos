@@ -446,8 +446,8 @@ public class UserContext {
     /** The salt the user's password is hashed with, or "" if none is recorded. A password change replaces it, so a
      *  sign-in kept with another is from an old password. */
     @JsMethod
-    public static CompletableFuture<String> getLoginSalt(String username, NetworkAccess network) {
-        return getWriterDataCbor(network, username)
+    public static CompletableFuture<String> getLoginSalt(String loginName, NetworkAccess network) {
+        return getWriterDataCbor(network, LoginName.parse(loginName).username)
                 .thenApply(pair -> WriterData.fromCbor(pair.right).generationAlgorithm
                         .map(SecretGenerationAlgorithm::getExtraSalt)
                         .orElse(""));
