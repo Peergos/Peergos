@@ -4926,13 +4926,13 @@ public class UserContext {
      */
     @JsMethod
     public CompletableFuture<Integer> offerBackChannels() {
-        return getFollowing().thenCompose(following -> getFollowerNames().thenCompose(followers -> getBlocked()
-                .thenCompose(blocked -> getFriendLinkStore().thenCompose(store -> {
-                    Set<String> contacts = new TreeSet<>(following);
-                    contacts.addAll(followers);
-                    contacts.removeAll(blocked);
-                    contacts.remove(username);
-                    return Futures.reduceAll(contacts, 0,
+        return tellUntoldContacts()
+                .exceptionally(t -> {
+                    LOG.log(Level.WARNING, "Couldn't tell contacts our new keys", t);
+                    return 0;
+                })
+                .thenCompose(x -> currentContacts()).thenCompose(contacts -> getFriendLinkStore().thenCompose(store ->
+                    Futures.reduceAll(contacts, 0,
                             (n, name) -> network.coreNode.getPublicKeyHash(name)
                                     .thenCompose(id -> id.isEmpty() || (store.offered.contains(id.get()) &&
                                             store.replyLinkFor(id.get()).isPresent() &&
@@ -4942,8 +4942,7 @@ public class UserContext {
                                                     .thenCompose(channel -> sendSigned(channel, FollowRequest.backChannelOffer(username)))
                                                     .thenApply(sent -> sent ? n + 1 : n))
                                     .exceptionally(t -> n),
-                            (a, b) -> b);
-                }))));
+                            (a, b) -> b)));
     }
 
     /** A request that reached them but whose response was lost is harmless to resend, whereas rolling back
@@ -7532,13 +7531,7 @@ public class UserContext {
     /** Everyone a thief could have added: whoever we follow or follows us. */
     @JsMethod
     public CompletableFuture<List<String>> recoveryContacts() {
-        return getFollowing().thenCompose(following -> getFollowerNames().thenCompose(followers -> getBlocked().thenApply(blocked -> {
-            Set<String> contacts = new TreeSet<>(following);
-            contacts.addAll(followers);
-            contacts.removeAll(blocked);
-            contacts.remove(username);
-            return new ArrayList<>(contacts);
-        })));
+        return currentContacts().thenApply(ArrayList::new);
     }
 
     /** The last stage: the contacts the owner doesn't recognise are removed, shares are sent again to the rest, every
@@ -7845,33 +7838,58 @@ public class UserContext {
 
     /** Signed, so each contact takes our reply link's new keypair as their way back to us. A follower is sent our new
      *  sharing directory for them, which their client takes in place of the one that no longer resolves; anyone else
-     *  an offer of the back-channel alone.
+     *  an offer of the back-channel alone. Who hasn't been told yet is stored first, and told again at each login.
      */
     private CompletableFuture<Boolean> tellContactsOurNewKeys() {
-        return getSharingFolder().thenCompose(sharing -> getFollowing().thenCompose(following -> getFollowerNames()
-                .thenCompose(followers -> getBlocked().thenCompose(blocked -> {
-                    Set<String> contacts = new TreeSet<>(following);
-                    contacts.addAll(followers);
-                    contacts.removeAll(blocked);
-                    contacts.remove(username);
-                    return Futures.reduceAll(contacts, true,
-                            (b, name) -> Futures.asyncExceptionally(() -> (followers.contains(name) ?
-                                            sharing.getChild(name, crypto.hasher, network)
-                                                    .thenApply(dir -> dir.map(d -> new FollowRequest(
-                                                            Optional.of(new EntryPoint(d.getPointer().capability.readOnly(), username)),
-                                                            Optional.empty()))) :
-                                            Futures.of(Optional.<FollowRequest>empty()))
-                                            .thenCompose(req -> channelTo(name).thenCompose(channel ->
-                                                    // over a legacy receiver the new reply key goes in an offer of its own
-                                                    req.isPresent() && channel.linkId.isEmpty() ?
-                                                            sendSigned(channel, req.get()).thenCompose(x -> sendSigned(channel, FollowRequest.backChannelOffer(username))) :
-                                                            sendSigned(channel, req.orElseGet(() -> FollowRequest.backChannelOffer(username))))),
-                                    t -> {
-                                        LOG.log(Level.WARNING, "Couldn't send " + name + " our new keys", t);
-                                        return Futures.of(false);
-                                    }),
-                            (a, b) -> a && b);
-                }))));
+        return currentContacts()
+                .thenCompose(contacts -> changeFriendLinkStore(store -> store.withUntold(contacts)))
+                .thenCompose(x -> tellUntoldContacts())
+                .thenApply(untold -> untold == 0);
+    }
+
+    private CompletableFuture<Set<String>> currentContacts() {
+        return getFollowing().thenCompose(following -> getFollowerNames().thenCompose(followers -> getBlocked().thenApply(blocked -> {
+            Set<String> contacts = new TreeSet<>(following);
+            contacts.addAll(followers);
+            contacts.removeAll(blocked);
+            contacts.remove(username);
+            return contacts;
+        })));
+    }
+
+    /** @return how many contacts are still to be told our new keys */
+    private CompletableFuture<Integer> tellUntoldContacts() {
+        return getFriendLinkStore().thenCompose(store -> {
+            if (store.untold.isEmpty())
+                return Futures.of(0);
+            return currentContacts().thenCompose(contacts -> getSharingFolder().thenCompose(sharing -> getFollowerNames()
+                    .thenCompose(followers -> Futures.reduceAll(new TreeSet<>(store.untold), 0,
+                            (n, name) -> (contacts.contains(name) ? tellContactOurNewKeys(name, followers.contains(name), sharing) : Futures.of(true))
+                                    .thenCompose(told -> told ?
+                                            changeFriendLinkStore(s -> s.told(name)).thenApply(x -> n) :
+                                            Futures.of(n + 1)),
+                            (a, b) -> b))));
+        });
+    }
+
+    private CompletableFuture<Boolean> tellContactOurNewKeys(String name, boolean follower, FileWrapper sharing) {
+        return Futures.asyncExceptionally(() -> (follower ?
+                        sharing.getChild(name, crypto.hasher, network)
+                                .thenApply(dir -> dir.map(d -> new FollowRequest(
+                                        Optional.of(new EntryPoint(d.getPointer().capability.readOnly(), username)),
+                                        Optional.empty()))) :
+                        Futures.of(Optional.<FollowRequest>empty()))
+                        .thenCompose(req -> channelTo(name).thenCompose(channel ->
+                                // over a legacy receiver the new reply key goes in an offer of its own
+                                req.isPresent() && channel.linkId.isEmpty() ?
+                                        sendSigned(channel, req.get()).thenCompose(sent -> sent ?
+                                                sendSigned(channel, FollowRequest.backChannelOffer(username)) :
+                                                Futures.of(false)) :
+                                        sendSigned(channel, req.orElseGet(() -> FollowRequest.backChannelOffer(username))))),
+                t -> {
+                    LOG.log(Level.WARNING, "Couldn't send " + name + " our new keys", t);
+                    return Futures.of(false);
+                });
     }
 
     /** Every copy that decrypts counts, newest first: one a thief wrote can add an entry point but not hide ours. */

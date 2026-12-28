@@ -415,6 +415,50 @@ public class IdentityRecoveryTests {
     }
 
     @Test
+    public void aContactWhoCouldntBeToldOurNewKeysIsToldAtTheNextLogin() throws Exception {
+        String suffix = "" + (System.currentTimeMillis() % 100_000);
+        String username = "untold" + suffix, password = "first-password";
+        String recoveryKey = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
+        UserContext user = UserContext.signUp(username, password, "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        UserContext friend = UserContext.signUp("unreached" + suffix, "friend-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        PeergosNetworkUtils.friendBetweenGroups(List.of(user), List.of(friend));
+        Assert.assertTrue(user.commitRecoveryKey(recoveryKey).join());
+
+        PublicKeyHash unreached = friend.signer.publicKeyHash;
+        java.util.concurrent.atomic.AtomicBoolean down = new java.util.concurrent.atomic.AtomicBoolean(true);
+        NetworkAccess base = Builder.buildLocalJavaNetworkAccess(port).join();
+        SocialNetwork social = (SocialNetwork) java.lang.reflect.Proxy.newProxyInstance(SocialNetwork.class.getClassLoader(),
+                new Class[]{SocialNetwork.class}, (proxy, m, a) -> {
+                    if (m.getName().equals("sendFollowRequest") && a[0].equals(unreached) && down.get())
+                        return Futures.errored(new RuntimeException("their server is down"));
+                    try {
+                        return m.invoke(base.social, a);
+                    } catch (java.lang.reflect.InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+        NetworkAccess net = NetworkAccess.buildBuffered(((BufferedStorage) base.dhtClient).target(), base.batCave, base.coreNode,
+                base.account, base.mutable, 0, social, base.instanceAdmin, base.spaceUsage, base.serverMessager,
+                base.identityRouting, base.hasher, base.usernames, false, false);
+        UserContext recovered = UserContext.recoverAccount(username, recoveryKey, "new-password",
+                "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist", true, net, crypto, s -> {}).join();
+        recovered = recovered.finishSecuringAccount("new-password", List.of(), s -> {}).join();
+        Assert.assertEquals(Set.of(friend.username), recovered.getFriendLinkStore().join().untold);
+
+        down.set(false);
+        UserContext again = UserContext.signIn(username, "new-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        again.offerBackChannels().join();
+        Assert.assertTrue("told at the next login", again.getFriendLinkStore().join().untold.isEmpty());
+        UserContext friendAgain = UserContext.signIn(friend.username, "friend-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        friendAgain.processFollowRequests().join();
+        Assert.assertEquals("the friend's way back to us is our reply link's new keypair",
+                again.getFriendLinkStore().join().replyLinkFor(unreached).get().boxer.publicBoxingKey,
+                friendAgain.getFriendLinkStore().join().backChannel(again.signer.publicKeyHash).get().boxer);
+    }
+
+    @Test
     public void aRecoveryAfterAStolenPasswordLocksTheThiefOutAndKeepsFriendsShares() throws Exception {
         String suffix = "" + (System.currentTimeMillis() % 100_000);
         String username = "stolen" + suffix, password = "first-password";
