@@ -287,6 +287,54 @@ public class IdentityRecoveryTests {
     }
 
     @Test
+    public void aFullRecoveryReachesAFriendWhoMovedToANewIdentity() throws Exception {
+        String suffix = "" + (System.currentTimeMillis() % 100_000);
+        String name = "moved" + suffix, friendName = "movedf" + suffix;
+        String key = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
+        boolean hybridBefore = SigningKeyPair.HYBRID_WRITERS;
+        try {
+            // made the old way, as every existing account was
+            SigningKeyPair.SLHDSA_IDENTITIES = false;
+            SigningKeyPair.HYBRID_WRITERS = false;
+            UserContext user = UserContext.signUp(name, "first-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+            UserContext friend = UserContext.signUp(friendName, "friend-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+            PeergosNetworkUtils.friendBetweenGroups(List.of(user), List.of(friend));
+            byte[] data = "shared with a friend".getBytes();
+            user.getUserRoot().join().uploadOrReplaceFile("a.txt", AsyncReader.build(data), data.length,
+                    user.network, crypto, () -> false, l -> {}).join();
+            Path shared = PathUtil.get(name, "a.txt");
+            user.shareReadAccessWith(shared, Set.of(friendName)).join();
+
+            // both move to new identities at their next sign ins, the owner first, so it saw the friend's first one
+            SigningKeyPair.SLHDSA_IDENTITIES = true;
+            SigningKeyPair.HYBRID_WRITERS = true;
+            UserContext upgraded = null;
+            for (int i = 0; i < 3; i++)
+                upgraded = UserContext.signIn(name, "first-password", UserTests::noMfa, Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+            for (int i = 0; i < 2; i++)
+                UserContext.signIn(friendName, "friend-password", UserTests::noMfa, Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+            Assert.assertFalse(upgraded.signer.publicKeyHash.isEd25519());
+            Assert.assertTrue(upgraded.commitRecoveryKey(key).join());
+
+            UserContext recovered = UserContext.recoverAccount(name, key, "new-password",
+                    "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist", true,
+                    Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+            recovered.finishSecuringAccount("new-password", List.of(), s -> {}).join();
+
+            UserContext f = UserContext.signIn(friendName, "friend-password", UserTests::noMfa, Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+            f.processFollowRequests().join();
+            UserContext friendLater = UserContext.signIn(friendName, "friend-password", UserTests::noMfa,
+                    Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+            Optional<FileWrapper> seen = friendLater.getByPath(shared).orTimeout(60, TimeUnit.SECONDS).join();
+            Assert.assertTrue("the friend takes our new sharing directory", seen.isPresent());
+            UserTests.checkFileContents(data, seen.get(), friendLater);
+        } finally {
+            SigningKeyPair.SLHDSA_IDENTITIES = true;
+            SigningKeyPair.HYBRID_WRITERS = hybridBefore;
+        }
+    }
+
+    @Test
     public void aFullRecoveryKeepsOnlyThePeergosAccountsPkiKeyOfItsNamedKeys() {
         PublicKeyHash pki = ContentAddressedStorage.hashKey(SigningKeyPair.random(crypto.random, crypto.signer).publicSigningKey);
         Assert.assertTrue(UserContext.keepsNamedKey("peergos", "pki", pki, Set.of()));

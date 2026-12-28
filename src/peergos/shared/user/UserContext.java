@@ -4829,18 +4829,27 @@ public class UserContext {
         }
     }
 
+    /** To their current identity: the one first seen for them is followed along their chain, which an identity
+     *  rotation extends, so what we send reaches where they read.
+     */
     private CompletableFuture<Channel> channelTo(String targetUsername) {
-        return network.coreNode.getPublicKeyHash(targetUsername).thenCompose(id -> {
+        return network.coreNode.getPublicKeyHash(targetUsername).thenCompose(pinned -> Futures.asyncExceptionally(
+                        () -> network.coreNode.updateUser(targetUsername),
+                        t -> Futures.of(false))
+                .thenCompose(x -> network.coreNode.getPublicKeyHash(targetUsername))
+                .thenCompose(id -> {
             if (id.isEmpty())
                 return Futures.errored(new Exception("User " + targetUsername + " does not exist!"));
-            return getFriendLinkStore().thenCompose(store -> store.backChannel(id.get())
+            return getFriendLinkStore().thenCompose(store -> (store.backChannel(id.get()).isPresent() ?
+                            store.backChannel(id.get()) :
+                            pinned.flatMap(store::backChannel))
                     .map(bc -> Futures.of(new Channel(id.get(), targetUsername, bc.boxer, Optional.of(bc.linkId))))
                     .orElseGet(() -> getPublicKeys(targetUsername).thenApply(keys -> {
                         if (keys.isEmpty())
                             throw new IllegalStateException("User " + targetUsername + " does not exist!");
                         return new Channel(keys.get().left, targetUsername, keys.get().right, Optional.empty());
                     })));
-        });
+        }));
     }
 
     /** A request to a link names the link to answer on; a legacy one is answered on the sender's legacy receiver. */
