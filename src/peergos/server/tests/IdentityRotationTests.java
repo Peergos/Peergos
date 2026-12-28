@@ -31,13 +31,15 @@ public class IdentityRotationTests {
     private static final Args args = UserTests.useMemoryDbs(UserTests.buildArgs()).with("useIPFS", "false");
     private static NetworkAccess network;
     private static UserService service;
+    private static ServerProcesses processes;
     private static final Random random = new Random(59);
     private static boolean before;
 
     @BeforeClass
     public static void init() {
         before = SigningKeyPair.SLHDSA_IDENTITIES;
-        service = Main.PKI_INIT.main(args).localApi;
+        processes = Main.PKI_INIT.main(args);
+        service = processes.localApi;
         network = NetworkAccess.buildBuffered(service.storage, service.bats, service.coreNode, service.account,
                 service.mutable, 0, service.social, service.controller, service.usage, service.serverMessages,
                 crypto.hasher, Arrays.asList("peergos"), false);
@@ -60,6 +62,26 @@ public class IdentityRotationTests {
     private static PublicKeyHash chainTail(String username) {
         List<UserPublicKeyLink> chain = network.coreNode.getChain(username).join();
         return chain.get(chain.size() - 1).owner;
+    }
+
+    @Test
+    public void aRotationThePkiRefusesForWantOfAnApprovalSaysSo() {
+        SigningKeyPair.SLHDSA_IDENTITIES = false;
+        String username = generateUsername(random), password = generatePassword();
+        UserContext user = ensureSignedUp(username, password, network.clear(), crypto);
+        Assert.assertEquals("", user.identityUpgradeProblem());
+        // this network has no routing endpoint, so no approval
+        processes.pki.get().requireRotationApprovals(true);
+        try {
+            UserContext refused = signIn(username, password, true);
+            Assert.assertEquals(PublicSigningKey.Type.Ed25519, identityType(refused));
+            Assert.assertTrue(refused.identityUpgradeProblem().contains("until your server is updated"));
+        } finally {
+            processes.pki.get().requireRotationApprovals(false);
+        }
+        UserContext rotated = signIn(username, password, true);
+        Assert.assertEquals(PublicSigningKey.Type.SlhdsaSha2_128f, identityType(rotated));
+        Assert.assertEquals("", rotated.identityUpgradeProblem());
     }
 
     @Test

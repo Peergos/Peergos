@@ -85,6 +85,7 @@ public class UserContext {
     // set at login, from our entry points
     private Optional<SigningKeyPair> previousIdentity = Optional.empty();
     private boolean identityRotationFailed = false;
+    private Optional<String> identityUpgradeProblem = Optional.empty();
     private boolean legacyAccount;
     /** Absent for a secret link or a legacy account. */
     private final Optional<UserStaticData.EntryPoints> entryPoints;
@@ -289,6 +290,9 @@ public class UserContext {
                         Futures.asyncExceptionally(() -> ctx.rotateIdentity(password, mfa, progressCallback), t -> {
                                     LOG.log(Level.WARNING, "Couldn't replace our identity, which the next login retries", t);
                                     ctx.identityRotationFailed = true;
+                                    if (needsServerApproval(t))
+                                        ctx.identityUpgradeProblem = Optional.of("Your account can't move to post-quantum keys " +
+                                                "until your server is updated. Your files are safe, and it will try again at your next sign-in.");
                                     return Futures.of(false);
                                 })
                                 .thenCompose(rotated -> rotated ?
@@ -918,6 +922,19 @@ public class UserContext {
                         return abandonedIdentities(wd, others, true).thenApply(abandoned -> abandoned.containsAll(others));
                     });
                 }));
+    }
+
+    /** Why this sign-in couldn't move the account to post-quantum keys, when the user can do something about it. */
+    @JsMethod
+    public String identityUpgradeProblem() {
+        return identityUpgradeProblem.orElse("");
+    }
+
+    private static boolean needsServerApproval(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause())
+            if (c.getMessage() != null && c.getMessage().replace("+", " ").contains("needs the approval of its home server"))
+                return true;
+        return false;
     }
 
     private CompletableFuture<Boolean> rotateIdentityChecked(String password,
