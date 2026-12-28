@@ -113,11 +113,13 @@ public class LazyInputStreamCombiner implements AsyncReader {
                     parallelChunksDownload(count, globalIndexCopy, mapKeys, current.right);
                     for (int i = count + 1; i <= ahead; i++) {
                         long chunkOffset = globalIndexCopy + (long) i * chunkSize;
-                        if (inProgress.containsKey(chunkOffset) || bufferedChunks.containsKey(chunkOffset))
+                        CompletableFuture<Optional<CryptreeNode>> found = new CompletableFuture<>();
+                        if (inProgress.containsKey(chunkOffset) || bufferedChunks.containsKey(chunkOffset) || metadataAhead.putIfAbsent(chunkOffset, found) != null)
                             continue;
                         Pair<byte[], Optional<Bat>> mapKey = mapKeys.get(i - 1);
-                        metadataAhead.computeIfAbsent(chunkOffset,
-                                o -> network.getMetadata(version, current.right.withMapKey(mapKey.left, mapKey.right)));
+                        // not within a computeIfAbsent: an answer that comes at once can run our next read, which takes from this map
+                        Futures.asyncExceptionally(() -> network.getMetadata(version, current.right.withMapKey(mapKey.left, mapKey.right)),
+                                t -> Futures.of(Optional.<CryptreeNode>empty())).thenAccept(found::complete);
                     }
                 });
     }
