@@ -216,6 +216,49 @@ public class ReplicationTests {
         Assert.assertEquals(1, b.replica.identity(movedSubject).get().records.update.get().record.counter);
     }
 
+    /** Looking up subjects nobody holds fills the cache with empty logs, which must count toward its bound. */
+    @Test
+    public void lookupsOfUnknownSubjectsWeighOnTheCache() {
+        RoutingReplica replica = new RoutingReplica(new JdbcRoutingStore(Builder.buildEphemeralSqlite(), new SqliteCommands()),
+                new RecordValidator(crypto.hasher, TEST_WORK, TEST_WORK), TEST_WORK, TEST_WORK);
+        for (int i = 0; i < 1000; i++)
+            replica.log(Subject.identity(ContentAddressedStorage.hashKey(key().publicSigningKey)));
+        Assert.assertTrue(replica.cacheWeight() >= 1000 * 500);
+    }
+
+    /** A record that is signed by the identity's key but won't be used is checked once, not on every offer. */
+    @Test
+    public void aValidRecordThatWontBeUsedIsCheckedOnce() {
+        AtomicInteger verifies = new AtomicInteger();
+        RecordValidator counting = new RecordValidator(crypto.hasher, TEST_WORK, TEST_WORK) {
+            @Override
+            public <R extends SignedRecord> CompletableFuture<Verified<R>> verify(R record) {
+                verifies.incrementAndGet();
+                return super.verify(record);
+            }
+        };
+        RoutingReplica replica = new RoutingReplica(new JdbcRoutingStore(Builder.buildEphemeralSqlite(), new SqliteCommands()),
+                counting, TEST_WORK, TEST_WORK);
+        Server x = new Server();
+        replica.add(x.subject, x.inception);
+        SigningKeyPair id = identityKey();
+        IdentityInception inc = x.admit(id);
+        Subject s = Subject.identity(inc.identityHash());
+        replica.add(s, inc);
+        IdentityMove a = IdentityMove.build(id, List.of(x.peerId), 2).join(), b = IdentityMove.build(id, List.of(x.peerId), 2).join();
+        replica.add(s, a);
+        replica.add(s, b);
+        IdentityMove loser = replica.identity(s).get().records.update.get().record.equals(a) ? b : a;
+        IdentityMove stale = IdentityMove.build(id, List.of(x.peerId), 1).join();
+
+        verifies.set(0);
+        for (int i = 0; i < 20; i++) {
+            Assert.assertEquals(Outcome.Ignored, replica.add(s, loser));
+            Assert.assertEquals(Outcome.Ignored, replica.add(s, stale));
+        }
+        Assert.assertTrue("checked once at most, not on every offer: " + verifies.get(), verifies.get() <= 1);
+    }
+
     /** A node a release behind on pins sees a newly pinned identity's inception, which carries no work, as lacking it.
      *  That mustn't cost its sender: else after a few the node takes nothing more from an upgraded peer. */
     @Test

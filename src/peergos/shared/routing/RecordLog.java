@@ -125,7 +125,10 @@ public final class RecordLog<I extends SignedRecord & Establishment, R extends S
             return Optional.of(Outcome.Unconnected);
         boolean fromCurrent = i == chain.keys.size() - 1;
         if (r instanceof Update)
-            return chain.frozen || ! fromCurrent ? Optional.of(Outcome.Ignored) : Optional.empty();
+            return chain.frozen || ! fromCurrent ||
+                    update.map(u -> ((Update) u.record).counter() > ((Update) r).counter()).orElse(false) ?
+                    Optional.of(Outcome.Ignored) :
+                    Optional.empty();
         if (fromCurrent && chain.frozen)
             return Optional.of(Outcome.Ignored);
         if (! Arrays.equals(keyHash, chain.establishments.get(i).next()))

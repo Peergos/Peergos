@@ -32,12 +32,17 @@ public class RoutingReplica {
     /** By bytes, as a log of SLH-DSA records is 17 KB or more. */
     public static final long MAX_CACHE_BYTES = 64 * 1024 * 1024;
     private final WeightedLRUCache<Subject, SubjectLog> cache = new WeightedLRUCache<>(MAX_CACHE_BYTES, RoutingReplica::weight);
+    private static final long ENTRY_WEIGHT = 600;
+    /** Records whose signatures checked out but that were ignored, so one sent again costs a hash, not a check. */
+    private final Map<ByteArrayWrapper, Long> ignored = Collections.synchronizedMap(new LRUCache<>(100_000));
+    private static final long IGNORED_MILLIS = 3600_000L;
     private final Map<Subject, Subject> aliases = Collections.synchronizedMap(new LRUCache<>(10_000));
     private final Object[] locks = new Object[LOCKS];
 
-    /** Roughly a log's size in memory: its signatures, and a little for each body. */
+    /** Roughly a log's size in memory: its signatures, and a little for each body, and for the entry itself, so the
+     *  empty logs of lookups for subjects nobody holds are evicted too. */
     public static long weight(SubjectLog log) {
-        return log.held().stream().mapToLong(v -> weight(v.record)).sum();
+        return ENTRY_WEIGHT + log.held().stream().mapToLong(v -> weight(v.record)).sum();
     }
 
     public static long weight(SignedRecord r) {
@@ -185,18 +190,27 @@ public class RoutingReplica {
         Optional<Outcome> clear = precheck(log(s), record);
         if (clear.isPresent())
             return clear.get();
+        ByteArrayWrapper key = new ByteArrayWrapper(ArrayOps.concat(hash(record), RecordType.extras(record).serialize()));
+        Long until = ignored.get(key);
+        long now = System.currentTimeMillis();
+        if (until != null && until > now)
+            return Outcome.Ignored;
         Verified<? extends SignedRecord> v;
         try {
             v = validator.verify(record).join();
         } catch (RuntimeException e) {
             return Outcome.Rejected;
         }
+        Outcome res;
         pages.readLock().lock();
         try {
-            return add(s, record, v, gate);
+            res = add(s, record, v, gate);
         } finally {
             pages.readLock().unlock();
         }
+        if (res == Outcome.Ignored)
+            ignored.put(key, now + IGNORED_MILLIS);
+        return res;
     }
 
     private Outcome add(Subject s, SignedRecord record, Verified<? extends SignedRecord> v, Gate gate) {
@@ -597,6 +611,10 @@ public class RoutingReplica {
     }
 
     private final java.util.concurrent.atomic.AtomicLong admissionChecks = new java.util.concurrent.atomic.AtomicLong();
+
+    public long cacheWeight() {
+        return cache.weight();
+    }
 
     public long admissionChecks() {
         return admissionChecks.get();
