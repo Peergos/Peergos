@@ -4,6 +4,7 @@ import org.eclipse.jetty.server.Server;
 import org.junit.*;
 import org.peergos.util.Pair;
 import peergos.server.*;
+import peergos.server.mount.WebdavBackend;
 import peergos.server.tests.util.TestPorts;
 import peergos.server.util.Args;
 import peergos.server.webdav.MountConfig;
@@ -207,6 +208,28 @@ public class WebdavTests {
             }
         } finally {
             webdavServer.stop();
+        }
+    }
+
+    @Test
+    public void linuxDriveSignsInWithBasic() throws Exception {
+        Assume.assumeTrue("the drive is only mounted by gvfs on Linux",
+                System.getProperty("os.name").toLowerCase().startsWith("linux"));
+        String username = generateUsername();
+        String password = "testpassword";
+        UserContext user = PeergosNetworkUtils.ensureSignedUp(username, password, network, crypto);
+        int webdavPort = TestPorts.getPort();
+        WebdavBackend backend = new WebdavBackend();
+        backend.enable(new MountConfig(true, false, true, false, username, password, "user", "pass", webdavPort,
+                "digest", "", ""), user, args.getPeergosDir());
+        try {
+            HttpResponse<String> res = HttpClient.newHttpClient().send(
+                    HttpRequest.newBuilder(URI.create("http://localhost:" + webdavPort + "/")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            Assert.assertTrue(res.headers().map().toString(),
+                    res.headers().firstValue("WWW-Authenticate").orElse("").startsWith("Basic"));
+        } finally {
+            backend.disable();
         }
     }
 
