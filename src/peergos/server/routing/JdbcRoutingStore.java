@@ -217,10 +217,11 @@ public class JdbcRoutingStore {
                 try {
                     t.run(c);
                     execute(c, "COMMIT");
-                } catch (SQLException | RuntimeException e) {
+                } catch (Throwable e) {
+                    // an Error too, else the shared connection is left inside the transaction
                     try {
                         execute(c, "ROLLBACK");
-                    } catch (SQLException x) {}
+                    } catch (Throwable x) {}
                     throw e;
                 }
             } catch (SQLException e) {
