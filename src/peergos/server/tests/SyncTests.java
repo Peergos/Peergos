@@ -1,10 +1,12 @@
 package peergos.server.tests;
 
+import com.sun.net.httpserver.HttpServer;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
 import peergos.server.JavaCrypto;
 import peergos.server.Main;
+import peergos.server.net.SyncConfigHandler;
 import peergos.server.sync.*;
 import peergos.server.sync.SyncFilesystem.FileProps;
 import peergos.shared.user.fs.ThumbnailGenerator;
@@ -21,10 +23,15 @@ import peergos.shared.user.fs.ChunkHashList;
 import peergos.shared.user.fs.HashTree;
 import peergos.shared.user.fs.ResumeUploadProps;
 import peergos.shared.user.fs.RootHash;
+import peergos.shared.util.Constants;
 import peergos.shared.util.Pair;
 import peergos.shared.util.PathUtil;
 
 import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -2140,6 +2147,85 @@ public class SyncTests {
         status.unpause();
         Assert.assertFalse(status.isPaused());
         Assert.assertFalse(status.isCancelled());
+    }
+
+    @Test
+    public void timedPauseEndsByItself() throws Exception {
+        SyncRunner.StatusHolder status = new SyncRunner.StatusHolder();
+        status.pause(System.currentTimeMillis() + 300);
+        Assert.assertTrue(status.isPaused());
+        Assert.assertTrue(status.isCancelled());
+
+        Thread.sleep(400);
+        Assert.assertFalse(status.isPaused());
+        Assert.assertFalse(status.isCancelled());
+        Assert.assertEquals(0, status.getPausedUntil());
+    }
+
+    @Test
+    public void pauseDeadlineIsKeptInTheConfig() {
+        SyncConfig config = new SyncConfig(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), 32, 5, true, 1798300000000L);
+        Map<String, Object> json = (Map<String, Object>) org.peergos.util.JSONParser.parse(org.peergos.util.JSONParser.toString(config.toJson()));
+        Assert.assertEquals(1798300000000L, SyncConfig.fromJson(json).pausedUntil);
+        // a config from before timed pauses
+        json.remove("pausedUntil");
+        Assert.assertEquals(0, SyncConfig.fromJson(json).pausedUntil);
+    }
+
+    /** A pause that ran out is taken out of the config the first time the status is asked for, and what
+     *  waited is synced; a pause with no end is left alone. */
+    @Test
+    public void anEndedPauseIsClearedFromTheConfig() throws Exception {
+        Path dir = Files.createTempDirectory("peergos-sync-pause");
+        AtomicInteger runs = new AtomicInteger();
+        SyncRunner.StatusHolder holder = new SyncRunner.StatusHolder();
+        SyncRunner syncer = new SyncRunner() {
+            public void start() {}
+            public void runNow() { runs.incrementAndGet(); }
+            public StatusHolder getStatusHolder() { return holder; }
+        };
+        SyncConfig ended = new SyncConfig(List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), 32, 5,
+                true, System.currentTimeMillis() - 1000);
+        SyncConfigHandler handler = new SyncConfigHandler(ended, dir, syncer, null, null, null, null, crypto);
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/" + Constants.SYNC, handler);
+        server.start();
+        handler.start();
+        Supplier<SyncConfig> saved = () -> {
+            try {
+                return SyncConfig.fromJson((Map<String, Object>) org.peergos.util.JSONParser.parse(
+                        Files.readString(dir.resolve(SyncConfigHandler.SYNC_CONFIG_FILENAME))));
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        };
+        Consumer<String> post = api -> {
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL("http://localhost:" + server.getAddress().getPort()
+                        + "/" + Constants.SYNC + api).openConnection();
+                c.setRequestMethod("POST");
+                c.getInputStream().readAllBytes();
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        };
+        try {
+            Assert.assertTrue(saved.get().paused);
+            post.accept("status");
+            Assert.assertFalse(saved.get().paused);
+            Assert.assertEquals(0, saved.get().pausedUntil);
+            Assert.assertEquals(1, runs.get());
+            post.accept("status");
+            Assert.assertEquals(1, runs.get());
+
+            post.accept("pause");
+            post.accept("status");
+            Assert.assertTrue(saved.get().paused);
+            Assert.assertTrue(holder.isPaused());
+            Assert.assertEquals(1, runs.get());
+        } finally {
+            server.stop(0);
+        }
     }
 
     @Test

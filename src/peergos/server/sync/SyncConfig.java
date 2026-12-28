@@ -13,6 +13,8 @@ public class SyncConfig implements Jsonable {
     public final List<Boolean> syncLocalDeletes, syncRemoteDeletes, allowOnMobile;
     public final int maxDownloadParallelism, minFreeSpacePercent;
     public final boolean paused;
+    /** When a pause ends by itself, in epoch millis, or 0 for one that lasts until the user resumes. */
+    public final long pausedUntil;
 
     public SyncConfig(List<String> localDirs,
                       List<String> remotePaths,
@@ -22,7 +24,8 @@ public class SyncConfig implements Jsonable {
                       List<Boolean> allowOnMobile,
                       int maxDownloadParallelism,
                       int minFreeSpacePercent,
-                      boolean paused) {
+                      boolean paused,
+                      long pausedUntil) {
         if (localDirs.size() != remotePaths.size())
             throw new IllegalStateException("Invalid SyncConfig!");
         if (localDirs.size() != links.size())
@@ -42,6 +45,7 @@ public class SyncConfig implements Jsonable {
         this.maxDownloadParallelism = maxDownloadParallelism;
         this.minFreeSpacePercent = minFreeSpacePercent;
         this.paused = paused;
+        this.pausedUntil = pausedUntil;
     }
 
     public Map<String, Object> toJsonWithoutCaps() {
@@ -83,6 +87,7 @@ public class SyncConfig implements Jsonable {
         res.put("maxParallelism", maxDownloadParallelism);
         res.put("minPercentFreeSpace", minFreeSpacePercent);
         res.put("paused", paused);
+        res.put("pausedUntil", pausedUntil);
         return res;
     }
 
@@ -106,8 +111,10 @@ public class SyncConfig implements Jsonable {
         }
         // Older config files predate this flag; treat missing as running.
         Boolean paused = (Boolean) json.get("paused");
+        Number pausedUntil = (Number) json.get("pausedUntil");
         return new SyncConfig(localDirs, remoteDirs, links, syncLocalDeletes, syncRemoteDeletes, allowOnMobile,
-                (Integer)json.get("maxParallelism"), (Integer)json.get("minPercentFreeSpace"), paused != null && paused);
+                (Integer)json.get("maxParallelism"), (Integer)json.get("minPercentFreeSpace"), paused != null && paused,
+                pausedUntil == null ? 0 : pausedUntil.longValue());
     }
 
     public static List<String> getLinks(Args updated) {
@@ -163,7 +170,7 @@ public class SyncConfig implements Jsonable {
                 getAllowOnMobile(a, localDirs.size()),
                 a.getInt("max-parallelism", 32),
                 a.getInt("min-free-space-percent", 5),
-                false);
+                false, 0);
     }
 
     private static boolean isWindows() {
