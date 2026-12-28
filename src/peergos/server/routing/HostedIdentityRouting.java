@@ -1,5 +1,7 @@
 package peergos.server.routing;
 
+import peergos.server.corenode.IpfsCoreNode;
+
 import peergos.server.login.*;
 import peergos.server.storage.admin.*;
 import peergos.server.util.*;
@@ -274,7 +276,8 @@ public class HostedIdentityRouting implements IdentityRouting {
             LoginResponse login = account.getEntryData(req.username, req.loginKey, req.mfa, Optional.empty()).join();
             if (login.resp.isB())
                 return Futures.of(new Approval(Optional.empty(), Optional.of(login.resp.b())));
-            return RotationApproval.sign(req.username, req.newOwner, System.currentTimeMillis(), key)
+            byte[] chain = IpfsCoreNode.chainHash(core.getChain(req.username).join());
+            return RotationApproval.sign(req.username, req.newOwner, chain, System.currentTimeMillis(), key)
                     .thenApply(a -> new Approval(Optional.of(a.toToken()), Optional.empty()));
         } catch (Exception e) {
             return Futures.errored(e);

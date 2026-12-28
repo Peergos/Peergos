@@ -161,28 +161,74 @@ public class IpfsCoreNode implements CoreNode {
     }
 
     private boolean isApprovedIfItMustBe(String username, List<UserPublicKeyLink> existing, List<UserPublicKeyLink> merged, String token) {
-        return ! requireRotationApprovals || isApproved(username, existing, merged, token, crypto.signer);
+        return ! requireRotationApprovals || isApproved(username, existing, merged, token, crypto.signer, this::serverMoved);
     }
 
-    /** Whether a chain update is no rotation away from an Ed25519 identity, or one its home server approved. */
+    /** Whether the server with peer id from has moved to peer id to, by the moves its own keys signed. */
+    private boolean serverMoved(Multihash from, Multihash to) {
+        Multihash at = from;
+        for (int i = 0; i < 10; i++) {
+            try {
+                Multihash signer = at;
+                peergos.shared.resolution.ResolutionRecord r = ipfs.getIpnsEntry(signer)
+                        .thenCompose(e -> e.getValue(signer, crypto))
+                        .get(30, java.util.concurrent.TimeUnit.SECONDS);
+                if (! r.moved || r.host.isEmpty())
+                    return false;
+                if (r.host.get().equals(to))
+                    return true;
+                at = r.host.get();
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    public static byte[] chainHash(List<UserPublicKeyLink> chain) {
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(new CborObject.CborList(chain).serialize());
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static Set<Multihash> providers(UserPublicKeyLink link) {
+        return link.claim.storageProviders.stream().map(Multihash::bareMultihash).collect(Collectors.toSet());
+    }
+
+    /** Whether a chain update leaves an Ed25519 account where it was, or its home server approved the change. That
+     *  covers a change of the claim's servers too, since the claim names who approves: else the Ed25519 key alone,
+     *  which may be forged, could name its own server and have it approve. A server that moved its peer id signed
+     *  that move with its old key, which stands in for its approval of the claim following it.
+     */
     public static boolean isApproved(String username,
                                      List<UserPublicKeyLink> existing,
                                      List<UserPublicKeyLink> merged,
                                      String token,
-                                     peergos.shared.crypto.asymmetric.curve25519.Ed25519 signer) {
+                                     peergos.shared.crypto.asymmetric.curve25519.Ed25519 signer,
+                                     java.util.function.BiPredicate<Multihash, Multihash> serverMoved) {
         if (existing.isEmpty())
             return true;
         UserPublicKeyLink last = existing.get(existing.size() - 1);
-        PublicKeyHash newOwner = merged.get(merged.size() - 1).owner;
-        if (newOwner.equals(last.owner) || ! isEd25519(last.owner))
+        UserPublicKeyLink next = merged.get(merged.size() - 1);
+        if (! isEd25519(last.owner))
+            return true;
+        boolean sameOwner = next.owner.equals(last.owner);
+        Set<Multihash> from = providers(last), to = providers(next);
+        if (sameOwner && from.equals(to))
+            return true;
+        if (sameOwner && to.size() == 1 && from.stream().anyMatch(f -> serverMoved.test(f, to.iterator().next())))
             return true;
         Optional<RotationApproval> approval = RotationApproval.fromToken(token);
         if (approval.isEmpty())
             return false;
         long now = System.currentTimeMillis();
+        byte[] chain = chainHash(existing);
         return last.claim.storageProviders.stream()
                 .flatMap(p -> peergos.server.routing.ServerSigningKeys.fromPeerId(p.bareMultihash(), signer).stream())
-                .anyMatch(server -> approval.get().approves(username, newOwner, now, server).join());
+                .anyMatch(server -> approval.get().approves(username, next.owner, chain, now, server).join());
     }
 
     private static boolean isEd25519(PublicKeyHash owner) {

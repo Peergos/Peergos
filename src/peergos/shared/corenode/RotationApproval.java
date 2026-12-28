@@ -20,34 +20,39 @@ public class RotationApproval implements Cborable {
 
     public final String username;
     public final PublicKeyHash newOwner;
+    /** The hash of the chain this extends, so it can't be replayed onto a chain changed since. */
+    public final byte[] chain;
     public final long time;
     public final byte[] signature;
 
-    public RotationApproval(String username, PublicKeyHash newOwner, long time, byte[] signature) {
+    public RotationApproval(String username, PublicKeyHash newOwner, byte[] chain, long time, byte[] signature) {
         this.username = username;
         this.newOwner = newOwner;
+        this.chain = chain;
         this.time = time;
         this.signature = signature;
     }
 
-    private static byte[] signedBytes(String username, PublicKeyHash newOwner, long time) {
+    private static byte[] signedBytes(String username, PublicKeyHash newOwner, byte[] chain, long time) {
         SortedMap<String, Cborable> m = new TreeMap<>();
         m.put("u", new CborObject.CborString(username));
         m.put("o", newOwner);
+        m.put("c", new CborObject.CborByteArray(chain));
         m.put("t", new CborObject.CborLong(time));
         return CborObject.CborMap.build(m).serialize();
     }
 
-    public static CompletableFuture<RotationApproval> sign(String username, PublicKeyHash newOwner, long time, SecretSigningKey server) {
-        return Signing.sign(server, CONTEXT, signedBytes(username, newOwner, time))
-                .thenApply(sig -> new RotationApproval(username, newOwner, time, sig));
+    public static CompletableFuture<RotationApproval> sign(String username, PublicKeyHash newOwner, byte[] chain, long time, SecretSigningKey server) {
+        return Signing.sign(server, CONTEXT, signedBytes(username, newOwner, chain, time))
+                .thenApply(sig -> new RotationApproval(username, newOwner, chain, time, sig));
     }
 
-    /** Whether this approves the rotation of this username to this key, now, signed by this server key. */
-    public CompletableFuture<Boolean> approves(String username, PublicKeyHash newOwner, long now, PublicSigningKey server) {
-        if (! this.username.equals(username) || ! this.newOwner.equals(newOwner) || Math.abs(now - time) > VALID_MILLIS)
+    /** Whether this approves this username's chain, as it is, moving to this key, now, signed by this server key. */
+    public CompletableFuture<Boolean> approves(String username, PublicKeyHash newOwner, byte[] chain, long now, PublicSigningKey server) {
+        if (! this.username.equals(username) || ! this.newOwner.equals(newOwner) || ! Arrays.equals(this.chain, chain)
+                || Math.abs(now - time) > VALID_MILLIS)
             return Futures.of(false);
-        return Signing.verify(server, CONTEXT, signedBytes(username, newOwner, time), signature);
+        return Signing.verify(server, CONTEXT, signedBytes(username, newOwner, chain, time), signature);
     }
 
     public String toToken() {
@@ -69,6 +74,7 @@ public class RotationApproval implements Cborable {
         SortedMap<String, Cborable> m = new TreeMap<>();
         m.put("u", new CborObject.CborString(username));
         m.put("o", newOwner);
+        m.put("c", new CborObject.CborByteArray(chain));
         m.put("t", new CborObject.CborLong(time));
         m.put("s", new CborObject.CborByteArray(signature));
         return CborObject.CborMap.build(m);
@@ -78,6 +84,8 @@ public class RotationApproval implements Cborable {
         CborObject.CborMap m = (CborObject.CborMap) cbor;
         if (m.getByteArray("s").length > 64)
             throw new IllegalStateException("Signature too large");
-        return new RotationApproval(m.getString("u"), m.get("o", PublicKeyHash::fromCbor), m.getLong("t"), m.getByteArray("s"));
+        if (m.getByteArray("c").length > 32)
+            throw new IllegalStateException("Chain hash too large");
+        return new RotationApproval(m.getString("u"), m.get("o", PublicKeyHash::fromCbor), m.getByteArray("c"), m.getLong("t"), m.getByteArray("s"));
     }
 }
