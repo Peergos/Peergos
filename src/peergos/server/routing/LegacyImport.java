@@ -31,6 +31,8 @@ import java.util.stream.*;
 public class LegacyImport {
     private static final Logger LOG = Logging.LOG();
     public static final String META_KEY = "legacy-state";
+    /** The PKI root of the pin imported last, so the next reads only the chains that changed since. */
+    public static final String ROOT_META_KEY = "legacy-pki-root";
 
     public static class Result {
         public final int identities, servers, invalid;
@@ -46,10 +48,12 @@ public class LegacyImport {
         return Cid.buildCidV1(Cid.Codec.DagCbor, Multihash.Type.sha2_256, crypto.hasher.sha256(state).join());
     }
 
-    /** Reads every chain in the PKI's champ as of the pinned WriterData, from local storage or the given servers,
-     *  the pki node typically, for blocks this server's mirror of the PKI lacks.
+    /** Reads the chains in the PKI's champ as of the pinned WriterData that changed since the given earlier pin's,
+     *  or all of them without one, from local storage or the given servers, the pki node typically, for blocks this
+     *  server's mirror of the PKI lacks.
      */
     public static Map<String, List<UserPublicKeyLink>> chains(LegacyState state,
+                                                              Optional<Cid> since,
                                                               PublicKeyHash pkiOwner,
                                                               List<Multihash> sources,
                                                               DeletableContentAddressedStorage storage,
@@ -58,9 +62,13 @@ public class LegacyImport {
         Cid ourId = storage.id().join();
         List<Multihash> peers = new ArrayList<>(sources);
         peers.add(ourId);
-        IpfsCoreNode.updateAllMappings(peers, pkiOwner, MaybeMultihash.empty(), MaybeMultihash.of(state.pki),
-                ourId, crypto.hasher, storage, chains, new HashMap<>(), new ArrayList<>());
+        IpfsCoreNode.updateAllMappings(peers, pkiOwner, since.map(MaybeMultihash::of).orElse(MaybeMultihash.empty()),
+                MaybeMultihash.of(state.pki), ourId, crypto.hasher, storage, chains, new HashMap<>(), new ArrayList<>(), 60);
         return chains;
+    }
+
+    public static Optional<Cid> lastRoot(RoutingReplica replica) {
+        return replica.store().getMeta(ROOT_META_KEY).map(Cid::cast);
     }
 
     /** Imports the state if it is the pinned one and is not the pin imported last. */
@@ -80,8 +88,11 @@ public class LegacyImport {
         List<JdbcRoutingStore.Legacy> entries = new ArrayList<>(), aliasesOnly = new ArrayList<>();
         List<Subject> removed = new ArrayList<>();
         int invalid = 0, kept = 0;
+        Map<String, Optional<LegacyIdentity>> validated = new java.util.concurrent.ConcurrentHashMap<>();
+        chains.entrySet().parallelStream()
+                .forEach(e -> validated.put(e.getKey(), validate(e.getKey(), e.getValue(), keys)));
         for (String username : chains.keySet().stream().sorted().collect(Collectors.toList())) {
-            Optional<LegacyIdentity> identity = validate(username, chains.get(username), keys);
+            Optional<LegacyIdentity> identity = validated.get(username);
             if (identity.isEmpty()) {
                 invalid++;
                 continue;
@@ -125,6 +136,7 @@ public class LegacyImport {
             entries.add(new JdbcRoutingStore.Legacy(first, server, server.peerIds));
         }
         store.putLegacy(entries, removed, aliasesOnly, Optional.of(pinned.toBytes()));
+        store.setMeta(ROOT_META_KEY, state.pki.toBytes());
         replica.clearCache();
         Result res = new Result(identities, entries.size() + aliasesOnly.size() - identities, invalid);
         LOG.info("Imported legacy state " + pinned + ": " + res.identities + " identities and " + res.servers +

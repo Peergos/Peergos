@@ -228,6 +228,17 @@ public class RoutingDaemonTests {
             JdbcRoutingStore nodeStore = store(nodeArgs), pkiStore = store(pkiArgs);
             waitFor("the peergos user is imported as legacy", () -> nodeStore.getLegacy(Subject.identity(peergosId)).isPresent(), 180_000);
             Assert.assertArrayEquals("and the server keeps the state to serve", state, RoutingService.legacyState(nodeArgs, pinned, crypto).get());
+            Assert.assertArrayEquals("it remembers the pin's root, to read only what changes by the next",
+                    writerData.toBytes(), nodeStore.getMeta(LegacyImport.ROOT_META_KEY).get());
+
+            String later = "later" + (System.currentTimeMillis() % 100_000);
+            UserContext.signUp(later, "password", "", Builder.buildLocalJavaNetworkAccess(pkiArgs.getInt("port")).join(), crypto).join();
+            Cid laterData = (Cid) pki.localApi.mutable.getPointerTarget(peergosId, pkiKey, pki.localApi.storage).join().updated.get();
+            Assert.assertEquals("a later pin reads only the chains that changed", Set.of(later),
+                    LegacyImport.chains(new LegacyState(laterData, List.of()), Optional.of(writerData), peergosId, List.of(),
+                            pki.pki.get().storage(), crypto).keySet());
+            Assert.assertTrue(LegacyImport.chains(new LegacyState(laterData, List.of()), Optional.empty(), peergosId, List.of(),
+                    pki.pki.get().storage(), crypto).keySet().containsAll(Set.of(later, "peergos")));
             waitFor("the server learns the pki's records", () -> ! nodeStore.get(Subject.server(pkiNodeId)).isEmpty(), 60_000);
             waitFor("the pki learns the server's records", () -> ! pkiStore.get(Subject.server(nodeId)).isEmpty(), 180_000);
         } finally {

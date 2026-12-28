@@ -307,7 +307,14 @@ public class RoutingService {
                 keepLegacyState(a, raw.get(), crypto);
                 LegacyState state = LegacyState.fromCbor(peergos.shared.cbor.CborObject.fromByteArray(raw.get()));
                 List<Multihash> blocks = List.of(new Cid(1, Cid.Codec.LibP2pKey, pki.type, pki.getHash()));
-                LegacyImport.run(raw.get(), pin, LegacyImport.chains(state, pkiOwner, blocks, storage, crypto), storage, replica, crypto);
+                Map<String, List<UserPublicKeyLink>> chains;
+                try {
+                    chains = LegacyImport.chains(state, LegacyImport.lastRoot(replica), pkiOwner, blocks, storage, crypto);
+                } catch (Exception e) {
+                    LOG.warning("Can't read the PKI as of the pin imported last, so reading all of it: " + e.getMessage());
+                    chains = LegacyImport.chains(state, Optional.empty(), pkiOwner, blocks, storage, crypto);
+                }
+                LegacyImport.run(raw.get(), pin, chains, storage, replica, crypto);
             } catch (Exception e) {
                 throw new IllegalStateException("Legacy import of " + pin + " failed, so the routing log is not started: " + e.getMessage(), e);
             }
@@ -353,7 +360,7 @@ public class RoutingService {
         PublicKeyHash pkiOwner = PublicKeyHash.fromString(a.getArg("peergos.identity.hash"));
         Cid writerData = (Cid) pointers.getPointerTarget(pkiOwner, pkiKey, storage).join().updated.get();
         LegacyState pin = new LegacyState(writerData, List.of());
-        Map<String, List<UserPublicKeyLink>> chains = LegacyImport.chains(pin, pkiOwner, List.of(), storage, crypto);
+        Map<String, List<UserPublicKeyLink>> chains = LegacyImport.chains(pin, Optional.empty(), pkiOwner, List.of(), storage, crypto);
         LegacyState state = LegacyExport.build(writerData, chains, server -> {
             try {
                 return Optional.ofNullable(storage.getIpnsEntry(server).get(30, TimeUnit.SECONDS));

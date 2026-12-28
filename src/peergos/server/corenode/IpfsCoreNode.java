@@ -147,6 +147,10 @@ public class IpfsCoreNode implements CoreNode {
     }
 
     /** As we would start on another pki key, e.g. after its rotation */
+    public DeletableContentAddressedStorage storage() {
+        return ipfs;
+    }
+
     public IpfsCoreNode withSigner(SigningPrivateKeyAndPublicHash pkiSigner) {
         IpfsCoreNode res = new IpfsCoreNode(pkiSigner, maxSignupsPerDay, ipfs, crypto, mutable, account, batCave, peergosIdentity);
         res.requireRotationApprovals(requireRotationApprovals);
@@ -397,6 +401,20 @@ public class IpfsCoreNode implements CoreNode {
                                          Map<String, List<UserPublicKeyLink>> chains,
                                          Map<PublicKeyHash, String> reverseLookup,
                                          List<String> usernames) {
+        updateAllMappings(peerIds, owner, currentChampRoot, newChampRoot, ourId, hasher, ipfs, chains, reverseLookup, usernames, 2);
+    }
+
+    public static void updateAllMappings(List<Multihash> peerIds,
+                                         PublicKeyHash owner,
+                                         MaybeMultihash currentChampRoot,
+                                         MaybeMultihash newChampRoot,
+                                         Cid ourId,
+                                         Hasher hasher,
+                                         DeletableContentAddressedStorage ipfs,
+                                         Map<String, List<UserPublicKeyLink>> chains,
+                                         Map<PublicKeyHash, String> reverseLookup,
+                                         List<String> usernames,
+                                         int timeoutMinutes) {
         try {
             MaybeMultihash currentTree = getTreeRoot(peerIds, owner, currentChampRoot, ourId, hasher, ipfs);
             MaybeMultihash updatedTree = getTreeRoot(peerIds, owner, newChampRoot, ourId, hasher, ipfs);
@@ -407,7 +425,7 @@ public class IpfsCoreNode implements CoreNode {
             IpfsCoreNode.applyToDiff(peerIds, ourId, owner, currentTree, updatedTree, 0, IpfsCoreNode::keyHash,
                     Collections.emptyList(), Collections.emptyList(),
                     consumer, ChampWrapper.BIT_WIDTH, ipfs, hasher, fromCbor)
-                    .orTimeout(2, TimeUnit.MINUTES).join();
+                    .orTimeout(timeoutMinutes, TimeUnit.MINUTES).join();
         } catch (Exception e) {
             throw new RuntimeException(e.getMessage(), e);
         }
