@@ -320,6 +320,52 @@ public class ReplicationTests {
         timer.shutdownNow();
     }
 
+    /** A seed asking a fast new node to slow down is waited for: nothing is reconciled against the nearly empty log,
+     *  and the seed isn't set aside. */
+    @Test
+    public void aSeedThatAsksANewNodeToSlowDownIsWaitedFor() {
+        Network net = new Network();
+        Node a = net.node(100), b = net.node(100);
+        List<Subject> all = new ArrayList<>();
+        Server x = new Server();
+        a.replica.add(x.subject, x.inception);
+        all.add(x.subject);
+        for (int j = 0; j < 300; j++) {
+            IdentityInception inc = x.admit(identityKey());
+            all.add(Subject.identity(inc.identityHash()));
+            a.replica.add(all.get(all.size() - 1), inc);
+        }
+        AtomicInteger pages = new AtomicInteger(), summaries = new AtomicInteger();
+        AtomicBoolean refuse = new AtomicBoolean(true);
+        b.routing.addSyncPeer(new LocalPeer(b.id, a) {
+            @Override
+            public CompletableFuture<Page> page(int kind, Reconciliation.Cursor after, int limit) {
+                if (pages.incrementAndGet() > 1 && refuse.get())
+                    return CompletableFuture.failedFuture(new TooManyRequestsException("slow down"));
+                return super.page(kind, after, limit);
+            }
+
+            @Override
+            public CompletableFuture<List<Map<Integer, Reconciliation.Summary>>> children(int kind, List<Reconciliation.Range> parents) {
+                summaries.incrementAndGet();
+                return super.children(kind, parents);
+            }
+        });
+        b.routing.setConfigured(List.of(a.id));
+        b.routing.snapshotBelow(100);
+
+        for (int i = 0; i < 3; i++)
+            b.routing.syncRound();
+        Assert.assertTrue(b.routing.isBootstrapping());
+        Assert.assertEquals("nothing reconciled against the seed meanwhile", 0, summaries.get());
+
+        refuse.set(false);
+        net.clock.addAndGet(RoutingNode.PAGE_PAUSE_MILLIS + 1);
+        b.routing.syncRound();
+        for (Subject s : all)
+            Assert.assertArrayEquals("and once it may, the rest is read from the seed", a.replica.stateHash(s), b.replica.stateHash(s));
+    }
+
     @Test
     public void aNodeStartingFromLittleReadsAConfiguredPeersLogInPages() {
         Network net = new Network();
@@ -464,6 +510,7 @@ public class ReplicationTests {
 
         down.set(false);
         archivalPages.set(0);
+        net.clock.addAndGet(RoutingNode.PAGE_PAUSE_MILLIS + 1);
         b.routing.setConfigured(List.of(compact.id, archival.id));
         b.routing.syncRound();
         Assert.assertEquals("the pages of identities left", pagesOf(archival, Subject.IDENTITY) - 1, archivalPages.get());

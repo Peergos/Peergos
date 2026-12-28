@@ -169,6 +169,8 @@ public class RoutingNode {
 
     private final class Budget {
         int failures, undelivered;
+        /** Set when the peer asked this node to slow down: nothing more is asked of it this round, at no cost to it. */
+        volatile boolean refused;
         long waitedNanos;
         final long millis;
 
@@ -191,7 +193,7 @@ public class RoutingNode {
         volatile boolean cutOff;
 
         boolean spent() {
-            return cutOff || failing() || undelivered >= MAX_UNDELIVERED_PER_PEER
+            return cutOff || refused || failing() || undelivered >= MAX_UNDELIVERED_PER_PEER
                     || waitedNanos > share() * 1_000_000;
         }
 
@@ -250,7 +252,10 @@ public class RoutingNode {
         try {
             return call.get().orTimeout(budget.callMillis(), TimeUnit.MILLISECONDS).join();
         } catch (RuntimeException e) {
-            budget.failures++;
+            if (isRateLimited(e))
+                budget.refused = true;
+            else
+                budget.failures++;
             throw e;
         } finally {
             budget.waitedNanos += System.nanoTime() - start;
@@ -1742,6 +1747,10 @@ public class RoutingNode {
      *
      * @return how many subjects changed
      */
+    /** Seeds that asked this node to slow down, until when. */
+    private final Map<Multihash, Long> pagesPaused = new ConcurrentHashMap<>();
+    public static final long PAGE_PAUSE_MILLIS = 5_000;
+
     private int snapshot() {
         JdbcRoutingStore store = replica.store();
         Optional<byte[]> progress = store.getMeta(SNAPSHOT);
@@ -1749,12 +1758,28 @@ public class RoutingNode {
             bootstrapping = false;
             return 0;
         }
-        Optional<RoutingPeer> seed = syncPeers.values().stream()
+        long now = clock.getAsLong();
+        pagesPaused.values().removeIf(until -> until <= now);
+        List<RoutingPeer> seeds = syncPeers.values().stream()
                 .filter(p -> configured.contains(p.id().bareMultihash()) && ! unreachable.containsKey(p.id().bareMultihash())
                         && ! cantPage.contains(p.id().bareMultihash()))
-                .findFirst();
-        if (seed.isEmpty()) {
+                .collect(Collectors.toList());
+        Optional<RoutingPeer> seed = seeds.stream().filter(p -> ! pagesPaused.containsKey(p.id().bareMultihash())).findFirst();
+        // a seed that asked us to slow down is waited for, rather than an almost empty log reconciled against it
+        long pause = seed.isPresent() ? 0 : seeds.stream()
+                .mapToLong(p -> pagesPaused.getOrDefault(p.id().bareMultihash(), now) - now)
+                .min().orElse(0);
+        if (seed.isEmpty() && pause <= 0) {
             bootstrapping = false;
+            return 0;
+        }
+        if (pause > 0) {
+            bootstrapping = true;
+            try {
+                Thread.sleep(Math.min(pause, 1000));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
             return 0;
         }
         RoutingPeer from = seed.get();
@@ -1823,6 +1848,11 @@ public class RoutingNode {
                 store.setMeta(SNAPSHOT, progress(kind, after));
             }
         } catch (Throwable t) {
+            if (isRateLimited(t)) {
+                pagesPaused.put(from.id().bareMultihash(), clock.getAsLong() + PAGE_PAUSE_MILLIS);
+                LOG.log(Level.INFO, "Reading the routing log of " + from.id() + " paused: it asked us to slow down");
+                return changed;
+            }
             // this round reconciles instead, and the next carries on from where this got to
             bootstrapping = false;
             LOG.log(Level.INFO, "Reading the routing log of " + from.id() + " failed: " + t.getMessage());
