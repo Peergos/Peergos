@@ -104,6 +104,11 @@ public interface RoutingPeer {
         return Futures.of(false);
     }
 
+    /** Whether this peer's own log is synced. One still catching up can't show that this node is. */
+    default CompletableFuture<Boolean> synced() {
+        return Futures.of(true);
+    }
+
     /** A pinned state of the PKI this server holds, by its hash. */
     default CompletableFuture<byte[]> legacyState(Cid pin) {
         return Futures.errored(new UnsupportedOperationException());

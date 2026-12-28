@@ -1880,6 +1880,15 @@ public class RoutingNode {
         return false;
     }
 
+    private static boolean anySynced(List<RoutingPeer> peers) {
+        for (RoutingPeer p : peers)
+            try {
+                if (p.synced().orTimeout(FETCH_TIMEOUT_SECONDS, TimeUnit.SECONDS).join())
+                    return true;
+            } catch (RuntimeException e) {}
+        return false;
+    }
+
     /** A sync peer that didn't answer, or kept failing, this round: after two such rounds it isn't drawn for a while. */
     private void missed(RoutingPeer peer) {
         Multihash id = peer.id().bareMultihash();
@@ -2135,7 +2144,7 @@ public class RoutingNode {
         boolean enough = reached >= Math.min(SYNCED_PEERS, peers.size()) && (seed || reached > 0)
                 && (reachedConfigured || peers.stream().noneMatch(p -> configured.contains(p.id().bareMultihash())));
         changed += read;
-        if (! synced && changed == 0 && failed == 0 && enough) {
+        if (! synced && changed == 0 && failed == 0 && enough && (seed || anySynced(answered))) {
             synced = true;
             replica.store().setMeta(SNAPSHOT, SNAPSHOT_DONE);
             LOG.info("The routing log is synced, after a round with " + reached + " peers found nothing new");

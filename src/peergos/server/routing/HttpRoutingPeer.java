@@ -189,6 +189,12 @@ public class HttpRoutingPeer implements RoutingPeer {
     }
 
     @Override
+    public CompletableFuture<Boolean> synced() {
+        return call("synced", Map.of())
+                .thenApply(res -> ((CborObject.CborBoolean) res).value);
+    }
+
+    @Override
     public CompletableFuture<byte[]> legacyState(Cid pin) {
         return call("legacy-state", Map.of("h", new CborObject.CborByteArray(pin.toBytes())))
                 .thenApply(res -> ((CborObject.CborByteArray) res).value);

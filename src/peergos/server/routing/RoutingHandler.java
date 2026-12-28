@@ -43,7 +43,7 @@ public class RoutingHandler implements HttpHandler {
     public static final RateLimits.Rate INTRODUCTIONS = new RateLimits.Rate(4, 15 * 60_000);
     public static final int MAX_INTRODUCTION = 64 * 1024, MAX_INTRODUCED = 16;
     private static final Set<String> METHODS = Set.of("announce", "records", "records-of", "page", "summaries",
-            "children", "states", "states-in", "offer", "vouches", "introduce", "legacy-state");
+            "children", "states", "states-in", "offer", "vouches", "introduce", "legacy-state", "synced");
     private static final Multihash POOL = new Multihash(Multihash.Type.id, new byte[0]);
 
     private final RoutingNode node;
@@ -257,6 +257,8 @@ public class RoutingHandler implements HttpHandler {
             }
             case "vouches":
                 return new CborObject.CborBoolean(vouches.test(Subject.fromCbor(m.get("s")).id));
+            case "synced":
+                return new CborObject.CborBoolean(node.isSynced());
             case "legacy-state":
                 return new CborObject.CborByteArray(legacyStates.apply(Cid.cast(m.getByteArray("h")))
                         .orElseThrow(() -> new IllegalStateException("No such pinned state here")));

@@ -1726,6 +1726,22 @@ public class ReplicationTests {
         c.routing.syncRound();
         c.routing.syncRound();
         Assert.assertFalse("its configured peer took no part", c.routing.isSynced());
+        // a peer still catching up itself can't show this node has everything
+        Node d = net.node(100), catchingUp = net.node(100);
+        d.routing.addSyncPeer(new LocalPeer(d.id, catchingUp) {
+            @Override
+            public CompletableFuture<Boolean> synced() {
+                return CompletableFuture.completedFuture(target.routing.isSynced());
+            }
+        });
+        d.routing.setConfigured(List.of(catchingUp.id));
+        d.routing.syncRound();
+        d.routing.syncRound();
+        Assert.assertFalse("its only peer isn't synced", d.routing.isSynced());
+        catchingUp.routing.setSeed(true);
+        catchingUp.routing.syncRound();
+        d.routing.syncRound();
+        Assert.assertTrue("once it is", d.routing.isSynced());
     }
 
     @Test
