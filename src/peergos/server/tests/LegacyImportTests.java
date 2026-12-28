@@ -154,6 +154,36 @@ public class LegacyImportTests {
     }
 
     @Test
+    public void aKeyHeadingTwoUsernamesNamesNeither() {
+        RoutingReplica replica = replica();
+        Multihash home = peerId();
+        SigningKeyPair shared = key(), alices = identityKey(), zeds = identityKey(), both = key();
+        Subject sharedSubject = Subject.identity(ContentAddressedStorage.hashKey(shared.publicSigningKey));
+        Subject alice = Subject.identity(ContentAddressedStorage.hashKey(alices.publicSigningKey));
+        Subject zed = Subject.identity(ContentAddressedStorage.hashKey(zeds.publicSigningKey));
+        Subject bothSubject = Subject.identity(ContentAddressedStorage.hashKey(both.publicSigningKey));
+        pin(replica, 1, Map.of(
+                "alice", chain("alice", home, shared, alices),
+                "zed", chain("zed", home, shared, zeds),
+                "yan", chain("yan", home, both),
+                "xia", chain("xia", home, both)));
+        Assert.assertEquals("alice", replica.identity(alice).get().legacy.get().username);
+        Assert.assertEquals("zed", replica.identity(zed).get().legacy.get().username);
+        Assert.assertEquals("the shared key names neither", sharedSubject, replica.canonical(sharedSubject));
+        Assert.assertTrue(replica.identity(sharedSubject).isEmpty());
+        Assert.assertTrue("a current key two usernames share isn't imported", replica.identity(bothSubject).isEmpty());
+
+        // a key an earlier pin gave one username stays with it
+        SigningKeyPair carols = key(), daves = identityKey();
+        Subject carol = Subject.identity(ContentAddressedStorage.hashKey(carols.publicSigningKey));
+        pin(replica, 2, Map.of("carol", chain("carol", home, carols)));
+        pin(replica, 3, Map.of("dave", chain("dave", home, carols, daves)));
+        Assert.assertEquals("carol", replica.identity(carol).get().legacy.get().username);
+        Assert.assertEquals("dave", replica.identity(Subject.identity(ContentAddressedStorage.hashKey(daves.publicSigningKey)))
+                .get().legacy.get().username);
+    }
+
+    @Test
     public void aLaterPinChangesNoChainItDoesntExtendAndNoLogThatHasBegun() {
         RoutingReplica replica = replica();
         Multihash home = peerId();

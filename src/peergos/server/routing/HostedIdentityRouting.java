@@ -254,6 +254,7 @@ public class HostedIdentityRouting implements IdentityRouting {
         for (int i = 0; i < chain.size() - 1; i++) {
             Optional<IdentityLog> earlier = r.replica.identity(Subject.identity(chain.get(i).owner));
             if (earlier.isPresent() && earlier.get().isLegacy() && earlier.get().inception().isEmpty()
+                    && earlier.get().legacy.map(l -> l.username.equals(username)).orElse(false)
                     && ! earlier.get().currentKey().map(ContentAddressedStorage::hashKey).equals(Optional.of(identity)))
                 return false;
         }

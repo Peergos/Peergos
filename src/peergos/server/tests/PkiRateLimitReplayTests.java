@@ -86,6 +86,19 @@ public class PkiRateLimitReplayTests {
     }
 
     @Test
+    public void aKeyThatHeadsOneUsernameCantClaimAnother() throws Exception {
+        CoreNode core = service.coreNode;
+        SigningPrivateKeyAndPublicHash shared = newIdentity();
+        Assert.assertTrue(core.updateChain("sharedfirst", List.of(chain(shared, "sharedfirst")), ProofOfWork.empty(), "").join().isEmpty());
+        try {
+            core.updateChain("sharedsecond", List.of(chain(shared, "sharedsecond")), ProofOfWork.empty(), "").join();
+            Assert.fail("one key took two usernames");
+        } catch (Exception expected) {}
+        Assert.assertTrue(core.getChain("sharedsecond").join().isEmpty());
+        Assert.assertEquals("sharedfirst", core.getUsername(shared.publicKeyHash).join());
+    }
+
+    @Test
     public void failedChainUpdatesDontCount() throws Exception {
         IpfsCoreNode pki = findPki(service.coreNode, Collections.newSetFromMap(new IdentityHashMap<>()));
         CoreNode core = service.coreNode;

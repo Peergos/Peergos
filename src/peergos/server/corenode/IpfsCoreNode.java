@@ -744,6 +744,13 @@ public class IpfsCoreNode implements CoreNode {
             List<UserPublicKeyLink> mergedChain = UserPublicKeyLink.merge(username, existingChain, updatedChain, ipfs).get();
             if (mergedChain.equals(existingChain))
                 return Futures.of(Optional.empty());
+            // one key heading two usernames would leave the routing log unable to say whose it is
+            Set<PublicKeyHash> had = existingChain.stream().map(l -> l.owner).collect(Collectors.toSet());
+            for (UserPublicKeyLink link : mergedChain) {
+                String other = reverseLookup.get(link.owner);
+                if (! had.contains(link.owner) && other != null && ! other.equals(username))
+                    throw new IllegalStateException("That key already belongs to another username");
+            }
             if (! isApprovedIfItMustBe(username, existingChain, mergedChain, token))
                 throw new IllegalStateException("A rotation away from an Ed25519 identity needs the approval of its home server");
             CborObject.CborList mergedChainCbor = new CborObject.CborList(mergedChain.stream()

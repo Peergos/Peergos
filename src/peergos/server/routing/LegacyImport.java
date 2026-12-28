@@ -67,6 +67,13 @@ public class LegacyImport {
         return chains;
     }
 
+    private static boolean heldByAnother(RoutingReplica replica, PublicKeyHash key, String username) {
+        return replica.identity(Subject.identity(key))
+                .flatMap(l -> l.legacy)
+                .map(l -> ! l.username.equals(username))
+                .orElse(false);
+    }
+
     public static Optional<Cid> lastRoot(RoutingReplica replica) {
         return replica.store().getMeta(ROOT_META_KEY).map(Cid::cast);
     }
@@ -91,6 +98,10 @@ public class LegacyImport {
         Map<String, Optional<LegacyIdentity>> validated = new java.util.concurrent.ConcurrentHashMap<>();
         chains.entrySet().parallelStream()
                 .forEach(e -> validated.put(e.getKey(), validate(e.getKey(), e.getValue(), keys)));
+        // A key in the chains of two usernames: only one could hold it, and the pin can't tell which, so neither
+        // takes it. The PKI refuses that now; a key an earlier pin gave one username stays with it.
+        Map<PublicKeyHash, Set<String>> heads = new HashMap<>();
+        validated.forEach((username, id) -> id.ifPresent(i -> i.owners.forEach(k -> heads.computeIfAbsent(k, x -> new HashSet<>()).add(username))));
         for (String username : chains.keySet().stream().sorted().collect(Collectors.toList())) {
             Optional<LegacyIdentity> identity = validated.get(username);
             if (identity.isEmpty()) {
@@ -98,7 +109,17 @@ public class LegacyImport {
                 continue;
             }
             LegacyIdentity id = identity.get();
-            Subject held = replica.canonical(Subject.identity(id.owners.get(0)));
+            List<PublicKeyHash> own = id.owners.stream()
+                    .filter(k -> heads.get(k).size() == 1 && ! heldByAnother(replica, k, username))
+                    .collect(Collectors.toList());
+            if (! own.contains(id.identity())) {
+                LOG.warning("The current key of " + username + " heads another username's chain too, so it isn't imported");
+                invalid++;
+                continue;
+            }
+            if (own.size() < id.owners.size())
+                LOG.warning("A key of " + username + " heads another username's chain too, so it doesn't name " + username);
+            Subject held = replica.canonical(Subject.identity(own.get(0)));
             SubjectLog log = replica.log(held);
             if (log.exists()) {
                 Optional<LegacyIdentity> before = ((IdentityLog) log).legacy;
@@ -117,9 +138,9 @@ public class LegacyImport {
                 removed.add(held);
             // one that committed as a new identity before the pin included its rotation keeps its log
             if (! named.equals(held) && replica.log(named).inception().isPresent())
-                aliasesOnly.add(new JdbcRoutingStore.Legacy(named, null, new ArrayList<>(id.owners)));
+                aliasesOnly.add(new JdbcRoutingStore.Legacy(named, null, new ArrayList<>(own)));
             else
-                entries.add(new JdbcRoutingStore.Legacy(named, id, new ArrayList<>(id.owners)));
+                entries.add(new JdbcRoutingStore.Legacy(named, id, new ArrayList<>(own)));
         }
         int identities = entries.size() + aliasesOnly.size();
         for (LegacyServer server : servers(state, crypto)) {
