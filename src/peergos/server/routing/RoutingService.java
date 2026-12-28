@@ -36,8 +36,7 @@ public class RoutingService {
     public static final Command.Arg ARG_ROUTING_LOG = new Command.Arg("routing-log",
             "Run the routing log that replaces the PKI (in development)", false, "false");
     public static final Command.Arg ARG_ROUTING_RECOVERY = new Command.Arg("routing-recovery",
-            "Let accounts hosted here recover with their recovery key. Only once every client, mirror and server runs " +
-                    "the routing log, as anything without it rejects a recovered account", false, "false");
+            "Test networks only: let accounts hosted here recover before the release opens recovery", false, "false");
     public static final Command.Arg ARG_ROUTING_SEED = new Command.Arg("routing-seed",
             "This is the network's first routing node, synced with no peers to sync from. The pki node always is", false, "false");
     public static final Command.Arg ARG_ROUTING_SQL_FILE = new Command.Arg("routing-sql-file",
