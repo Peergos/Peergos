@@ -84,6 +84,8 @@ public class WebdavServer {
         ServerConnector connector = new ServerConnector(server);
         connector.setHost("127.0.0.1");
         connector.setPort(port);
+        // gvfs closes an idle connection after 60s. If we close it first, an upload sent just then is sent again, empty
+        connector.setIdleTimeout(120_000);
         server.setConnectors(new Connector[] {connector});
 
         //info from:
