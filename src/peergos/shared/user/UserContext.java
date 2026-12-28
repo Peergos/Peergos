@@ -4776,12 +4776,13 @@ public class UserContext {
     /** A friend whose keys all rotated, after a recovery, sends us their new sharing directory for us, as the one we
      *  hold no longer resolves. It must be owned by their identity, as any entry point from a friend.
      */
-    /** Only from a message signed by their identity, which isValidLinked checked, and only in place of a directory
-     *  that no longer opens: anyone holding one of their folders could otherwise pass it off as their sharing dir.
+    /** Only in place of a directory that no longer opens, and, unless they are asking us again, from a message
+     *  signed by their identity, which isValidLinked checked: anyone holding one of their folders could otherwise
+     *  pass it off as their sharing dir.
      */
-    private CompletableFuture<Boolean> adoptSharingDir(FollowRequest req) {
+    private CompletableFuture<Boolean> adoptSharingDir(FollowRequest req, boolean asking) {
         EntryPoint theirs = req.entry.get();
-        if (req.linked.isEmpty())
+        if (req.linked.isEmpty() && ! asking)
             return Futures.of(false);
         TrieNode held = entrie.getChildNode(theirs.ownerName);
         if (! (held instanceof FriendSourcedTrieNode))
@@ -6163,7 +6164,7 @@ public class UserContext {
                         (b, p) -> replyToFollowRequest(p, false, false).exceptionally(t -> false),
                         (a, b) -> a))
                 .thenCompose(x -> Futures.reduceAll(toAdopt, true,
-                        (b, p) -> adoptSharingDir(p.req)
+                        (b, p) -> adoptSharingDir(p.req, false)
                                 .exceptionally(t -> {
                                     LOG.log(Level.WARNING, "Couldn't take the sharing directory " + p.req.entry.get().ownerName + " sent", t);
                                     return false;
@@ -6172,7 +6173,7 @@ public class UserContext {
                                 .exceptionally(t -> false),
                         (a, b) -> a))
                 .thenCompose(x -> Futures.reduceAll(toReaffirm, true,
-                        (b, p) -> adoptSharingDir(p.req)
+                        (b, p) -> adoptSharingDir(p.req, true)
                                 .exceptionally(t -> {
                                     LOG.log(Level.WARNING, "Couldn't take the sharing directory " + p.req.entry.get().ownerName + " sent", t);
                                     return false;

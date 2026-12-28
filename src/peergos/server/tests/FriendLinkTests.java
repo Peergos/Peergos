@@ -7,6 +7,7 @@ import peergos.shared.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.crypto.symmetric.*;
 import peergos.shared.display.*;
 import peergos.shared.io.ipfs.*;
 import peergos.shared.messaging.*;
@@ -72,6 +73,10 @@ public class FriendLinkTests {
         Pair<PublicKeyHash, PublicBoxingKey> bobKeys = carol1.getPublicKeys(bob.username).join().get();
         BlindFollowRequest blind = BlindFollowRequest.build(bobKeys.right, forged, crypto).join();
         Assert.assertTrue(carol1.network.social.sendFollowRequest(bobKeys.left, blind.serialize()).join());
+        // and one shaped as alice asking again, which a friend's client answers
+        FollowRequest asking = new FollowRequest(Optional.of(new EntryPoint(cap, alice.username)), Optional.of(SymmetricKey.random()));
+        Assert.assertTrue(carol1.network.social.sendFollowRequest(bobKeys.left,
+                BlindFollowRequest.build(bobKeys.right, asking, crypto).join().serialize()).join());
 
         UserContext bob1 = UserContext.signIn(bob.username, "password", UserTests::noMfa, Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
         bob1.processFollowRequests().join();
