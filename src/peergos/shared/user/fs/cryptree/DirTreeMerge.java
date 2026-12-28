@@ -79,8 +79,9 @@ public class DirTreeMerge {
                                                       CommittedWriterData remote,
                                                       TransactionId tid,
                                                       NetworkAccess network) {
-        Map<ByteArrayWrapper, Change> ourChanges = new HashMap<>();
-        Map<ByteArrayWrapper, Change> remoteChanges = new HashMap<>();
+        // filled by ChampUtil.applyToDiff, from several threads at once
+        Map<ByteArrayWrapper, Change> ourChanges = new ConcurrentHashMap<>();
+        Map<ByteArrayWrapper, Change> remoteChanges = new ConcurrentHashMap<>();
         return diff(owner, original, ours, ourChanges, network)
                 .thenCompose(x -> diff(owner, original, remote, remoteChanges, network))
                 .thenCompose(x -> {

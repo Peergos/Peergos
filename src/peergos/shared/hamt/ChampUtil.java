@@ -44,9 +44,10 @@ public class ChampUtil {
             Function<Cborable, V> fromCbor,
             ContentAddressedStorage storage,
             Hasher writeHasher) {
-        Set<ByteArrayWrapper> ourChangedKeys = new HashSet<>();
-        Set<ByteArrayWrapper> remoteChangedKeys = new HashSet<>();
-        List<Triple<ByteArrayWrapper, Optional<V>, Optional<V>>> remoteUpdates = new ArrayList<>();
+        // applyToDiff fetches subtrees in parallel, so its consumer can be called on several threads at once
+        Set<ByteArrayWrapper> ourChangedKeys = Collections.synchronizedSet(new HashSet<>());
+        Set<ByteArrayWrapper> remoteChangedKeys = Collections.synchronizedSet(new HashSet<>());
+        List<Triple<ByteArrayWrapper, Optional<V>, Optional<V>>> remoteUpdates = Collections.synchronizedList(new ArrayList<>());
         return applyToDiff(owner, original, updated, 0, keyHasher, Collections.emptyList(), Collections.emptyList(),
                     t -> ourChangedKeys.add(t.left), bitWidth, storage, fromCbor)
                 .thenCompose(b -> applyToDiff(owner, original, remote, 0, keyHasher, Collections.emptyList(), Collections.emptyList(),
