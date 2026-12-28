@@ -17,6 +17,7 @@ import peergos.shared.routing.*;
 import peergos.shared.storage.*;
 import peergos.shared.util.*;
 
+import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.*;
@@ -137,6 +138,10 @@ public class HostedIdentityRouting implements IdentityRouting {
     /** Recovery data is kept by the subject an identity's log is under, so a legacy identity finds it by any of
      *  its keys.
      */
+    private static String recoveredMeta(byte[] recoveryId) {
+        return "recovered/" + ArrayOps.bytesToHex(recoveryId);
+    }
+
     private byte[] recoveryId(PublicKeyHash identity) {
         return ((PublicKeyHash) running().replica.canonical(Subject.identity(identity)).id).serialize();
     }
@@ -294,8 +299,10 @@ public class HostedIdentityRouting implements IdentityRouting {
             checkCopy(copy);
             long now = System.currentTimeMillis();
             byte[] id = recoveryId(identity);
-            if (store.countRecoveryCopies(id, now - 24 * 3600_000L) >= MAX_COPIES_PER_DAY
-                    || store.countRecoveryCopies(id, 0) >= MAX_COPIES)
+            // counted from the last recovery, so copies a thief wrote before it can't leave the owner none after
+            long since = store.getMeta(recoveredMeta(id)).map(b -> ByteBuffer.wrap(b).getLong()).orElse(0L);
+            if (store.countRecoveryCopies(id, Math.max(since, now - 24 * 3600_000L)) >= MAX_COPIES_PER_DAY
+                    || store.countRecoveryCopies(id, since) >= MAX_COPIES)
                 throw new IllegalStateException("Too many recovery copies");
             store.addRecoveryCopy(id, now, copy.serialize());
             return Futures.of(true);
@@ -330,7 +337,8 @@ public class HostedIdentityRouting implements IdentityRouting {
     }
 
     /** Only a rotation new to the log has effect: one already in it is public, and replaying it must not remove the
-     *  second factors the user set up since.
+     *  second factors the user set up since, or store recovery data. So everything else is done before the rotation
+     *  is added, and a retry after a crash does it again.
      */
     @Override
     public CompletableFuture<Boolean> recover(PublicKeyHash identity, IdentityRotation rotation, RecoveryCopy.WrappedKey wrapped, RecoveryCopy copy) {
@@ -349,12 +357,15 @@ public class HostedIdentityRouting implements IdentityRouting {
                 IdentityLog after = (IdentityLog) r.replica.preview(s, List.of(rotation));
                 if (! after.currentKey().equals(Optional.of(rotation.to)) || after.isFrozen())
                     throw new IllegalStateException("Not a rotation to the committed key");
+                byte[] id = recoveryId(identity);
+                long now = System.currentTimeMillis();
+                JdbcRoutingStore store = r.replica.store();
+                store.setMeta(recoveredMeta(id), ByteBuffer.allocate(8).putLong(now).array());
+                store.putRecoveryData(id, rotation.next, wrapped.serialize(), now, copy.serialize());
+                account.removeAllMfa(username);
                 Outcome res = r.replica.add(s, rotation);
                 if (res != Outcome.Added)
                     throw new IllegalStateException("The rotation was not taken: " + res);
-                account.removeAllMfa(username);
-                r.replica.store().putRecoveryData(recoveryId(identity), rotation.next, wrapped.serialize(),
-                        System.currentTimeMillis(), copy.serialize());
             }
             return Futures.of(true);
         } catch (Exception e) {

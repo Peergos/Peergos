@@ -7400,13 +7400,35 @@ public class UserContext {
         return network.identityRouting.status(identity.publicKeyHash).thenCompose(status -> {
             if (status.recoveryKey.isEmpty())
                 return Futures.of(false);
-            return RecoveryCopy.build(entries, status.recoveryKey.get(), crypto)
-                    .thenCompose(copy -> identity.secret.signMessage(copy.serialize(), SigningDomain.RECOVERY_COPY))
-                    .thenCompose(signed -> network.identityRouting.addRecoveryCopy(identity.publicKeyHash, signed));
+            return addRecoveryCopy(entries, status.recoveryKey.get(), identity, network, crypto);
         }).exceptionally(t -> {
             LOG.log(Level.WARNING, "Couldn't update the recovery copy of the login data: " + t.getMessage(), t);
             return false;
         });
+    }
+
+    /** After a recovery: the copy stored with the new recovery key names the roots from before it, so until this
+     *  one is stored the recovery isn't finished.
+     */
+    private static CompletableFuture<Boolean> requireRecoveryCopy(UserStaticData.EntryPoints entries,
+                                                                  SigningPrivateKeyAndPublicHash identity,
+                                                                  NetworkAccess network,
+                                                                  Crypto crypto) {
+        return network.identityRouting.status(identity.publicKeyHash).thenCompose(status -> {
+            if (status.recoveryKey.isEmpty())
+                return Futures.errored(new IllegalStateException("Your server holds no recovery key for you"));
+            return addRecoveryCopy(entries, status.recoveryKey.get(), identity, network, crypto);
+        });
+    }
+
+    private static CompletableFuture<Boolean> addRecoveryCopy(UserStaticData.EntryPoints entries,
+                                                              PublicBoxingKey recoveryKey,
+                                                              SigningPrivateKeyAndPublicHash identity,
+                                                              NetworkAccess network,
+                                                              Crypto crypto) {
+        return RecoveryCopy.build(entries, recoveryKey, crypto)
+                .thenCompose(copy -> identity.secret.signMessage(copy.serialize(), SigningDomain.RECOVERY_COPY))
+                .thenCompose(signed -> network.identityRouting.addRecoveryCopy(identity.publicKeyHash, signed));
     }
 
     @JsMethod
@@ -7464,7 +7486,7 @@ public class UserContext {
     /** The stages of securing an account after a recovery from a stolen password, each stored in the login data
      *  before it starts, so one that stops is taken up again at the next sign in.
      */
-    public static final long SECURE_ROTATE = 1, SECURE_SOCIAL = 2, SECURE_CONTACTS = 3;
+    public static final long SECURE_ROTATE = 1, SECURE_CLEANUP = 2, SECURE_SOCIAL = 3, SECURE_CONTACTS = 4;
 
     /** 0 unless a recovery after a stolen password hasn't finished; then the stage it is at. */
     @JsMethod
@@ -7482,7 +7504,9 @@ public class UserContext {
             return Futures.of(this);
         Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> noMfa =
                 req -> Futures.errored(new IllegalStateException("No second factor after recovery"));
-        return (stage <= SECURE_ROTATE ? rotateAllKeys(password, progress) : Futures.of(this))
+        return (stage <= SECURE_ROTATE ? rotateAllKeys(password, progress) :
+                stage == SECURE_CLEANUP ? cleanUpAfterRotation(password, entryPoints.get(), Collections.emptyList(), ownRootWriters(entryPoints.get())) :
+                Futures.of(this))
                 .thenCompose(ctx -> ctx.replaceSocialKeys(password, noMfa, progress)
                         .thenCompose(x -> ctx.setSecuring(password, noMfa, Optional.of(SECURE_CONTACTS))))
                 .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}));
@@ -7569,7 +7593,7 @@ public class UserContext {
                     progress.accept("Restoring your login data");
                     BoxingKeyPair recovery = data.wrapped.unwrap(derived.wrapKey);
                     return restoreEntryPoints(data.copies, recovery)
-                            .thenCompose(restored -> resolvableEntries(restored, username, passwordStolen, network))
+                            .thenCompose(restored -> resolvableEntries(restored, username, owner, passwordStolen, network))
                             .thenApply(restored -> restored.withSecuring(passwordStolen ? Optional.of(SECURE_ROTATE) : Optional.empty()))
                             .thenCompose(restored -> RecoveryKey.derive(newRecoveryKey, owner, crypto)
                                     .thenCompose(nextDerived -> rotate(username, owner, next, restored, nextDerived,
@@ -7616,18 +7640,38 @@ public class UserContext {
                             .collect(Collectors.toList());
                     AtomicReference<UserStaticData.EntryPoints> stored = new AtomicReference<>();
                     return updateLoginEntries(password, noMfa, entries -> {
-                                UserStaticData.EntryPoints updated = entries.withEntries(newRoots).withSecuring(Optional.of(SECURE_SOCIAL));
+                                UserStaticData.EntryPoints updated = entries.withEntries(newRoots).withSecuring(Optional.of(SECURE_CLEANUP));
                                 stored.set(updated);
                                 return updated;
                             })
-                            .thenCompose(x -> writeRecoveryCopy(stored.get(), signer, network, crypto))
-                            .thenCompose(x -> Futures.reduceAll(rotated, true,
-                                    (b, r) -> removeOldRoot(r),
-                                    (a, b) -> a && b))
-                            .thenCompose(x -> removeOtherWriters(rotated.stream()
+                            .thenCompose(x -> cleanUpAfterRotation(password, stored.get(), rotated, rotated.stream()
                                     .map(r -> r.newCap.writer)
                                     .collect(Collectors.toSet())));
-                })
+                });
+    }
+
+    private Set<PublicKeyHash> ownRootWriters(UserStaticData.EntryPoints entries) {
+        return entries.entries.stream()
+                .filter(e -> e.ownerName.equals(username))
+                .map(e -> e.pointer.writer)
+                .collect(Collectors.toSet());
+    }
+
+    /** Once the login data names the new roots. A resumed recovery no longer knows the old roots, whose blocks are
+     *  then left unreachable, but their writers still go with every other one not kept.
+     */
+    private CompletableFuture<UserContext> cleanUpAfterRotation(String password,
+                                                                UserStaticData.EntryPoints entries,
+                                                                List<RotatedRoot> rotated,
+                                                                Set<PublicKeyHash> keep) {
+        Function<MultiFactorAuthRequest, CompletableFuture<MultiFactorAuthResponse>> noMfa =
+                req -> Futures.errored(new IllegalStateException("No second factor after recovery"));
+        return requireRecoveryCopy(entries.withSecuring(Optional.empty()), signer, network, crypto)
+                .thenCompose(x -> Futures.reduceAll(rotated, true,
+                        (b, r) -> removeOldRoot(r),
+                        (a, b) -> a && b))
+                .thenCompose(x -> removeOtherWriters(keep))
+                .thenCompose(x -> setSecuring(password, noMfa, Optional.of(SECURE_SOCIAL)))
                 .thenCompose(x -> signIn(username, password, noMfa, false, false, network.clear(), crypto, t -> {}));
     }
 
@@ -7775,7 +7819,7 @@ public class UserContext {
                         (s, c) -> reSendAllSharesRecursive(PathUtil.get(username), false, s, c)))
                 .thenCompose(x -> renewSecretLinks())
                 .thenCompose(x -> republish())
-                .thenCompose(x -> writeRecoveryCopy(entryPoints.get(), signer, network, crypto))
+                .thenCompose(x -> requireRecoveryCopy(entryPoints.get(), signer, network, crypto))
                 .thenCompose(x -> {
                     progress.accept("Sending your contacts your new keys");
                     return tellContactsOurNewKeys();
@@ -7818,18 +7862,25 @@ public class UserContext {
      *  and after a theft so is every entry into another's space, which can't be rotated out of a thief's reach. */
     private static CompletableFuture<UserStaticData.EntryPoints> resolvableEntries(UserStaticData.EntryPoints restored,
                                                                                  String username,
+                                                                                 PublicKeyHash owner,
                                                                                  boolean passwordStolen,
                                                                                  NetworkAccess network) {
-        List<CompletableFuture<Optional<EntryPoint>>> checked = restored.entries.stream()
-                .filter(e -> ! passwordStolen || e.ownerName.equals(username))
-                .map(e -> NetworkAccess.getLatestEntryPoint(e, network)
-                        .thenApply(r -> Optional.of(e))
-                        .exceptionally(t -> Optional.empty()))
-                .collect(Collectors.toList());
-        return Futures.combineAllInOrder(checked).thenApply(all -> restored.withEntries(all.stream()
-                .filter(Optional::isPresent)
-                .map(Optional::get)
-                .collect(Collectors.toList())));
+        // a root of ours whose writer was taken away, as after an earlier full recovery, is an old tree
+        return WriterData.getWriterData(owner, owner, network.mutable, network.dhtClient)
+                .thenCompose(wd -> wd.props.get().directOwnedKeys(owner, network.dhtClient, network.hasher))
+                .thenCompose(owned -> {
+                    List<CompletableFuture<Optional<EntryPoint>>> checked = restored.entries.stream()
+                            .filter(e -> ! passwordStolen || e.ownerName.equals(username))
+                            .filter(e -> ! e.ownerName.equals(username) || e.pointer.writer.equals(owner) || owned.contains(e.pointer.writer))
+                            .map(e -> NetworkAccess.getLatestEntryPoint(e, network)
+                                    .thenApply(r -> Optional.of(e))
+                                    .exceptionally(t -> Optional.empty()))
+                            .collect(Collectors.toList());
+                    return Futures.combineAllInOrder(checked).thenApply(all -> restored.withEntries(all.stream()
+                            .filter(Optional::isPresent)
+                            .map(Optional::get)
+                            .collect(Collectors.toList())));
+                });
     }
 
     private static CompletableFuture<UserStaticData.EntryPoints> restoreEntryPoints(List<RecoveryCopy> copies, BoxingKeyPair recovery) {

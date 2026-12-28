@@ -224,7 +224,8 @@ public class IdentityRecoveryTests {
                 });
         ContentAddressedStorage blocks = (ContentAddressedStorage) wrap.apply(ContentAddressedStorage.class, ((BufferedStorage) base.dhtClient).target());
         return NetworkAccess.buildBuffered(blocks, base.batCave, base.coreNode, (Account) wrap.apply(Account.class, base.account),
-                base.mutable, 0, base.social, base.instanceAdmin, base.spaceUsage, base.serverMessager, base.identityRouting,
+                base.mutable, 0, base.social, base.instanceAdmin, base.spaceUsage, base.serverMessager,
+                (IdentityRouting) wrap.apply(IdentityRouting.class, base.identityRouting),
                 base.hasher, base.usernames, false, false);
     }
 
@@ -261,6 +262,53 @@ public class IdentityRecoveryTests {
         UserContext finished = after.rotateAllKeys("new-password", s -> {}).join();
         Assert.assertNotEquals(home, finished.getUserRoot().join().writer());
         UserTests.checkFileContents(data, finished.getByPath(PathUtil.get(username, "a.txt")).join().get(), finished);
+    }
+
+    @Test
+    public void aFullRecoveryStoppedBeforeItsCopyIsStoredFinishesPastAThiefsCopies() throws Exception {
+        String username = "copies" + (System.currentTimeMillis() % 100_000);
+        String key = "abandon-ability-able-about-above-absent-absorb-abstract-absurd-abuse-access-accident";
+        String newKey = "zoo-zone-zero-youth-young-you-yellow-year-yard-wrong-write-wrist";
+        UserContext user = UserContext.signUp(username, "first-password", "", Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        byte[] data = "keep me".getBytes();
+        user.getUserRoot().join().uploadOrReplaceFile("a.txt", AsyncReader.build(data), data.length,
+                user.network, crypto, () -> false, l -> {}).join();
+        Assert.assertTrue(user.commitRecoveryKey(key).join());
+        PublicKeyHash owner = user.signer.publicKeyHash;
+        PublicKeyHash oldHome = user.getUserRoot().join().writer();
+
+        // a thief with the password uses up the day's copies
+        PublicBoxingKey recoveryPub = user.network.identityRouting.status(owner).join().recoveryKey.get();
+        byte[] junk = user.signer.secret.signMessage(RecoveryCopy.build(new UserStaticData.EntryPoints(1, List.of(), Optional.empty(),
+                Optional.of(BoxingKeyPair.randomHybrid(crypto).join())), recoveryPub, crypto).join().serialize(), SigningDomain.RECOVERY_COPY).join();
+        while (! failed(() -> user.network.identityRouting.addRecoveryCopy(owner, junk).join()));
+
+        // the copy naming the new home is refused once
+        java.util.concurrent.atomic.AtomicBoolean armed = new java.util.concurrent.atomic.AtomicBoolean();
+        NetworkAccess net = failing(Builder.buildLocalJavaNetworkAccess(port).join(), "addRecoveryCopy", armed);
+        Assert.assertTrue(failed(() -> UserContext.recoverAccount(username, key, "new-password", newKey, true, net, crypto, s -> {
+                    if (s.startsWith("Replacing every key"))
+                        armed.set(true);
+                }).join()));
+        Assert.assertFalse(armed.get());
+
+        UserContext after = UserContext.signIn(username, "new-password", UserTests::noMfa,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto).join();
+        Assert.assertEquals(UserContext.SECURE_CLEANUP, after.securingStage());
+        UserContext resumed = after.continueSecuringAccount("new-password", s -> {}).join();
+        Assert.assertEquals(UserContext.SECURE_CONTACTS, resumed.securingStage());
+        PublicKeyHash newHome = resumed.getUserRoot().join().writer();
+        Assert.assertNotEquals(oldHome, newHome);
+        Set<PublicKeyHash> owned = WriterData.getWriterData(owner, owner, resumed.network.mutable, resumed.network.dhtClient).join()
+                .props.get().directOwnedKeys(owner, resumed.network.dhtClient, crypto.hasher).join();
+        Assert.assertEquals("the old home's writer is taken away on resuming", Set.of(newHome), owned);
+
+        // the new recovery key finds the new home
+        UserContext again = UserContext.recoverAccount(username, newKey, "third-password",
+                "cabin-cable-cactus-cage-cake-call-calm-camera-camp-canal-cancel-candy", false,
+                Builder.buildLocalJavaNetworkAccess(port).join(), crypto, s -> {}).join();
+        Assert.assertEquals(newHome, again.getUserRoot().join().writer());
+        UserTests.checkFileContents(data, again.getByPath(PathUtil.get(username, "a.txt")).join().get(), again);
     }
 
     @Test
