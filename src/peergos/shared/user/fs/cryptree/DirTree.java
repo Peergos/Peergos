@@ -59,6 +59,7 @@ public class DirTree {
         // only in the root
         public final Optional<Integer> allocated;
         public final List<Integer> free;
+        public final Optional<Long> size;
         // the chunk a conversion left at the old chain's end, which a delete of the directory removes
         public final Optional<Pair<byte[], Optional<Bat>>> blocker;
 
@@ -68,6 +69,7 @@ public class DirTree {
                         List<Integer> children,
                         Optional<Integer> allocated,
                         List<Integer> free,
+                        Optional<Long> size,
                         Optional<Pair<byte[], Optional<Bat>>> blocker) {
             this.isLeaf = isLeaf;
             this.entries = entries;
@@ -75,12 +77,13 @@ public class DirTree {
             this.children = children;
             this.allocated = allocated;
             this.free = free;
+            this.size = size;
             this.blocker = blocker;
         }
 
         public static NodeData emptyLeaf(Optional<Integer> allocated) {
             return new NodeData(true, Collections.emptyList(), Collections.emptyList(),
-                    Collections.emptyList(), allocated, Collections.emptyList(), Optional.empty());
+                    Collections.emptyList(), allocated, Collections.emptyList(), allocated.map(a -> 0L), Optional.empty());
         }
 
         /** This node with each entry replaced by the one for its link's old location, under the entry's own name, which
@@ -92,7 +95,7 @@ public class DirTree {
                     .filter(Optional::isPresent)
                     .map(Optional::get)
                     .collect(Collectors.toList());
-            return new NodeData(isLeaf, updated, keys, children, allocated, free, Optional.empty());
+            return new NodeData(isLeaf, updated, keys, children, allocated, free, size.map(n -> n - (entries.size() - updated.size())), Optional.empty());
         }
 
         public BPlusTree.Node toNode(int id) {
@@ -116,7 +119,7 @@ public class DirTree {
             return n;
         }
 
-        public static NodeData fromNode(BPlusTree.Node n, Optional<Integer> allocated, List<Integer> free,
+        public static NodeData fromNode(BPlusTree.Node n, Optional<Integer> allocated, List<Integer> free, Optional<Long> size,
                                         Optional<Pair<byte[], Optional<Bat>>> blocker) {
             if (n.isLeaf()) {
                 BPlusTree.LeafNode leaf = (BPlusTree.LeafNode) n;
@@ -124,7 +127,7 @@ public class DirTree {
                 for (int i = 0; i < leaf.keyCount; i++)
                     entries.add((NamedRelativeCapability) leaf.values[i]);
                 return new NodeData(true, entries, Collections.emptyList(),
-                        Collections.emptyList(), allocated, free, blocker);
+                        Collections.emptyList(), allocated, free, size, blocker);
             }
             BPlusTree.InternalNode in = (BPlusTree.InternalNode) n;
             List<String> keys = new ArrayList<>(in.keyCount);
@@ -133,7 +136,7 @@ public class DirTree {
                 keys.add(in.keys[i]);
                 children.add(in.children[i]);
             }
-            return new NodeData(false, Collections.emptyList(), keys, children, allocated, free, blocker);
+            return new NodeData(false, Collections.emptyList(), keys, children, allocated, free, size, blocker);
         }
 
         @Override
@@ -151,6 +154,7 @@ public class DirTree {
                         .collect(Collectors.toList())));
             }
             allocated.ifPresent(a -> state.put("a", new CborObject.CborLong(a)));
+            size.ifPresent(n -> state.put("n", new CborObject.CborLong(n)));
             if (! free.isEmpty())
                 state.put("f", new CborObject.CborList(free.stream()
                         .map(i -> new CborObject.CborLong(i))
@@ -171,17 +175,18 @@ public class DirTree {
             List<Integer> free = m.containsKey("f") ?
                     m.getList("f", c -> (int) ((CborObject.CborLong) c).value) :
                     Collections.emptyList();
+            Optional<Long> size = m.getOptionalLong("n");
             Optional<Pair<byte[], Optional<Bat>>> blocker = m.containsKey("b") ?
                     Optional.of(new Pair<>(m.getByteArray("b"), m.containsKey("bb") ? Optional.of(m.get("bb", Bat::fromCbor)) : Optional.empty())) :
                     Optional.empty();
             if (isLeaf)
                 return new NodeData(true, m.getList("c", NamedRelativeCapability::fromCbor),
                         Collections.emptyList(), Collections.emptyList(),
-                        allocated, free, blocker);
+                        allocated, free, size, blocker);
             return new NodeData(false, Collections.emptyList(),
                     m.getList("k", c -> ((CborObject.CborString) c).value),
                     m.getList("i", c -> (int) ((CborObject.CborLong) c).value),
-                    allocated, free, blocker);
+                    allocated, free, size, blocker);
         }
     }
 
@@ -204,6 +209,7 @@ public class DirTree {
     private final Map<Integer, Pair<byte[], Optional<Bat>>> locations = new ConcurrentHashMap<>();
     private final int allocated;
     private final List<Integer> free;
+    private final long size;
     private final Optional<Pair<byte[], Optional<Bat>>> blocker;
 
     private DirTree(CryptreeNode root, AbsoluteCapability cap, byte[] secret, NodeData rootData, Snapshot version, NetworkAccess network) {
@@ -214,6 +220,7 @@ public class DirTree {
         this.network = network;
         this.allocated = rootData.allocated.orElseThrow(() -> new IllegalStateException("Directory tree root has no size"));
         this.free = rootData.free;
+        this.size = rootData.size.orElseThrow(() -> new IllegalStateException("Directory tree root has no count"));
         this.blocker = rootData.blocker;
         raw.put(ROOT, root);
         nodes.put(ROOT, rootData.toNode(ROOT));
@@ -337,7 +344,7 @@ public class DirTree {
                 CryptreeNode root = dir.withTreeRoot(us.rBaseKey, secret,
                         RelativeCapability.buildSubsequentChunk(next.left, next.right, us.rBaseKey));
                 NodeData empty = new NodeData(true, Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
-                        Optional.of(1), Collections.emptyList(), Optional.of(end));
+                        Optional.of(1), Collections.emptyList(), Optional.of(0L), Optional.of(end));
                 DirTree t = new DirTree(root, us, secret, empty, base, network);
                 List<NamedRelativeCapability> sorted = children.stream()
                         .map(c -> relative(us, c))
@@ -475,6 +482,7 @@ public class DirTree {
         final Set<Integer> freed = new HashSet<>();
         int allocated = DirTree.this.allocated;
         final List<Integer> free = new ArrayList<>(DirTree.this.free);
+        long size = DirTree.this.size;
         boolean metaChanged = false;
 
         @Override
@@ -534,7 +542,12 @@ public class DirTree {
         Overlay o = new Overlay();
         T res;
         try {
-            res = op.apply(new BPlusTree<>(o, leafCapacity(), internalCapacity(), ROOT, 0));
+            BPlusTree<NamedRelativeCapability> t = new BPlusTree<>(o, leafCapacity(), internalCapacity(), ROOT, size);
+            res = op.apply(t);
+            if (t.size() != size) {
+                o.size = t.size();
+                o.metaChanged = true;
+            }
         } catch (MissingNode m) {
             return fetch(Collections.singletonList(m.id)).thenCompose(x -> run(op));
         }
@@ -563,6 +576,68 @@ public class DirTree {
                                                List<byte[]> toRemove,
                                                SafeRandom random,
                                                Hasher hasher) {
+        // a listing reads every id below allocated, free ones too
+        if (o.allocated > 2 * minNodes(o.size))
+            return compact(o).thenCompose(c -> Futures.combineAllInOrder(c.right.stream()
+                            .map(id -> location(id).thenApply(loc -> loc.left))
+                            .collect(Collectors.toList()))
+                    .thenCompose(removed -> {
+                        for (byte[] key : removed)
+                            DirTreeMerge.record(us.writer, key, us, random);
+                        List<byte[]> allRemoved = new ArrayList<>(toRemove);
+                        allRemoved.addAll(removed);
+                        return write(c.left, base, committer, us, signer, others, allRemoved, random, hasher);
+                    }));
+        return write(o, base, committer, us, signer, others, toRemove, random, hasher);
+    }
+
+    /** The fewest nodes that can hold size children. */
+    private static int minNodes(long size) {
+        long level = Math.max(1, (size + leafCapacity() - 1) / leafCapacity());
+        long total = level;
+        while (level > 1) {
+            level = (level + internalCapacity() - 1) / internalCapacity();
+            total += level;
+        }
+        return (int) Math.min(Integer.MAX_VALUE, total);
+    }
+
+    /** The tree after o, rebuilt from its children in order, which fills each node as a split does, with the ids of
+     *  the nodes it no longer uses that are stored. */
+    private CompletableFuture<Pair<Overlay, List<Integer>>> compact(Overlay o) {
+        // free ids are stored too, as empty leaves, and the rebuilt tree may reuse them
+        List<Integer> stored = IntStream.range(0, allocated).boxed().collect(Collectors.toList());
+        return fetch(stored).thenApply(x -> {
+            List<NamedRelativeCapability> all = new ArrayList<>();
+            Iterator<BPlusTree.Entry<NamedRelativeCapability>> it =
+                    new BPlusTree<NamedRelativeCapability>(o, leafCapacity(), internalCapacity(), ROOT, o.size).iterator();
+            while (it.hasNext())
+                all.add(it.next().value);
+            Overlay rebuilt = new Overlay();
+            rebuilt.allocated = 1;
+            rebuilt.free.clear();
+            rebuilt.write(ROOT, new BPlusTree.LeafNode(leafCapacity()));
+            BPlusTree<NamedRelativeCapability> t = new BPlusTree<>(rebuilt, leafCapacity(), internalCapacity(), ROOT, 0);
+            for (NamedRelativeCapability c : all)
+                t.put(c.name.name, c);
+            rebuilt.size = all.size();
+            rebuilt.metaChanged = true;
+            List<Integer> unused = IntStream.range(rebuilt.allocated, allocated)
+                    .boxed()
+                    .collect(Collectors.toList());
+            return new Pair<>(rebuilt, unused);
+        });
+    }
+
+    private CompletableFuture<Snapshot> write(Overlay o,
+                                              Snapshot base,
+                                              Committer committer,
+                                              WritableAbsoluteCapability us,
+                                              SigningPrivateKeyAndPublicHash signer,
+                                              List<Pair<byte[], CryptreeNode.DirAndChildren>> others,
+                                              List<byte[]> toRemove,
+                                              SafeRandom random,
+                                              Hasher hasher) {
         if (o.metaChanged) {
             o.read(ROOT);
             o.dirty.add(ROOT);
@@ -595,7 +670,8 @@ public class DirTree {
         List<Integer> free = id == ROOT ? o.free : Collections.emptyList();
         NodeData data = o.freed.contains(id) ?
                 NodeData.emptyLeaf(allocated) :
-                NodeData.fromNode(o.working.get(id), allocated, free, id == ROOT ? blocker : Optional.empty());
+                NodeData.fromNode(o.working.get(id), allocated, free, id == ROOT ? Optional.of(o.size) : Optional.empty(),
+                        id == ROOT ? blocker : Optional.empty());
         CryptreeNode.ChildrenLinks links = new CryptreeNode.ChildrenLinks(data);
         CryptreeNode existing = raw.get(id);
         if (existing != null)
@@ -831,7 +907,8 @@ public class DirTree {
         return secret;
     }
 
-    int allocated() {
+    /** The number of node ids in use or free: a listing reads this many nodes. */
+    public int allocated() {
         return allocated;
     }
 

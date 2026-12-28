@@ -505,4 +505,60 @@ public class DirTreeTests {
         expected.remove("k1");
         check(signIn(user.username), "g", expected, new Random(9));
     }
+
+    private static int allocated(UserContext user, String dirName) {
+        FileWrapper dir = dir(user, dirName);
+        return DirTree.load(dir.getPointer().fileAccess, dir.getPointer().capability, dir.version, network).join().allocated();
+    }
+
+    /** Below half full, a tree is rebuilt, so a listing reads few nodes again. */
+    @Test
+    public void sparseTreeIsCompacted() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("s", network, false, user.mirrorBatId(), crypto).join();
+        List<String> names = IntStream.range(0, 200).mapToObj(i -> String.format("f%03d", i)).collect(Collectors.toList());
+        upload(user, "s", names);
+        int peak = allocated(user, "s");
+        Random r = new Random(10);
+        Set<String> expected = new TreeSet<>(names);
+        Path path = PathUtil.get(user.username, "s");
+        // every other one, so no node empties and only a rebuild gives nodes back
+        for (int i = 0; i < 200; i += 2) {
+            String name = names.get(i);
+            user.getByPath(path.resolve(name)).join().get().remove(dir(user, "s"), path.resolve(name), user).join();
+            expected.remove(name);
+        }
+        int after = allocated(user, "s");
+        Assert.assertTrue(peak + " nodes before, " + after + " after", after < peak * 3 / 4);
+        check(signIn(user.username), "s", expected, r);
+
+        for (String name : new ArrayList<>(expected)) {
+            user.getByPath(path.resolve(name)).join().get().remove(dir(user, "s"), path.resolve(name), user).join();
+            expected.remove(name);
+        }
+        Assert.assertTrue(allocated(user, "s") <= 2);
+        check(signIn(user.username), "s", expected, r);
+        upload(user, "s", names.subList(0, 30));
+        check(signIn(user.username), "s", new TreeSet<>(names.subList(0, 30)), r);
+    }
+
+    /** A rebuild rewrites every node, but changes only the name deleted, so an edit made elsewhere still merges. */
+    @Test
+    public void compactionMerges() {
+        List<String> initial = IntStream.range(0, 40).mapToObj(i -> String.format("f%02d", i)).collect(Collectors.toList());
+        Pair<UserContext, FileWrapper> a = staleDevice(initial, 4);
+        int before = allocated(a.left, "d");
+        UserContext b = signIn(a.left.username);
+        Set<String> expected = new TreeSet<>(initial);
+        for (int i = 0; i < 40; i += 2) {
+            delete(b, "d", initial.get(i));
+            expected.remove(initial.get(i));
+        }
+        Assert.assertTrue(allocated(b, "d") < before);
+        uploadVia(a.right, a.left, "g");
+        expected.add("g");
+        check(signIn(a.left.username), "d", expected, new Random(12));
+    }
 }
