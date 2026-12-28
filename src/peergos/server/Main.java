@@ -1119,7 +1119,9 @@ public class Main extends Builder {
             GarbageCollector gc = null;
             if (gcAvailable) {
                 boolean listRawBlocks = useS3 && a.getBoolean(VERSIONED_S3.name);
-                gc = new GarbageCollector(localStorageForLinks, rawPointers, usageStore, core, a.fromPeergosDir("", ""), (cd, rd, c, u) -> Futures.of(true), username -> Futures.of(true), listRawBlocks);
+                PublicKeyHash pkiOwner = PublicKeyHash.fromString(a.getArg("peergos.identity.hash"));
+                gc = new GarbageCollector(localStorageForLinks, rawPointers, usageStore, core, a.fromPeergosDir("", ""), (cd, rd, c, u) -> Futures.of(true), username -> Futures.of(true), listRawBlocks,
+                        owner -> owner.equals(pkiOwner) ? RoutingService.keptPkiRoots(a) : List.of());
                 if (a.getBoolean("enable-gc", false) && partitionStatus.isDone()) {
                     Function<Stream<Map.Entry<PublicKeyHash, byte[]>>, CompletableFuture<Boolean>> snapshotSaver = s -> Futures.of(true);
                     int gcInterval = 12 * 60 * 60 * 1000;

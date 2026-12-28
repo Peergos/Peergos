@@ -40,6 +40,7 @@ public class GarbageCollector {
     private final Path reachabilityDbDir;
     private final DeletionConfirmer deleteConfirm;
     private final Function<String, CompletableFuture<Boolean>> deleteUserConfirm;
+    private final Function<PublicKeyHash, List<Cid>> keptRoots;
 
     public interface DeletionConfirmer {
         public CompletableFuture<Boolean> confirmDeleteBlocks(long cborCount, long rawCount, long total, String username);
@@ -53,6 +54,21 @@ public class GarbageCollector {
                             DeletionConfirmer deleteConfirm,
                             Function<String, CompletableFuture<Boolean>> deleteUserConfirm,
                             boolean listRawFromBlockstore) {
+        this(storage, pointers, usage, core, reachabilityDbDir, deleteConfirm, deleteUserConfirm, listRawFromBlockstore, owner -> List.of());
+    }
+
+    /** @param keptRoots roots of an owner's to keep that no pointer names, as the PKI's at the pins a routing log
+     *                   diffs the next one against */
+    public GarbageCollector(DeletableContentAddressedStorage storage,
+                            JdbcIpnsAndSocial pointers,
+                            UsageStore usage,
+                            CoreNode core,
+                            Path reachabilityDbDir,
+                            DeletionConfirmer deleteConfirm,
+                            Function<String, CompletableFuture<Boolean>> deleteUserConfirm,
+                            boolean listRawFromBlockstore,
+                            Function<PublicKeyHash, List<Cid>> keptRoots) {
+        this.keptRoots = keptRoots;
         this.storage = storage;
         this.pointers = pointers;
         this.usage = usage;
@@ -67,7 +83,7 @@ public class GarbageCollector {
     public void collect(Function<Stream<Map.Entry<PublicKeyHash, byte[]>>, CompletableFuture<Boolean>> snapshotSaver) {
         collecting.lock();
         try {
-            collect(storage, pointers, usage, core, reachabilityDbDir, snapshotSaver, metadata, deleteConfirm, deleteUserConfirm, listRawFromBlockstore);
+            collect(storage, pointers, usage, core, reachabilityDbDir, snapshotSaver, metadata, deleteConfirm, deleteUserConfirm, listRawFromBlockstore, keptRoots);
         } finally {
             collecting.unlock();
         }
@@ -80,7 +96,7 @@ public class GarbageCollector {
     public boolean collectOrAwait(Function<Stream<Map.Entry<PublicKeyHash, byte[]>>, CompletableFuture<Boolean>> snapshotSaver) {
         if (collecting.tryLock()) {
             try {
-                collect(storage, pointers, usage, core, reachabilityDbDir, snapshotSaver, metadata, deleteConfirm, deleteUserConfirm, listRawFromBlockstore);
+                collect(storage, pointers, usage, core, reachabilityDbDir, snapshotSaver, metadata, deleteConfirm, deleteUserConfirm, listRawFromBlockstore, keptRoots);
                 return true;
             } finally {
                 collecting.unlock();
@@ -447,6 +463,21 @@ public class GarbageCollector {
                                DeletionConfirmer deleteConfirm,
                                Function<String, CompletableFuture<Boolean>> deleteUserConfirm,
                                boolean listFromBlockstore) {
+        collect(storage, pointers, usage, core, reachabilityDbDir, snapshotSaver, metadata, deleteConfirm, deleteUserConfirm,
+                listFromBlockstore, owner -> List.of());
+    }
+
+    public static void collect(DeletableContentAddressedStorage storage,
+                               JdbcIpnsAndSocial pointers,
+                               UsageStore usage,
+                               CoreNode core,
+                               Path reachabilityDbDir,
+                               Function<Stream<Map.Entry<PublicKeyHash, byte[]>>, CompletableFuture<Boolean>> snapshotSaver,
+                               BlockMetadataStore metadata,
+                               DeletionConfirmer deleteConfirm,
+                               Function<String, CompletableFuture<Boolean>> deleteUserConfirm,
+                               boolean listFromBlockstore,
+                               Function<PublicKeyHash, List<Cid>> keptRoots) {
         long ts0 = System.currentTimeMillis();
         LOG.info("Starting blockstore garbage collection on node " + storage.id().join() + "...");
         List<Pair<String, PublicKeyHash>> allUsers = usage.getAllOwners()
@@ -460,7 +491,7 @@ public class GarbageCollector {
             throw new IllegalStateException("Duplicate username getting all owners!");
         for (Pair<String, PublicKeyHash> p : allUsers) {
             try {
-                collectUser(p.left, p.right, storage, pointers, usage, core, reachabilityDbDir, snapshotSaver, metadata, deleteConfirm, listFromBlockstore);
+                collectUser(p.left, p.right, storage, pointers, usage, core, reachabilityDbDir, snapshotSaver, metadata, deleteConfirm, listFromBlockstore, keptRoots);
             } catch (Exception | StackOverflowError e) {
                 // nothing of this user's is deleted after a failure, and the other users are still collected. Marking
                 // recurses, so a deep enough tree overflows the stack.
@@ -481,7 +512,8 @@ public class GarbageCollector {
                                     Function<Stream<Map.Entry<PublicKeyHash, byte[]>>, CompletableFuture<Boolean>> snapshotSaver,
                                     BlockMetadataStore metadata,
                                     DeletionConfirmer deleteConfirm,
-                                    boolean listFromBlockstore) {
+                                    boolean listFromBlockstore,
+                                    Function<PublicKeyHash, List<Cid>> keptRoots) {
 
         // TODO: do GC in O(1) RAM with a bloom filter?: mark into bloom. Then list and check bloom to delete.
         long t0 = System.nanoTime();
@@ -556,7 +588,9 @@ public class GarbageCollector {
             LOG.info("Listing " + allPointers.size() + " pointers took " + (t3 - t2) / 1_000_000_000 + "s");
 
             // Get the current roots from the usage store which shouldn't be GC'd until usage has been updated
-            List<Triple<Multihash, String, PublicKeyHash>> usageRoots = usage.getAllTargets(username);
+            List<Triple<Multihash, String, PublicKeyHash>> usageRoots = new ArrayList<>(usage.getAllTargets(username));
+            for (Cid kept : keptRoots.apply(owner))
+                usageRoots.add(new Triple<>(kept, username, owner));
 
             int markParallelism = 10;
             ForkJoinPool markPool = Threads.newFJPool(markParallelism, "GC-mark-");

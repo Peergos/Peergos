@@ -3,6 +3,7 @@ package peergos.server;
 import peergos.server.crypto.hash.ScryptJava;
 import peergos.server.corenode.*;
 import peergos.server.net.GcHandler;
+import peergos.server.routing.RoutingService;
 import peergos.server.space.*;
 import peergos.server.sql.*;
 import peergos.server.storage.*;
@@ -119,7 +120,8 @@ public class GcCLI extends Builder {
 
         boolean listRawBlocks = S3Config.useS3(a) && a.getBoolean(Main.VERSIONED_S3.name);
         GarbageCollector gc = new GarbageCollector(storage, rawPointers, usage, pki, a.fromPeergosDir("", ""),
-                (cd, rd, c, u) -> Futures.of(true), username -> Futures.of(true), listRawBlocks);
+                (cd, rd, c, u) -> Futures.of(true), username -> Futures.of(true), listRawBlocks,
+                owner -> owner.toString().equals(a.getArg("peergos.identity.hash")) ? RoutingService.keptPkiRoots(a) : java.util.List.of());
         gc.collect(s -> Futures.of(true));
     }
 

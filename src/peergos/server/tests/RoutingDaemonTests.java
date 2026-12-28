@@ -232,6 +232,8 @@ public class RoutingDaemonTests {
             JdbcRoutingStore nodeStore = store(nodeArgs), pkiStore = store(pkiArgs);
             waitFor("the peergos user is imported as legacy", () -> nodeStore.getLegacy(Subject.identity(peergosId)).isPresent(), 180_000);
             Assert.assertArrayEquals("and the server keeps the state to serve", state, RoutingService.legacyState(nodeArgs, pinned, crypto).get());
+            Assert.assertTrue("and its garbage collection keeps the pin's PKI tree", RoutingService.keptPkiRoots(nodeArgs)
+                    .contains(LegacyState.fromCbor(CborObject.fromByteArray(state)).pki));
             Assert.assertArrayEquals("it remembers the pin's root, to read only what changes by the next",
                     writerData.toBytes(), nodeStore.getMeta(LegacyImport.ROOT_META_KEY).get());
 

@@ -303,6 +303,27 @@ public class RoutingService {
         return a.getPeergosDir().resolve("legacy-states");
     }
 
+    /** The PKI roots of the pinned states this server holds, which its garbage collection must keep: the next pin
+     *  is read as a diff against the last, and without its tree every server would read the whole PKI again. */
+    public static List<Cid> keptPkiRoots(Args a) {
+        Path dir = legacyStates(a);
+        if (! Files.isDirectory(dir))
+            return List.of();
+        List<Cid> roots = new ArrayList<>();
+        try (java.util.stream.Stream<Path> files = Files.list(dir)) {
+            for (Path p : files.collect(Collectors.toList())) {
+                try {
+                    roots.add(LegacyState.fromCbor(peergos.shared.cbor.CborObject.fromByteArray(Files.readAllBytes(p))).pki);
+                } catch (Exception e) {
+                    LOG.warning("Unreadable legacy state " + p + ": " + e.getMessage());
+                }
+            }
+        } catch (IOException e) {
+            LOG.warning("Couldn't list the legacy states: " + e.getMessage());
+        }
+        return roots;
+    }
+
     /** A pinned state this server holds, to import or to serve to others. */
     public static Optional<byte[]> legacyState(Args a, Cid pin, Crypto crypto) {
         try {

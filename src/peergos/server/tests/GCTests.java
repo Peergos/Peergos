@@ -153,6 +153,58 @@ public class GCTests {
         Assert.assertTrue(versions4.contains(rootV2));
     }
 
+    /** A kept root, as the PKI's at the last pin, stays with everything under it though no pointer names it. */
+    @Test
+    public void keptRootsAreNotCollected() throws Exception {
+        Path dir = Files.createTempDirectory("peergos-gc-test");
+        SqliteCommands cmds = new SqliteCommands();
+        RequestCountingBlockMetadataStore metadb = new RequestCountingBlockMetadataStore(new JdbcBlockMetadataStore(getDb(), cmds));
+        VersionedWriteOnlyStorage storage = new VersionedWriteOnlyStorage(metadb);
+        JdbcIpnsAndSocial pointers = new JdbcIpnsAndSocial(getDb(), cmds);
+        JdbcUsageStore usage = new JdbcUsageStore(getDb(), cmds);
+
+        SigningKeyPair signer = SigningKeyPair.random(crypto.random, crypto.signer);
+        PublicKeyHash writer = ContentAddressedStorage.hashKey(signer.publicSigningKey);
+        Random r = new Random(7);
+        Cid leaf = randomRaw(r);
+        byte[] raw = new CborObject.CborList(Stream.of(leaf).map(CborObject.CborMerkleLink::new).toList()).serialize();
+        Cid root = new Cid(1, Cid.Codec.DagCbor, Multihash.Type.sha2_256, Hash.sha256(raw));
+        storage.add(writer, leaf);
+        metadb.put(writer, root, storage.add(writer, root).version, raw);
+        byte[] cas1 = signer.signMessage(new PointerUpdate(MaybeMultihash.empty(), MaybeMultihash.of(root), Optional.of(1L)).serialize(), SigningDomain.POINTER).join();
+        pointers.setPointer(writer, Optional.empty(), cas1).join();
+        String username = "kept";
+        usage.addUserIfAbsent(username);
+        usage.addWriter(username, writer);
+        usage.updateWriterUsageAtomically(writer, MaybeMultihash.empty(), MaybeMultihash.of(root),
+                Collections.emptySet(), Collections.emptySet(), 1024*1024, 0, false);
+        usage.confirmUsage(username, writer, 10*1024*1024, false);
+
+        Cid leaf2 = randomRaw(r);
+        byte[] raw2 = new CborObject.CborList(Stream.of(leaf2).map(CborObject.CborMerkleLink::new).toList()).serialize();
+        Cid root2 = new Cid(1, Cid.Codec.DagCbor, Multihash.Type.sha2_256, Hash.sha256(raw2));
+        storage.add(writer, leaf2);
+        metadb.put(writer, root2, storage.add(writer, root2).version, raw2);
+        byte[] cas2 = signer.signMessage(new PointerUpdate(MaybeMultihash.of(root), MaybeMultihash.of(root2), Optional.of(1L)).serialize(), SigningDomain.POINTER).join();
+        Assert.assertTrue(pointers.setPointer(writer, Optional.of(cas1), cas2).join());
+        usage.updateWriterUsageAtomically(writer, MaybeMultihash.of(root), MaybeMultihash.of(root2),
+                Collections.emptySet(), Collections.emptySet(), 1024*1024, 0, false);
+        usage.confirmUsage(username, writer, 10*1024*1024, false);
+
+        new GarbageCollector(storage, pointers, usage, new RamPki(), dir, (x, y, z, u) -> Futures.of(true), u -> Futures.of(true), true,
+                owner -> List.of(root)).collect(s -> Futures.of(true));
+        List<BlockVersion> held4 = new ArrayList<>();
+        storage.getAllBlockHashVersions(writer, held4::addAll);
+        Assert.assertEquals("the kept tree stays", 4, held4.size());
+
+        Files.deleteIfExists(dir.resolve("pointer-snapshots").resolve(username + ".cbor"));
+        new GarbageCollector(storage, pointers, usage, new RamPki(), dir, (x, y, z, u) -> Futures.of(true), u -> Futures.of(true), true)
+                .collect(s -> Futures.of(true));
+        List<BlockVersion> held2 = new ArrayList<>();
+        storage.getAllBlockHashVersions(writer, held2::addAll);
+        Assert.assertEquals("without it the old tree goes", 2, held2.size());
+    }
+
     @Test
     public void fullGC() throws Exception {
         Path dir = Files.createTempDirectory("peergos-gc-test");
