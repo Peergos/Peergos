@@ -25,15 +25,27 @@ public interface RoutingLookup {
         return true;
     }
 
-    static RoutingLookup full(RoutingReplica replica) {
-        return full(replica, () -> true);
+    /** Whether this server's store is behind what it held, as after a loss or a restore from an older backup: then
+     *  even an identity it hosts may have rotated since what it holds, until it has synced again.
+     */
+    default boolean restoring() {
+        return false;
     }
 
-    static RoutingLookup full(RoutingReplica replica, BooleanSupplier synced) {
+    static RoutingLookup full(RoutingReplica replica) {
+        return full(replica, () -> true, () -> false);
+    }
+
+    static RoutingLookup full(RoutingReplica replica, BooleanSupplier synced, BooleanSupplier restoring) {
         return new RoutingLookup() {
             @Override
             public boolean isSynced() {
                 return synced.getAsBoolean();
+            }
+
+            @Override
+            public boolean restoring() {
+                return restoring.getAsBoolean();
             }
 
             @Override

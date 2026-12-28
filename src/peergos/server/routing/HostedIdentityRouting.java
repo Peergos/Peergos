@@ -92,6 +92,8 @@ public class HostedIdentityRouting implements IdentityRouting {
 
             @Override
             public CompletableFuture<List<PublicSigningKey>> chain(PublicKeyHash identity) {
+                if (lookup.restoring())
+                    return Futures.errored(new IllegalStateException(RoutingNode.NOT_SYNCED));
                 Optional<IdentityLog> log = lookup.identity(identity);
                 if (log.isEmpty() && ! lookup.isSynced() && ! hostedHere(identity))
                     return Futures.errored(new IllegalStateException(RoutingNode.NOT_SYNCED));
@@ -451,6 +453,8 @@ public class HostedIdentityRouting implements IdentityRouting {
         if (routing.isEmpty())
             return Futures.of(Collections.emptyList());
         try {
+            if (lookup.restoring())
+                return Futures.errored(new IllegalStateException(RoutingNode.NOT_SYNCED));
             if (lookup.identity(identity).isEmpty()) {
                 if (! lookup.isSynced() && ! hostedHere(identity))
                     return Futures.errored(new IllegalStateException(RoutingNode.NOT_SYNCED));

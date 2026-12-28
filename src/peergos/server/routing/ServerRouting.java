@@ -46,11 +46,26 @@ public class ServerRouting {
                                       int threads,
                                       Consumer<RoutingReplica> legacyImport,
                                       Consumer<Subject> onProven) {
+        return start(store, serverKey, committedNext, crypto, identityWork, serverWork, threads, legacyImport, onProven, true);
+    }
+
+    /** @param withInception false while restoring a lost store, as peers may hold our inception already */
+    public static ServerRouting start(JdbcRoutingStore store,
+                                      SigningKeyPair serverKey,
+                                      Optional<PublicSigningKey> committedNext,
+                                      Crypto crypto,
+                                      CuckooCycle identityWork,
+                                      CuckooCycle serverWork,
+                                      int threads,
+                                      Consumer<RoutingReplica> legacyImport,
+                                      Consumer<Subject> onProven,
+                                      boolean withInception) {
         RoutingReplica replica = new RoutingReplica(store, new RecordValidator(crypto.hasher, identityWork, serverWork), identityWork, serverWork);
         legacyImport.accept(replica);
         Multihash peerId = ServerKeys.peerId(serverKey.publicSigningKey);
         AdmissionWorker admissions = new AdmissionWorker(replica, peerId, serverKey, identityWork, serverWork, threads, onProven);
-        ensureInception(replica, serverKey, committedNext, crypto);
+        if (withInception)
+            ensureInception(replica, serverKey, committedNext, crypto);
         admissions.start();
         return new ServerRouting(replica, admissions, peerId, serverKey);
     }

@@ -17,6 +17,7 @@ import peergos.shared.routing.*;
 import peergos.shared.user.*;
 
 import java.io.*;
+import java.nio.ByteBuffer;
 import java.nio.file.*;
 import java.sql.Connection;
 import java.util.*;
@@ -111,14 +112,36 @@ public class RoutingService {
         return Files.exists(a.getPeergosDir().resolve(RAN_MARKER));
     }
 
-    private static void markRun(Args a) {
+    /** How many times this server's own logs, and those of identities it hosts, have changed: kept beside the
+     *  store as well as in it, so a store that was lost or restored from an older backup is noticed.
+     */
+    private static final String CHANGES_META = "hosted-changes";
+
+    private static long markedChanges(Args a) {
         try {
-            Path marker = a.getPeergosDir().resolve(RAN_MARKER);
-            if (! Files.exists(marker))
-                Files.write(marker, new byte[0]);
+            String s = Files.readString(a.getPeergosDir().resolve(RAN_MARKER)).trim();
+            return s.isEmpty() ? 0 : Long.parseLong(s);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    private static long storedChanges(JdbcRoutingStore store) {
+        return store.getMeta(CHANGES_META).map(b -> ByteBuffer.wrap(b).getLong()).orElse(0L);
+    }
+
+    private static synchronized void markChanges(Args a, JdbcRoutingStore store, long changes) {
+        store.setMeta(CHANGES_META, ByteBuffer.allocate(8).putLong(changes).array());
+        try {
+            Files.writeString(a.getPeergosDir().resolve(RAN_MARKER), Long.toString(changes));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static void markRun(Args a, JdbcRoutingStore store) {
+        if (! hasRun(a))
+            markChanges(a, store, storedChanges(store));
     }
 
     public static Optional<RoutingService> start(Args a,
@@ -155,10 +178,21 @@ public class RoutingService {
         List<Multihash> legacySources = new ArrayList<>(List.of(Builder.getPkiServerId(a).bareMultihash()));
         legacySources.addAll(peerIds(a, ARG_ROUTING_PEERS));
         AtomicBoolean legacyDone = new AtomicBoolean(true);
-        ServerRouting server = ServerRouting.start(store, ServerSigningKeys.fromLibp2p(priv, crypto.signer),
-                ServerRouting.committedNext(ids, current, crypto), crypto,
+        SigningKeyPair serverKey = ServerSigningKeys.fromLibp2p(priv, crypto.signer);
+        Subject selfSubject = Subject.server(ServerKeys.peerId(serverKey.publicSigningKey));
+        Subject ownSubject = store.resolveAlias(selfSubject).orElse(selfSubject);
+        AtomicBoolean restoring = new AtomicBoolean(! light && hasRun(a)
+                && (storedChanges(store) < markedChanges(a) || store.get(ownSubject).isEmpty()));
+        if (restoring.get())
+            LOG.severe("The routing log's store (" + a.getArg(ARG_ROUTING_SQL_FILE.name, ARG_ROUTING_SQL_FILE.defaultValue.get()) +
+                    ") is missing or older than what this server held. Restore it from a backup if you can: it holds the " +
+                    "recovery data of the accounts hosted here, and may hold this server's next key. Until it has synced " +
+                    "from peers again, this server answers no key lookups.");
+        Optional<peergos.shared.crypto.asymmetric.PublicSigningKey> committedNext = ServerRouting.committedNext(ids, current, crypto);
+        ServerRouting server = ServerRouting.start(store, serverKey, committedNext, crypto,
                 testWork.orElse(CuckooCycle.IDENTITY), testWork.orElse(CuckooCycle.SERVER), threads,
-                replica -> legacyDone.set(importLegacy(a, replica, storage, crypto, legacySources, p2p)), s -> {});
+                replica -> legacyDone.set(importLegacy(a, replica, storage, crypto, legacySources, p2p)), s -> {},
+                ! restoring.get());
         if (mode == ServerAddresses.Mode.Compact)
             server.replica.compact(server.peerId);
         List<String> announced = a.getOptionalArg("ipfs-announce-addresses")
@@ -204,8 +238,17 @@ public class RoutingService {
         } else {
             peers.forEach(node::addSyncPeer);
             node.setConfigured(peers.stream().map(RoutingPeer::id).collect(Collectors.toList()));
-            lookup = RoutingLookup.full(server.replica, node::isSynced);
+            lookup = RoutingLookup.full(server.replica, node::isSynced, restoring::get);
         }
+        AtomicLong changes = new AtomicLong(Math.max(storedChanges(store), hasRun(a) ? markedChanges(a) : 0));
+        server.replica.onChange((s, log) -> {
+            if (restoring.get())
+                return;
+            boolean ours = s.equals(ownSubject) || (log instanceof IdentityLog
+                    && ((IdentityLog) log).providers().stream().anyMatch(p -> p.bareMultihash().equals(server.peerId.bareMultihash())));
+            if (ours)
+                markChanges(a, store, changes.incrementAndGet());
+        });
         // Each on its own thread: a sync round waits on peers, and must not hold up the rate limits' clock or this
         // server's own address updates.
         ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(daemon("Routing sync"));
@@ -221,6 +264,13 @@ public class RoutingService {
                     0, SYNC_MILLIS, TimeUnit.MILLISECONDS);
         } else
             timer.scheduleWithFixedDelay(() -> run(() -> {
+                if (restoring.get() && node.isSynced()) {
+                    // a peer would have given us our inception; with none, as on a network of one, it is made anew
+                    ServerRouting.ensureInception(server.replica, serverKey, committedNext, crypto);
+                    markChanges(a, store, changes.get());
+                    restoring.set(false);
+                    LOG.info("The routing log's store has synced again");
+                }
                 for (int i = 0; i < CATCH_UP_ROUNDS || node.isBootstrapping(); i++)
                     if (node.syncRound() == 0 && node.isSynced())
                         return;
@@ -236,7 +286,7 @@ public class RoutingService {
         LOG.info("Routing log started for " + server.peerId + (light ?
                 " as a light server asking " + peers.size() + " full nodes" :
                 " with " + node.syncPeers().size() + " sync peers"));
-        markRun(a);
+        markRun(a, store);
         return Optional.of(new RoutingService(server, node, lookup, syncPeers, List.of(timer, ticker, addressTimer, peerTimer)));
     }
 
