@@ -36,6 +36,9 @@ public class RoutingReplica {
     /** Records whose signatures checked out but that were ignored, so one sent again costs a hash, not a check. */
     private final Map<ByteArrayWrapper, Long> ignored = Collections.synchronizedMap(new LRUCache<>(100_000));
     private static final long IGNORED_MILLIS = 3600_000L;
+    /** Records whose signatures checked out but that were over a rate limit: one sent again is gated again, but
+     *  costs a hash rather than a check. The key covers the signature, so a match is the same bytes. */
+    private final Set<ByteArrayWrapper> limited = Collections.synchronizedSet(Collections.newSetFromMap(new LRUCache<>(100_000)));
     private final Map<Subject, Subject> aliases = Collections.synchronizedMap(new LRUCache<>(10_000));
     private final Object[] locks = new Object[LOCKS];
 
@@ -197,7 +200,7 @@ public class RoutingReplica {
             return Outcome.Ignored;
         Verified<? extends SignedRecord> v;
         try {
-            v = validator.verify(record).join();
+            v = limited.contains(key) ? validator.stored(record).join() : validator.verify(record).join();
         } catch (RuntimeException e) {
             return Outcome.Rejected;
         }
@@ -210,6 +213,10 @@ public class RoutingReplica {
         }
         if (res == Outcome.Ignored)
             ignored.put(key, now + IGNORED_MILLIS);
+        if (res == Outcome.Limited)
+            limited.add(key);
+        else
+            limited.remove(key);
         return res;
     }
 

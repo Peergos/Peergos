@@ -259,6 +259,38 @@ public class ReplicationTests {
         Assert.assertTrue("checked once at most, not on every offer: " + verifies.get(), verifies.get() <= 1);
     }
 
+    /** A record over a rate limit is gated again each time it is sent, but its signature is checked once. */
+    @Test
+    public void aRecordOverARateLimitIsCheckedOnceAndTakenWhenTheLimitAllows() {
+        AtomicInteger verifies = new AtomicInteger();
+        RecordValidator counting = new RecordValidator(crypto.hasher, TEST_WORK, TEST_WORK) {
+            @Override
+            public <R extends SignedRecord> CompletableFuture<Verified<R>> verify(R record) {
+                verifies.incrementAndGet();
+                return super.verify(record);
+            }
+        };
+        RoutingReplica replica = new RoutingReplica(new JdbcRoutingStore(Builder.buildEphemeralSqlite(), new SqliteCommands()),
+                counting, TEST_WORK, TEST_WORK);
+        Server x = new Server();
+        replica.add(x.subject, x.inception);
+        SigningKeyPair id = identityKey();
+        IdentityInception inc = x.admit(id);
+        Subject s = Subject.identity(inc.identityHash());
+        replica.add(s, inc);
+        IdentityMove move = IdentityMove.build(id, List.of(x.peerId), 1).join();
+        AtomicBoolean open = new AtomicBoolean(false);
+        RoutingReplica.Gate gate = (subject, record, isNew) -> open.get();
+
+        verifies.set(0);
+        for (int i = 0; i < 20; i++)
+            Assert.assertEquals(Outcome.Limited, replica.add(s, move, gate));
+        Assert.assertEquals("checked once, not on every offer", 1, verifies.get());
+        open.set(true);
+        Assert.assertEquals(Outcome.Added, replica.add(s, move, gate));
+        Assert.assertEquals(1, verifies.get());
+    }
+
     /** A node a release behind on pins sees a newly pinned identity's inception, which carries no work, as lacking it.
      *  That mustn't cost its sender: else after a few the node takes nothing more from an upgraded peer. */
     @Test
