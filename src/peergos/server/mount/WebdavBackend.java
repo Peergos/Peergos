@@ -1,6 +1,7 @@
 package peergos.server.mount;
 
 import org.eclipse.jetty.server.Server;
+import peergos.server.webdav.LocalTls;
 import peergos.server.webdav.MountConfig;
 import peergos.server.webdav.WebdavFileSystem;
 import peergos.server.webdav.WebdavMount;
@@ -13,8 +14,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyStore;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -50,8 +53,11 @@ public class WebdavBackend implements MountBackend {
         // three; only the drive is gated on mountDrive. Thumbnail-cache seeding is for the drive
         // (and a no-op unless running under flatpak).
         WebdavFileSystem fs = new WebdavFileSystem(context, config, wantsDrive);
+        Optional<KeyStore> tls = wantsDav ?
+                Optional.of(LocalTls.loadOrCreate(peergosDir.resolve(LocalTls.FILENAME))) :
+                Optional.empty();
         Server server = WebdavServer.startNonBlocking(config.webdavPort, config.webdavUsername,
-                config.webdavPassword, fs, config.authType, config.syncCalendar, config.syncContacts);
+                config.webdavPassword, fs, config.authType, config.syncCalendar, config.syncContacts, tls);
         Server prevServer = activeServer.getAndSet(server);
         if (prevServer != null) try { prevServer.stop(); } catch (Exception ignored) {}
 
@@ -102,6 +108,11 @@ public class WebdavBackend implements MountBackend {
     public java.util.Optional<String> activeMountPoint() {
         WebdavMount mount = activeMount.get();
         return mount == null ? java.util.Optional.empty() : java.util.Optional.of(mount.getMountPoint());
+    }
+
+    /** macOS Contacts only speaks CardDAV over TLS, which the bridge serves on its one port */
+    public static String davScheme() {
+        return isMac() ? "https" : "http";
     }
 
     private static boolean isMac() {

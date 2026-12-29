@@ -505,7 +505,7 @@ public class MountConfigHandler implements HttpHandler {
                     // is already loopback only. The password is a token generated for the bridge,
                     // not the user's Peergos password.
                     json.put("webdavPassword", reported.webdavPassword);
-                    json.put("davUrl", "http://localhost:" + reported.webdavPort + "/dav/");
+                    json.put("davUrl", WebdavBackend.davScheme() + "://localhost:" + reported.webdavPort + "/dav/");
                 }
                 json.put("authType", reported.authType);
                 json.put("mountPoint", mountPoint);
