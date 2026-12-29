@@ -169,7 +169,7 @@ public class Chat implements Cborable {
                     return OwnerProof.build(userIdentity, newIdentity.chatIdentity.publicKeyHash).thenCompose(chatId -> {
                         Member newHost = new Member(username, newMember, identity, indexIntoParent, 0);
                         updated.put(newMember, newHost);
-                        ChatUpdate afterInvite = new ChatUpdate(withMembers(updated).addToRecent(msg), Arrays.asList(signed), Collections.emptyList(), Collections.emptySet());
+                        ChatUpdate afterInvite = new ChatUpdate(withMembers(updated).addToRecent(msg), Arrays.asList(signed), Collections.emptyList(), Collections.emptySet(), Optional.of(newIdentity));
                         Join joinMsg = new Join(host.username, host.identity, chatId, newIdentity.chatIdPublic);
                         return crypto.hasher.bareHash(signed.msg.serialize())
                                 .thenApply(MessageRef::new)

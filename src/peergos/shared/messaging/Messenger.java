@@ -107,7 +107,9 @@ public class Messenger {
         Path chatSharedDir = getChatSharedDir(chat.chatUuid);
         return chat.invite(usernames, identities)
                 .thenCompose(res -> context.shareReadAccessWith(chatSharedDir, new HashSet<>(usernames))
-                        .thenApply(x -> res));
+                        // they will share their copy with us now, and nobody else may have it
+                        .thenCompose(x -> Collections.disjoint(res.deletedMemberNames(), usernames) ? Futures.of(res) :
+                                updatePrivateState(res.privateChatState.withoutDeleted(usernames), res)));
     }
 
     /** Copy a chat to our space to join it.
@@ -169,15 +171,9 @@ public class Messenger {
                 .thenApply(f -> current.with(state));
     }
 
-    public boolean allOtherMembersRemoved(ChatController current) {
-        Set<String> memberNames = current.getMemberNames();
-        return memberNames.contains(context.username) && memberNames.size() == 1;
-    }
-
     @JsMethod
     public CompletableFuture<ChatController> mergeMessages(ChatController current, String mirrorUsername) {
-        if (mirrorUsername.equals(this.context.username) ||
-                (current.deletedMemberNames().contains(mirrorUsername) && ! allOtherMembersRemoved(current))) {
+        if (mirrorUsername.equals(this.context.username)) {
             return Futures.of(current);
         }
         return Futures.asyncExceptionally(
@@ -189,11 +185,11 @@ public class Messenger {
                         // member server is online, but chat mirror is not accessible
                         // This either means we have been removed, or they deleted their mirror
                         // We add them to the deleted users list to stop polling them, or remove them is we are an admin
-                        if (current.isAdmin()) {
+                        if (current.deletedMemberNames().contains(mirrorUsername))
+                            return Futures.of(current);
+                        if (current.isAdmin() && current.getMember(mirrorUsername).id.parent().equals(current.host().id)) { // others never shared their copy with us
                             return removeMember(current, mirrorUsername);
                         } else {
-                            if (current.deletedMemberNames().contains(mirrorUsername))
-                                return Futures.of(current);
                             PrivateChatState updatedPrivate = current.privateChatState.addDeleted(mirrorUsername);
                             return updatePrivateState(updatedPrivate, current);
                         }
@@ -211,6 +207,9 @@ public class Messenger {
         Set<String> pendingMembers = current.getPendingMemberNames().stream()
                 .filter(following::contains)
                 .collect(Collectors.toSet());
+        // with nobody left whose copy we could read, one of those we set aside may have invited us again
+        if (pendingMembers.containsAll(toPullFrom))
+            current.deletedMemberNames().stream().filter(following::contains).forEach(toPullFrom::add);
         return Futures.reduceAll(toPullFrom, current,
                 (c, n) -> Futures.asyncExceptionally(
                         () -> mergeMessages(c, n),

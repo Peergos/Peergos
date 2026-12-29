@@ -41,7 +41,7 @@ public class ChatUpdate {
         refs.addAll(next.mediaToCopy);
         Set<String> toRevoke = new HashSet(toRevokeAccess);
         toRevoke.addAll(next.toRevokeAccess);
-        return new ChatUpdate(next.state, msgs, refs, toRevoke, priv.flatMap(a -> next.priv.map(a::apply)));
+        return new ChatUpdate(next.state, msgs, refs, toRevoke, priv.map(a -> next.priv.map(a::apply).orElse(a)).or(() -> next.priv));
     }
 
     public ChatUpdate withState(Chat c) {

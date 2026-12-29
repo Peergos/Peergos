@@ -331,6 +331,8 @@ public class ChatController {
         // 4. append messages
         // 5. commit state file
         boolean noRemovals = u.toRevokeAccess.isEmpty();
+        // if we joined again, whoever invited us now gets our copy too, as in cloneLocallyAndJoin
+        Optional<String> inviter = u.priv.map(p -> u.state.getMember(u.state.host().id.parent())).filter(m -> ! m.removed).map(m -> m.username);
         return (noRemovals ? Futures.of(in) : store.revokeAccess(u.toRevokeAccess, in, c))
                 .thenCompose(s -> Futures.reduceAll(u.mediaToCopy, s, (v, f) -> mirrorMedia(f, this, mirrorUsername, v, c),
                         (a, b) -> a.merge(b))
@@ -340,9 +342,13 @@ public class ChatController {
                         .thenCompose(base -> (noRemovals ? Futures.of(ourStore) : getChatMessageStore(base, context))
                                 .thenCompose(newStore -> newStore.addMessages(base.version, c, current.host().messagesMergedUpto, u.newMessages))
                                 .thenCompose(s4 -> overwriteState(base, u.state, s4, c)))
+                        .thenCompose(s5 -> inviter.isEmpty() ? Futures.of(s5) : context.getByPath("/" + context.username + "/shared/" + inviter.get(), s5)
+                                .thenCompose(dir -> dir.isEmpty() ? Futures.of(s5) : // they don't follow us
+                                        context.shareReadAccessWith(Messenger.getChatPath(context.username, chatUuid).resolve("shared"), Collections.singleton(inviter.get()), s5, c)))
                         .thenCompose(s5 -> root.getUpdated(s5, context.network)
                                 .thenCompose(newRoot -> getChatMessageStore(newRoot, context)
-                                        .thenApply(newStore -> new Pair<>(s5, withState(u.state).withRoot(newRoot).withStore(newStore))))));
+                                        .thenApply(newStore -> new Pair<>(s5, withState(u.state).withRoot(newRoot).withStore(newStore)
+                                                .with(u.priv.orElse(privateChatState)))))));
     }
 
     private static CompletableFuture<Snapshot> commitPrivateState(Optional<PrivateChatState> priv,
