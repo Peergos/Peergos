@@ -128,8 +128,11 @@ public class JdbcTransactionStore implements TransactionStore {
             long now = System.currentTimeMillis();
             if (! anyMarked(hashes, now - DELETION_MARK_STALE_MILLIS))
                 return;
-            if (now - start > MAX_DELETION_WAIT_MILLIS)
-                throw new IllegalStateException("Timed out waiting for garbage collection of a block being written");
+            if (now - start > MAX_DELETION_WAIT_MILLIS) {
+                // a 429, which clients retry: nothing has been stored and no pointer set
+                LOG.warning("Timed out waiting for garbage collection of a block being written");
+                throw new RateLimitException();
+            }
             Threads.sleep(100);
         }
     }
