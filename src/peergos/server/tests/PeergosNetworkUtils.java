@@ -31,6 +31,7 @@ import java.nio.file.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.*;
 import java.util.stream.*;
 
 import static org.junit.Assert.assertEquals;
@@ -2045,6 +2046,61 @@ public class PeergosNetworkUtils {
         MessageEnvelope latest = pastFolder.get(pastFolder.size() - 1);
         Assert.assertTrue("merges carry on past a folder", latest.payload instanceof ApplicationMessage
                 && ((ApplicationMessage) latest.payload).body.stream().anyMatch(c -> c.inlineText().contains("past the folder")));
+    }
+
+    private static Message lastMessage(ChatController chat) {
+        List<MessageEnvelope> all = chat.getMessages(0, 100).join();
+        return all.get(all.size() - 1).payload;
+    }
+
+    /** Someone who left a chat, or was removed from it, and is invited again is heard and hears the others */
+    public static void chatInvitedBack(NetworkAccess network, Random random) {
+        String password = "notagoodone";
+        UserContext a = PeergosNetworkUtils.ensureSignedUp("a-" + generateUsername(random), password, network, crypto);
+        List<UserContext> others = getUserContextsForNode(network, random, 3, Collections.nCopies(3, password));
+        UserContext b = others.get(0), c = others.get(1), d = others.get(2);
+        friendBetweenGroups(Arrays.asList(a), others);
+        friendBetweenGroups(Arrays.asList(b), Arrays.asList(c)); // d is a stranger to b
+
+        Messenger msgA = new Messenger(a), msgB = new Messenger(b), msgC = new Messenger(c);
+        String chat = msgA.createChat().join().chatUuid;
+        Consumer<UserContext> invite = u -> msgA.invite(msgA.getChat(chat).join(), Arrays.asList(u.username), Arrays.asList(u.signer.publicKeyHash)).join();
+        Function<Messenger, ChatController> refresh = m -> m.mergeAllUpdates(m.getChat(chat).join(),
+                (m == msgA ? a : m == msgB ? b : c).getSocialState().join()).join();
+        for (UserContext u : Arrays.asList(d, b, c)) {
+            invite.accept(u);
+            new Messenger(u).cloneLocallyAndJoin(u.getByPath(Messenger.getChatPath(a.username, chat).resolve("shared")).join().get()).join();
+            refresh.apply(msgA);
+        }
+        msgA.getChat(chat).join().addAdmin(b.username).join();
+
+        for (Messenger remover : List.of(msgA, msgB)) {
+            String how = remover == msgA ? "removed" : "left";
+            remover.removeMember(remover.getChat(chat).join(), b.username).join();
+            refresh.apply(msgA);
+            refresh.apply(msgB); // finds that A's copy can't be read any more
+            invite.accept(b);
+            ChatController rejoined = refresh.apply(msgB);
+            Assert.assertFalse(how, rejoined.getMember(b.username).removed);
+
+            // with the copy they rejoined with, and with one read again
+            for (ChatController from : List.of(rejoined, msgB.getChat(chat).join())) {
+                ApplicationMessage back = ApplicationMessage.text(how + ", and back again");
+                msgB.sendMessage(from, back).join();
+                Assert.assertEquals(how, back, lastMessage(refresh.apply(msgA)));
+            }
+            ApplicationMessage welcome = ApplicationMessage.text("welcome to who " + how);
+            msgA.sendMessage(msgA.getChat(chat).join(), welcome).join();
+            Assert.assertEquals(how, welcome, lastMessage(refresh.apply(msgB)));
+            Assert.assertEquals("b, an admin who can't read c's and d's copies, throws nobody out", 4, refresh.apply(msgA).getMemberNames().size());
+        }
+
+        // c kept a copy, which only a can read, and is invited back by b
+        msgA.removeMember(msgA.getChat(chat).join(), c.username).join();
+        msgB.invite(refresh.apply(msgB), Arrays.asList(c.username), Arrays.asList(c.signer.publicKeyHash)).join();
+        for (Messenger m : Arrays.asList(msgC, msgA, msgB, msgC, msgA, msgB))
+            refresh.apply(m);
+        Assert.assertEquals("b doesn't throw c out again", 4, refresh.apply(msgB).getMemberNames().size());
     }
 
     public static void deleteEmailApp(NetworkAccess network, Random random) {

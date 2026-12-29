@@ -241,6 +241,11 @@ public class MultiUserTests {
     }
 
     @Test
+    public void chatInvitedBack() {
+        PeergosNetworkUtils.chatInvitedBack(network, random);
+    }
+
+    @Test
     public void chatReplyWithAttachment() {
         PeergosNetworkUtils.chatReplyWithAttachment(network, random);
     }

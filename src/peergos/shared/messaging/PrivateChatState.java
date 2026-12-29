@@ -27,6 +27,12 @@ public class PrivateChatState implements Cborable {
         return new PrivateChatState(chatIdentity, chatIdPublic, newDeleted);
     }
 
+    public PrivateChatState withoutDeleted(Collection<String> usernames) {
+        HashSet<String> newDeleted = new HashSet<>(deletedMembers);
+        newDeleted.removeAll(usernames);
+        return new PrivateChatState(chatIdentity, chatIdPublic, newDeleted);
+    }
+
     public PrivateChatState apply(PrivateChatState newer) {
         HashSet<String> newDeleted = new HashSet<>(deletedMembers);
         newDeleted.addAll(newer.deletedMembers);
