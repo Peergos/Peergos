@@ -42,7 +42,8 @@ public class JdbcTransactionStore implements TransactionStore {
         Connection connection = conn.get();
         try {
             connection.setAutoCommit(true);
-            connection.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            // each statement commits by itself, and concurrent gc deletions and writes conflict if serializable
+            connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
             return connection;
         } catch (SQLException e) {
             throw new RuntimeException(e);
