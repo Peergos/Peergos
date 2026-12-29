@@ -789,7 +789,7 @@ public class GarbageCollector {
         long deadline = System.currentTimeMillis() + JdbcTransactionStore.DELETION_START_DEADLINE_MILLIS;
         List<BlockVersion> deleted;
         try {
-            Set<Cid> written = storage.startDeleting(batch, toDelete.stream().map(v -> v.cid).distinct().toList());
+            Set<Cid> written = storage.startDeleting(batch, identities, toDelete.stream().map(v -> v.cid).distinct().toList());
             deleted = toDelete.stream()
                     .filter(v -> ! written.contains(v.cid))
                     .toList();

@@ -148,7 +148,7 @@ public class JdbcTransactionStore implements TransactionStore {
     }
 
     @Override
-    public Set<Cid> startDeleting(String batch, List<Cid> blocks) {
+    public Set<Cid> startDeleting(String batch, Set<PublicKeyHash> owners, List<Cid> blocks) {
         long now = System.currentTimeMillis();
         Set<Cid> pending = new HashSet<>();
         for (int start = 0; start < blocks.size(); start += MAX_INSERT_ROWS) {
@@ -170,10 +170,13 @@ public class JdbcTransactionStore implements TransactionStore {
         for (int start = 0; start < blocks.size(); start += MAX_INSERT_ROWS) {
             List<Cid> chunk = blocks.subList(start, Math.min(start + MAX_INSERT_ROWS, blocks.size()));
             try (Connection conn = getConnection();
-                 PreparedStatement select = conn.prepareStatement("SELECT DISTINCT hash FROM transactions WHERE hash IN ("
-                         + placeholders(chunk.size()) + ");")) {
-                for (int i = 0; i < chunk.size(); i++)
-                    select.setString(i + 1, chunk.get(i).toString());
+                 PreparedStatement select = conn.prepareStatement("SELECT DISTINCT hash FROM transactions WHERE owner IN ("
+                         + placeholders(owners.size()) + ") AND hash IN (" + placeholders(chunk.size()) + ");")) {
+                int param = 1;
+                for (PublicKeyHash owner : owners)
+                    select.setString(param++, owner.toString());
+                for (Cid c : chunk)
+                    select.setString(param++, c.toString());
                 ResultSet rs = select.executeQuery();
                 while (rs.next())
                     pending.add(Cid.decode(rs.getString(1)));

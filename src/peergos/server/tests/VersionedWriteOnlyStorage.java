@@ -100,7 +100,7 @@ public class VersionedWriteOnlyStorage implements DeletableContentAddressedStora
     }
 
     @Override
-    public Set<Cid> startDeleting(String batch, List<Cid> blocks) {
+    public Set<Cid> startDeleting(String batch, Set<PublicKeyHash> owners, List<Cid> blocks) {
         return Set.of();
     }
 

@@ -53,7 +53,7 @@ public interface DeletableContentAddressedStorage extends ContentAddressedStorag
     void clearOldTransactions(PublicKeyHash owner, long cutoffMillis);
 
     /** @see TransactionStore#startDeleting */
-    Set<Cid> startDeleting(String batch, List<Cid> blocks);
+    Set<Cid> startDeleting(String batch, Set<PublicKeyHash> owners, List<Cid> blocks);
 
     void finishDeleting(String batch);
 
@@ -524,7 +524,7 @@ public interface DeletableContentAddressedStorage extends ContentAddressedStorag
         }
 
         @Override
-        public Set<Cid> startDeleting(String batch, List<Cid> blocks) {
+        public Set<Cid> startDeleting(String batch, Set<PublicKeyHash> owners, List<Cid> blocks) {
             throw new IllegalStateException("Unimplemented!");
         }
 

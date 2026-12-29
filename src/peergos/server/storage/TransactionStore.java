@@ -22,9 +22,10 @@ public interface TransactionStore {
 
     /** Marks blocks a gc is about to delete, so a writer that registers one of them waits until finishDeleting.
      *
-     * @return those of the blocks that are in an open transaction, which must not be deleted
+     * @param owners whose transactions protect the blocks, as each owner's copy is separate
+     * @return those of the blocks that are in a transaction of the owners, which must not be deleted
      */
-    Set<Cid> startDeleting(String batch, List<Cid> blocks);
+    Set<Cid> startDeleting(String batch, Set<PublicKeyHash> owners, List<Cid> blocks);
 
     void finishDeleting(String batch);
 

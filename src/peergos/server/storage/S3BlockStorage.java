@@ -1545,8 +1545,8 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
     }
 
     @Override
-    public Set<Cid> startDeleting(String batch, List<Cid> blocks) {
-        return transactions.startDeleting(batch, blocks);
+    public Set<Cid> startDeleting(String batch, Set<PublicKeyHash> owners, List<Cid> blocks) {
+        return transactions.startDeleting(batch, owners, blocks);
     }
 
     @Override

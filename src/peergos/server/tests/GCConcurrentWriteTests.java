@@ -58,11 +58,11 @@ public class GCConcurrentWriteTests {
         }
 
         @Override
-        public Set<Cid> startDeleting(String batch, List<Cid> blocks) {
+        public Set<Cid> startDeleting(String batch, Set<PublicKeyHash> owners, List<Cid> blocks) {
             Runnable r = beforeMark;
             beforeMark = () -> {};
             r.run();
-            return super.startDeleting(batch, blocks);
+            return super.startDeleting(batch, owners, blocks);
         }
 
         @Override
