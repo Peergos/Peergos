@@ -488,7 +488,12 @@ public class BulkCommitStorage extends DelegatingStorage {
             return body.apply(supplied.get());
         TransactionId ours = supplied.orElse(null);
         return (ours != null ? Futures.of(ours) : target.startTransaction(owner))
-                .thenCompose(tid -> body.apply(tid)
+                .thenCompose(tid -> Futures.of(tid).thenCompose(body)
+                        .whenComplete((res, refused) -> {
+                            // nobody else knows a transaction made here, so nothing can be retried under it
+                            if (refused != null && ours == null)
+                                target.closeTransaction(owner, tid);
+                        })
                         .thenCompose(res -> target.closeTransaction(owner, tid).thenApply(x -> res)));
     }
 
