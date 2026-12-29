@@ -51,12 +51,16 @@ public class App implements StoreAppData, UseChosenFolder {
     // the writer a grant's cap names, to the one its folder was found under once that writer's space had moved
     private final Map<PublicKeyHash, PublicKeyHash> movedWriters = new HashMap<>();
     private AppGrants persistedGrants = null;
+    /** An app run from a folder without being installed. Its name is only what its own manifest says, so it may be
+     *  that of an installed app: nothing kept under .apps for that name is its to use. */
+    private final boolean inPlace;
 
-    private App(UserContext ctx, String username, Path appDataDirectory) {
+    private App(UserContext ctx, String username, Path appDataDirectory, boolean inPlace) {
         this.ctx = ctx;
         this.username = username;
         validatePath(appDataDirectory);
         this.appDataDirectoryWithoutUser = appDataDirectory;
+        this.inPlace = inPlace;
     }
 
     public static Path getDataDir(String appName, String username) {
@@ -85,12 +89,28 @@ public class App implements StoreAppData, UseChosenFolder {
                 Futures.of(ctx.username) :
                 ctx.getEntryPath().thenApply(p -> p.substring(1, p.indexOf("/", 1))))
                 .thenCompose(username -> {
-                    App app = new App(ctx, username, appDataDir);
+                    App app = new App(ctx, username, appDataDir, false);
                     return ctx.username == null ? Futures.of(app) :
                             ctx.getUserRoot()
                                     .thenCompose(root -> root.getOrMkdirs(appDataDir, ctx.network, true, ctx.mirrorBatId(), ctx.crypto))
                                     .thenApply(appDir -> app);
                 });
+    }
+
+    /** For an app that isn't installed: it sees none of the folders granted to an installed app of the same name, the
+     *  folders chosen for it last only until it is closed, and it keeps any data in the folder it was run from.
+     */
+    @JsMethod
+    public static CompletableFuture<App> initInPlace(UserContext ctx, String appName) {
+        Path appDataDir = PathUtil.get(APPS_DIR_NAME, appName, DATA_DIR_NAME);
+        return (ctx.username != null ?
+                Futures.of(ctx.username) :
+                ctx.getEntryPath().thenApply(p -> p.substring(1, p.indexOf("/", 1))))
+                .thenApply(username -> new App(ctx, username, appDataDir, true));
+    }
+
+    private <T> CompletableFuture<T> installedOnly() {
+        return Futures.errored(new IllegalStateException("An app run from a folder keeps its data there, not in .apps"));
     }
 
     private void validatePath(Path path) {
@@ -139,6 +159,8 @@ public class App implements StoreAppData, UseChosenFolder {
 
     @JsMethod
     public CompletableFuture<byte[]> readInternal(Path relativePath, String username) {
+        if (inPlace)
+            return installedOnly();
         Path path = fullPath(relativePath, username);
         return readFileContents(path);
     }
@@ -156,11 +178,15 @@ public class App implements StoreAppData, UseChosenFolder {
 
     @JsMethod
     public CompletableFuture<Boolean> appendInternal(Path relativePath, byte[] data, String username) {
+        if (inPlace)
+            return installedOnly();
         Path path = fullPath(relativePath, username);
         return appendFileContents(path, data);
     }
     @JsMethod
     public CompletableFuture<Boolean> writeInternal(Path relativePath, byte[] data, String username) {
+        if (inPlace)
+            return installedOnly();
         Path path = fullPath(relativePath, username);
         return writeFileContents(path, data);
     }
@@ -173,6 +199,8 @@ public class App implements StoreAppData, UseChosenFolder {
      */
     @JsMethod
     public CompletableFuture<Boolean> writeInternalIfMatch(Path relativePath, byte[] data, String ifMatch, String username) {
+        if (inPlace)
+            return installedOnly();
         return writeIfMatch(ctx, fullPath(relativePath, username), data, ifMatch);
     }
 
@@ -233,6 +261,8 @@ public class App implements StoreAppData, UseChosenFolder {
 
     @JsMethod
     public CompletableFuture<Boolean> deleteInternal(Path relativePath, String username) {
+        if (inPlace)
+            return installedOnly();
         Path path = fullPath(relativePath, username);
         return ctx.getByPath(path.getParent()).thenCompose(dirOpt -> {
             if(dirOpt.isEmpty()) {
@@ -247,6 +277,8 @@ public class App implements StoreAppData, UseChosenFolder {
     }
     @JsMethod
     public CompletableFuture<List<String>> dirInternal(Path relativePath, String username) {
+        if (inPlace)
+            return installedOnly();
         Path path = relativePath == null ?
                 PathUtil.get(username == null ? this.username : username).resolve(appDataDirectoryWithoutUser)
                 : fullPath(relativePath, username);
@@ -260,6 +292,8 @@ public class App implements StoreAppData, UseChosenFolder {
     }
     @JsMethod
     public CompletableFuture<String> mimeTypeInternal(Path relativePath, String username) {
+        if (inPlace)
+            return installedOnly();
         Path path = relativePath == null ?
                 PathUtil.get(username == null ? this.username : username).resolve(appDataDirectoryWithoutUser)
                 : fullPath(relativePath, username);
@@ -273,6 +307,8 @@ public class App implements StoreAppData, UseChosenFolder {
 
     @JsMethod
     public CompletableFuture<Boolean> createDirectoryInternal(Path relativePath, String username) {
+        if (inPlace)
+            return installedOnly();
         Path base = PathUtil.get(username == null ? this.username : username).resolve(appDataDirectoryWithoutUser);
         return ctx.getByPath(base)
                 .thenCompose(baseOpt -> baseOpt.get().getOrMkdirs(normalisePath(relativePath), ctx.network, false, ctx.mirrorBatId(), ctx.crypto)
@@ -284,6 +320,8 @@ public class App implements StoreAppData, UseChosenFolder {
      */
     @JsMethod
     public CompletableFuture<Integer> existsInternal(Path relativePath, String username) {
+        if (inPlace)
+            return installedOnly();
         Path path = fullPath(relativePath, username);
         return ctx.getByPath(path).thenCompose(opt -> {
             if(opt.isEmpty()) {
@@ -298,6 +336,10 @@ public class App implements StoreAppData, UseChosenFolder {
     }
 
     private CompletableFuture<AppGrants> loadPersistedGrants() {
+        if (inPlace) {
+            persistedGrants = AppGrants.empty();
+            return Futures.of(persistedGrants);
+        }
         Path path = grantsPath();
         return ctx.getByPath(path)
                 .thenCompose(opt -> opt.isEmpty() ?
@@ -310,6 +352,8 @@ public class App implements StoreAppData, UseChosenFolder {
     }
 
     private CompletableFuture<AppGrants> updatePersistedGrants(Function<AppGrants, AppGrants> change) {
+        if (inPlace)
+            return loadPersistedGrants();
         return loadPersistedGrants().thenCompose(current -> {
             AppGrants updated = change.apply(current);
             return writeFileContents(grantsPath(), updated.serialize())
@@ -488,7 +532,7 @@ public class App implements StoreAppData, UseChosenFolder {
         CapabilityWithPath target = new CapabilityWithPath("/" + String.join("/", parts), cap);
         long now = System.currentTimeMillis();
         Location loc = cap.getLocation();
-        if (! persist) {
+        if (! persist || inPlace) {
             Optional<FolderGrant> existing = sessionGrants.values().stream()
                     .filter(g -> g.target.cap.getLocation().equals(loc))
                     .findFirst();
