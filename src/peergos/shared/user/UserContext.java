@@ -5394,7 +5394,8 @@ public class UserContext {
         return getSharingFolder().thenCompose(sharing ->
                 getFollowerRoots(false).thenCompose(followerRoots -> getPendingOutgoingFollowRequests()
                         .thenCompose(pendingOut -> getBlocked().thenCompose(blocked -> Futures.combineAllInOrder(all.stream()
-                                        .map(b -> b.followRequest.decrypt(boxer.secretBoxingKey, b.dummySource, FollowRequest::fromCbor)
+                                        .map(b -> Futures.of(b.followRequest) // a malformed one may throw before there is a future
+                                                .thenCompose(r -> r.decrypt(boxer.secretBoxingKey, b.dummySource, FollowRequest::fromCbor))
                                                 .thenApply(decrypted -> isWellFormed(decrypted) ?
                                                         new Pair<>(b, Optional.of(new FollowRequestWithCipherText(decrypted, b))) :
                                                         new Pair<>(b, Optional.<FollowRequestWithCipherText>empty()))
