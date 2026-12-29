@@ -264,7 +264,7 @@ public class ChatController {
      *  uploaded. The copy is made with our own access, so any other path would copy one of our own files, or one
      *  shared with us, into the chat for its members to read. */
     static boolean isChatMedia(Path source, Path mediaDir) {
-        if (source.getNameCount() <= 1 + mediaDir.getNameCount())
+        if (source.getNameCount() != 1 + mediaDir.getNameCount() + 3) // year/month/file, or a file could take a folder's name
             return false;
         for (int i = 0; i < source.getNameCount(); i++) {
             String part = source.getName(i).toString();
