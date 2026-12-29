@@ -42,6 +42,12 @@ public class CachingBlockMetadataStore implements BlockMetadataStore {
         return result;
     }
 
+    /** Not from the cache: a gc in another process removes rows without it knowing */
+    @Override
+    public List<Cid> unrecorded(PublicKeyHash owner, List<Cid> blocks) {
+        return target.unrecorded(owner, blocks);
+    }
+
     @Override
     public void setVersion(PublicKeyHash owner, Cid block, String version) {
         target.setVersion(owner, block, version);
