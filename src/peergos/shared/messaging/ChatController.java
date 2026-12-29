@@ -62,7 +62,8 @@ public class ChatController {
 
     @JsMethod
     public String getUsername(Id author) {
-        return state.getMember(author).username;
+        Member member = state.getMember(author); // null if only a removal from before #1702 names it
+        return member == null ? "" : member.username;
     }
 
     @JsMethod

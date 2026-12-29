@@ -2029,6 +2029,7 @@ public class PeergosNetworkUtils {
                 new FileRef("/" + aMedia.resolve("1999"), real.cap, real.contentHash))))).join();
         controllerB = msgB.mergeMessages(controllerB, a.username).join();
         Assert.assertTrue("a file isn't copied where a year's folder goes", b.getByPath(bMedia + "/1999").join().isEmpty());
+        Assert.assertEquals("a member nobody knows has no name", "", controllerB.getUsername(new Id(1234)));
 
         // a message naming an attachment of a's that isn't there, as one a has since deleted
         // from the parsed path: a media path is written with the platform's own separator
