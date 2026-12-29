@@ -146,8 +146,10 @@ public class TofuCoreNode implements CoreNode {
             return CompletableFuture.completedFuture(localChain);
         return source.getChain(username)
                 .thenCompose(chain -> tofu.updateChain(username, chain, network.dhtClient)
-                        .thenCompose(x -> commit())
-                        .thenApply(x -> tofu.getChain(username)));
+                        .thenApply(x -> {
+                            commit(); // not waited for, as a chat merge calls this holding the lock that commit needs
+                            return tofu.getChain(username);
+                        }));
     }
 
     @Override
