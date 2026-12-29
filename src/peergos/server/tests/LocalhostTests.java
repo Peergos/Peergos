@@ -1,16 +1,20 @@
 package peergos.server.tests;
 
+import com.sun.net.httpserver.HttpServer;
 import org.eclipse.jetty.server.Server;
 import org.junit.*;
 import peergos.server.*;
+import peergos.server.net.*;
 import peergos.server.storage.*;
 import peergos.server.tests.util.*;
 import peergos.server.webdav.*;
 import peergos.shared.*;
+import peergos.shared.util.*;
 
 import java.io.*;
 import java.net.*;
 import java.nio.charset.*;
+import java.nio.file.*;
 import java.util.*;
 
 /** localhost is both 127.0.0.1 and [::1], so the servers we open there have to answer on both */
@@ -90,5 +94,27 @@ public class LocalhostTests {
             Assert.assertNull("The drive was served beside another program's", server);
             assertFree("127.0.0.1");
         }
+    }
+
+    private boolean isOurs(LocalApiAuth auth, int portItRunsOn, Path peergosDir) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("localhost", port), 0);
+        server.createContext("/" + Constants.LOCAL_AUTH, new LocalAuthHandler(auth, portItRunsOn));
+        server.start();
+        try {
+            return LocalApiAuth.isOurs(port, peergosDir);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void onlyOurOwnServerCanProveItIsOurs() throws Exception {
+        Path peergosDir = Files.createTempDirectory("peergos-localhost");
+        LocalApiAuth ours = new LocalApiAuth();
+        ours.writeTokenFile(peergosDir);
+        Assert.assertTrue(isOurs(ours, port, peergosDir));
+        Assert.assertFalse(isOurs(new LocalApiAuth(), port, peergosDir));
+        Assert.assertFalse("An answer passed on from ours, on another port, was accepted", isOurs(ours, port + 1, peergosDir));
+        Assert.assertFalse("Nothing is running", LocalApiAuth.isOurs(port, peergosDir));
     }
 }

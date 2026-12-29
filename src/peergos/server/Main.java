@@ -1579,7 +1579,11 @@ public class Main extends Builder {
                     List<Integer> candidates = port == FALLBACK_PORT ? List.of(port) : List.of(port, FALLBACK_PORT);
                     Optional<Integer> running = Optional.empty();
                     for (int candidate : candidates) {
-                        if (isRunningSameVersion(args.with("port", candidate + ""), candidate, proxy)) {
+                        boolean isOurs = LocalApiAuth.isOurs(candidate, args.getPeergosDir());
+                        // An older version can't prove it is ours, and is stopped if it is another version. That sends it
+                        // the token in our file, so only while that token is from an older version too.
+                        if ((isOurs || LocalApiAuth.isFromOlderVersion(args.getPeergosDir())) &&
+                                isRunningSameVersion(args.with("port", candidate + ""), candidate, proxy) && isOurs) {
                             running = Optional.of(candidate);
                             break;
                         }

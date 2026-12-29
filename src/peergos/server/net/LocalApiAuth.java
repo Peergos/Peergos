@@ -13,6 +13,8 @@ import java.security.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import javax.crypto.*;
+import javax.crypto.spec.*;
 
 /** The per launch secret every local only api requires.
  *
@@ -28,7 +30,10 @@ public class LocalApiAuth {
 
     private static final SecureRandom rnd = new SecureRandom();
 
-    private final byte[] secret = randomHex().getBytes(StandardCharsets.UTF_8);
+    /** Starts the token of every version that can prove it is ours, so one in use is never sent to a program that can't */
+    private static final String PROVABLE = "p-";
+
+    private final byte[] secret = (PROVABLE + randomHex()).getBytes(StandardCharsets.UTF_8);
     private final Set<String> launchCodes = ConcurrentHashMap.newKeySet();
 
     public String newLaunchCode() {
@@ -66,16 +71,56 @@ public class LocalApiAuth {
         }
     }
 
+    /** Any program can answer on a port and say it is Peergos, so before it is sent anything it has to show that it
+     *  holds the secret in our token file. The port is part of the proof, or it could be fetched from the real one. */
+    public static boolean isOurs(int port, Path peergosDir) {
+        try {
+            String nonce = randomHex(), answer = post(port, Optional.empty(), Constants.LOCAL_AUTH + "prove?nonce=" + nonce);
+            return MessageDigest.isEqual(proof(readTokenFile(peergosDir).orElseThrow(), nonce, port).getBytes(StandardCharsets.UTF_8),
+                    answer.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Whether the server that wrote our token file, if any, is from before servers could prove they are ours */
+    public static boolean isFromOlderVersion(Path peergosDir) {
+        return readTokenFile(peergosDir).map(t -> ! t.startsWith(PROVABLE)).orElse(true);
+    }
+
+    public String proof(String nonce, int port) {
+        return proof(new String(secret, StandardCharsets.UTF_8), nonce, port);
+    }
+
+    private static String proof(String secret, String nonce, int port) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            return ArrayOps.bytesToHex(mac.doFinal((port + ":" + nonce).getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     /** POST to a local only api of the server on this machine, as the cli */
     public static String post(int port, Path peergosDir, String apiPath) throws IOException, InterruptedException {
+        return post(port, readTokenFile(peergosDir), apiPath);
+    }
+
+    private static String post(int port, Optional<String> token, String apiPath) throws IOException, InterruptedException {
         HttpClient client = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(10))
                 .build();
         HttpRequest.Builder req = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/" + apiPath))
                 .POST(HttpRequest.BodyPublishers.noBody());
-        readTokenFile(peergosDir).ifPresent(token -> req.header(HEADER, token));
-        HttpResponse<String> res = client.send(req.build(), HttpResponse.BodyHandlers.ofString());
+        token.ifPresent(t -> req.header(HEADER, t));
+        HttpResponse<String> res;
+        try { // a timeout set on the request would end with the headers
+            res = client.sendAsync(req.build(), HttpResponse.BodyHandlers.ofString()).get(10, TimeUnit.SECONDS);
+        } catch (ExecutionException | TimeoutException e) {
+            throw new IOException(e);
+        }
         if (res.statusCode() != 200)
             throw new IOException("Local api " + apiPath + " returned " + res.statusCode()
                     + res.headers().firstValue("Trailer").map(t -> ": " + URLDecoder.decode(t, StandardCharsets.UTF_8)).orElse(""));
