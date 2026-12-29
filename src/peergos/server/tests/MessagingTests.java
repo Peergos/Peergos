@@ -23,6 +23,7 @@ public class MessagingTests {
     private static final Crypto crypto = Main.initCrypto();
     private static final Hasher hasher = crypto.hasher;
     private static final ContentAddressedStorage ipfs = new RAMStorage(crypto.hasher);
+    private static final MapPki pki = new MapPki();
     private static final Function<Chat, CompletableFuture<Boolean>> NO_OP = c -> Futures.of(true);
     private static final Function<FileRef, CompletableFuture<Boolean>> NO_OP2 = r -> Futures.of(true);
 
@@ -50,7 +51,7 @@ public class MessagingTests {
         ChatUpdate u1_3 = u1_2.state.sendMessage(text("Welcome!"), chatIdentities.get(0).chatIdentity, identities.get(0), stores.get(0), ipfs, crypto).join();
         stores.get(0).apply(u1_3);
         MessageEnvelope msg1 = u1_3.newMessages.get(u1_3.newMessages.size() - 1).msg;
-        ChatUpdate u2_2 = u2_1.state.merge("chat-uid", chat1.host, identities.get(1), stores.get(0), ipfs, crypto).join();
+        ChatUpdate u2_2 = u2_1.state.merge("chat-uid", chat1.host, identities.get(1), stores.get(0), pki, ipfs, crypto).join();
         stores.get(1).apply(u2_2);
         Assert.assertTrue(stores.get(1).messages.get(3).msg.equals(msg1));
 
@@ -59,7 +60,7 @@ public class MessagingTests {
         stores.get(1).apply(u2_3);
         MessageEnvelope msg2 = u2_3.newMessages.get(u2_3.newMessages.size() - 1).msg;;
 
-        ChatUpdate u1_4 = u1_3.state.merge("chat-uid", chat2.host, identities.get(0), stores.get(1), ipfs, crypto).join();
+        ChatUpdate u1_4 = u1_3.state.merge("chat-uid", chat2.host, identities.get(0), stores.get(1), pki, ipfs, crypto).join();
         stores.get(0).apply(u1_4);
         Assert.assertTrue(stores.get(0).messages.get(4).msg.equals(msg2));
     }
@@ -132,11 +133,11 @@ public class MessagingTests {
         ChatUpdate u3_2 = u3_1.state.sendMessage(text("Hey All!"), chatIdentities.get(2).chatIdentity, identities.get(2), stores.get(2), ipfs, crypto).join();
         stores.get(2).apply(u3_2);
         MessageEnvelope msg1 = u3_2.newMessages.get(u3_2.newMessages.size() - 1).msg;
-        ChatUpdate u2_3 = u2_2.state.merge("chat-uid", chat3.host, identities.get(1), stores.get(2), ipfs, crypto).join();
+        ChatUpdate u2_3 = u2_2.state.merge("chat-uid", chat3.host, identities.get(1), stores.get(2), pki, ipfs, crypto).join();
         stores.get(1).apply(u2_3);
         Assert.assertTrue(stores.get(1).messages.get(5).msg.equals(msg1));
 
-        ChatUpdate u1_3 = u1_2.state.merge("chat-uid", chat2.host, identities.get(0), stores.get(1), ipfs, crypto).join();
+        ChatUpdate u1_3 = u1_2.state.merge("chat-uid", chat2.host, identities.get(0), stores.get(1), pki, ipfs, crypto).join();
         stores.get(0).apply(u1_3);
         Assert.assertTrue(stores.get(0).messages.get(5).msg.equals(msg1));
     }
@@ -179,7 +180,7 @@ public class MessagingTests {
         Assert.assertTrue(msg1.timestamp.isIncrementOf(t1_0));
 
         String chatUid = "chat-uid";
-        ChatUpdate u2_2 = u2_1.state.merge(chatUid, chat1.host, identities.get(1), stores.get(0), ipfs, crypto).join();
+        ChatUpdate u2_2 = u2_1.state.merge(chatUid, chat1.host, identities.get(1), stores.get(0), pki, ipfs, crypto).join();
         stores.get(1).apply(u2_2);
         TreeClock t2_0 = u2_2.state.current;
         ChatUpdate u2_3 = u2_2.state.sendMessage(text("Hey user1! I'm user2."), chatIdentities.get(1).chatIdentity, identities.get(1), stores.get(1), ipfs, crypto).join();
@@ -187,7 +188,7 @@ public class MessagingTests {
         MessageEnvelope msg2 = u2_3.newMessages.get(u2_3.newMessages.size() - 1).msg;
         Assert.assertTrue(msg2.timestamp.isIncrementOf(t2_0));
 
-        ChatUpdate u1_3 = u1_2.state.merge(chatUid, chat2.host, identities.get(0), stores.get(1), ipfs, crypto).join();
+        ChatUpdate u1_3 = u1_2.state.merge(chatUid, chat2.host, identities.get(0), stores.get(1), pki, ipfs, crypto).join();
         stores.get(0).apply(u1_3);
         TreeClock t1_1 = u1_3.state.current;
         ChatUpdate u1_4 = u1_3.state.sendMessage(text("Hey user2, whats up?"), chatIdentities.get(0).chatIdentity, identities.get(0), stores.get(0), ipfs, crypto).join();
@@ -195,7 +196,7 @@ public class MessagingTests {
         MessageEnvelope msg3 = u1_4.newMessages.get(u1_4.newMessages.size() - 1).msg;
         Assert.assertTrue(msg3.timestamp.isIncrementOf(t1_1));
 
-        ChatUpdate u2_4 = u2_3.state.merge(chatUid, chat1.host, identities.get(1), stores.get(0), ipfs, crypto).join();
+        ChatUpdate u2_4 = u2_3.state.merge(chatUid, chat1.host, identities.get(1), stores.get(0), pki, ipfs, crypto).join();
         stores.get(1).apply(u2_4);
         TreeClock t2_1 = u2_4.state.current;
         ChatUpdate u2_5 = u2_4.state.sendMessage(text("Just saving the world one decentralized chat at a time.."),
@@ -204,7 +205,7 @@ public class MessagingTests {
         MessageEnvelope msg4 = u2_5.newMessages.get(u2_5.newMessages.size() - 1).msg;
         Assert.assertTrue(msg4.timestamp.isIncrementOf(t2_1));
 
-        ChatUpdate u1_5 = u1_4.state.merge(chatUid, chat2.host, identities.get(0), stores.get(1), ipfs, crypto).join();
+        ChatUpdate u1_5 = u1_4.state.merge(chatUid, chat2.host, identities.get(0), stores.get(1), pki, ipfs, crypto).join();
         stores.get(0).apply(u1_5);
         Assert.assertTrue(stores.get(1).messages.containsAll(stores.get(0).messages));
         Assert.assertEquals(stores.get(1).messages.size(), 6);
@@ -213,31 +214,31 @@ public class MessagingTests {
         ChatUpdate u3_2 = u3_1.state.sendMessage(text("Hey All, I'm user3!"), chatIdentities.get(2).chatIdentity, identities.get(2), stores.get(2), ipfs, crypto).join();
         stores.get(2).apply(u3_2);
 
-        ChatUpdate u4_2 = u4_1.state.merge(chatUid, chat3.host, identities.get(3), stores.get(2), ipfs, crypto).join();
+        ChatUpdate u4_2 = u4_1.state.merge(chatUid, chat3.host, identities.get(3), stores.get(2), pki, ipfs, crypto).join();
         stores.get(3).apply(u4_2);
         ChatUpdate u4_3 = u4_2.state.sendMessage(text("Hey user3! I'm user4."), chatIdentities.get(3).chatIdentity, identities.get(3), stores.get(3), ipfs, crypto).join();
         stores.get(3).apply(u4_3);
 
-        ChatUpdate u3_3 = u3_2.state.merge(chatUid, chat4.host, identities.get(2), stores.get(3), ipfs, crypto).join();
+        ChatUpdate u3_3 = u3_2.state.merge(chatUid, chat4.host, identities.get(2), stores.get(3), pki, ipfs, crypto).join();
         stores.get(2).apply(u3_3);
         ChatUpdate u3_4 = u3_3.state.sendMessage(text("Hey user4, whats up?"), chatIdentities.get(2).chatIdentity, identities.get(2), stores.get(2), ipfs, crypto).join();
         stores.get(2).apply(u3_4);
 
-        ChatUpdate u4_4 = u4_3.state.merge(chatUid, chat3.host, identities.get(3), stores.get(2), ipfs, crypto).join();
+        ChatUpdate u4_4 = u4_3.state.merge(chatUid, chat3.host, identities.get(3), stores.get(2), pki, ipfs, crypto).join();
         stores.get(3).apply(u4_4);
         ChatUpdate u4_5 = u4_4.state.sendMessage(text("Just saving the world one encrypted chat at a time.."), chatIdentities.get(3).chatIdentity, identities.get(3), stores.get(3), ipfs, crypto).join();
         stores.get(3).apply(u4_5);
 
-        ChatUpdate u3_5 = u3_4.state.merge(chatUid, chat4.host, identities.get(2), stores.get(3), ipfs, crypto).join();
+        ChatUpdate u3_5 = u3_4.state.merge(chatUid, chat4.host, identities.get(2), stores.get(3), pki, ipfs, crypto).join();
         stores.get(2).apply(u3_5);
         Assert.assertTrue(stores.get(3).messages.containsAll(stores.get(2).messages));
         Assert.assertEquals(stores.get(3).messages.size(), 6);
 
         // now resolve the partition and merge states
-        ChatUpdate u1_6 = u1_5.state.merge(chatUid, chat4.host, identities.get(0), stores.get(3), ipfs, crypto).join();
+        ChatUpdate u1_6 = u1_5.state.merge(chatUid, chat4.host, identities.get(0), stores.get(3), pki, ipfs, crypto).join();
         stores.get(0).apply(u1_6);
         Assert.assertEquals(stores.get(0).messages.size(), 12);
-        ChatUpdate u2_6 = u2_5.state.merge(chatUid, chat1.host, identities.get(1), stores.get(0), ipfs, crypto).join();
+        ChatUpdate u2_6 = u2_5.state.merge(chatUid, chat1.host, identities.get(1), stores.get(0), pki, ipfs, crypto).join();
         stores.get(1).apply(u2_6);
         Assert.assertTrue(stores.get(1).messages.containsAll(stores.get(0).messages));
 
@@ -306,10 +307,15 @@ public class MessagingTests {
     }
 
     private static List<SigningPrivateKeyAndPublicHash> generateUsers(int count) {
-        return IntStream.range(0, count)
+        List<SigningPrivateKeyAndPublicHash> users = IntStream.range(0, count)
                 .mapToObj(i -> SigningKeyPair.random(crypto.random, crypto.signer))
                 .map(p -> new SigningPrivateKeyAndPublicHash(ContentAddressedStorage.hashKey(p.publicSigningKey), p.secretSigningKey))
                 .collect(Collectors.toList());
+        for (int i = 0; i < count; i++) {
+            pki.clear("user" + (i + 1));
+            pki.register("user" + (i + 1), users.get(i));
+        }
+        return users;
     }
 
     private static List<PrivateChatState> generateChatIdentities(int count) {

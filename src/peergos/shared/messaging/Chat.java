@@ -2,6 +2,7 @@ package peergos.shared.messaging;
 
 import peergos.shared.*;
 import peergos.shared.cbor.*;
+import peergos.shared.corenode.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.asymmetric.*;
 import peergos.shared.crypto.hash.*;
@@ -13,9 +14,11 @@ import peergos.shared.util.*;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.logging.*;
 import java.util.stream.*;
 
 public class Chat implements Cborable {
+    private static final Logger LOG = Logger.getLogger(Chat.class.getName());
 
     public final String chatUid;
     public final Id host;
@@ -95,7 +98,7 @@ public class Chat implements Cborable {
         MessageEnvelope msg = new MessageEnvelope(host, msgTime, LocalDateTime.now(ZoneOffset.UTC), recentRefs, body);
         return signer.secret.signatureOnly(msg.serialize(), SigningDomain.CHAT).thenCompose(signature -> {
             SignedMessage signed = new SignedMessage(signature, msg);
-            return mergeMessage(chatUid, signed, host(), userIdentity, ipfs, crypto);
+            return mergeMessage(chatUid, signed, host(), userIdentity, Optional.empty(), ipfs, crypto);
         });
     }
 
@@ -256,39 +259,134 @@ public class Chat implements Cborable {
                                                Id mirrorHostId,
                                                SigningPrivateKeyAndPublicHash userIdentity,
                                                MessageStore mirrorStore,
+                                               CoreNode pki,
                                                ContentAddressedStorage ipfs,
                                                Crypto crypto) {
         Member host = getMember(mirrorHostId);
         return mirrorStore.getMessagesFrom(host.messagesMergedUpto)
                 .thenCompose(newMessages -> Futures.reduceAll(newMessages,
                         ChatUpdate.empty(this),
-                        (u, msg) -> u.state.mergeMessage(chatUid, msg, u.state.getMember(mirrorHostId), userIdentity, ipfs, crypto)
+                        (u, msg) -> u.state.mergeMessage(chatUid, msg, u.state.getMember(mirrorHostId), userIdentity, Optional.of(pki), ipfs, crypto)
                                 .thenApply(u::apply),
                         (a, b) -> a.apply(b)));
     }
 
+    /** Whether we have not yet seen this message. Only the author's own counter is trusted: a claim to have seen
+     *  more of someone else's messages than we have would otherwise make us drop their real ones as known.
+     */
+    private boolean isNew(MessageEnvelope msg) {
+        if (! msg.timestamp.hasId(msg.author))
+            return false;
+        long seen = current.hasId(msg.author) ? current.getEventCounter(msg.author) : 0;
+        return msg.timestamp.getEventCounter(msg.author) > seen;
+    }
+
+    /** An invalid message is skipped, not failed on, or it would stop every later merge from this mirror. */
     private CompletableFuture<ChatUpdate> mergeMessage(String chatUid,
                                                        SignedMessage signed,
                                                        Member host,
                                                        SigningPrivateKeyAndPublicHash userIdentity,
+                                                       Optional<CoreNode> pki,
                                                        ContentAddressedStorage ipfs,
                                                        Crypto crypto) {
-        Member author = members.get(signed.msg.author);
         MessageEnvelope msg = signed.msg;
-        if (! msg.timestamp.isBeforeOrEqual(current) && !author.removed) {
-            // check signature
-            return (author.chatIdentity.isPresent() ?
-                    author.chatIdentity.get().getAndVerifyOwner(author.identity, ipfs) :
-                    Futures.of(author.identity))
-                    .thenCompose(hash -> ipfs.getSigningKey(hash, hash))
-                    .thenCompose(signerOpt -> {
-                        if (signerOpt.isEmpty())
-                            throw new IllegalStateException("Couldn't retrieve public signing key!");
-                        signerOpt.get().unsignMessage(ArrayOps.concat(signed.signature, signed.msg.serialize()), SigningDomain.CHAT);
-                        return applyMessage(signed, chatUid, userIdentity, ipfs, crypto);
-                    }).thenApply(u -> u.withState(u.state.mergeMessageTimestamp(msg.timestamp, host)));
+        Member author = members.get(msg.author);
+        ChatUpdate skip = ChatUpdate.empty(incrementHost(host));
+        if (author == null || author.removed || ! isNew(msg))
+            return Futures.of(skip);
+        return (author.chatIdentity.isPresent() ?
+                author.chatIdentity.get().getAndVerifyOwner(author.identity, ipfs) :
+                Futures.of(author.identity))
+                .thenCompose(hash -> ipfs.getSigningKey(hash, hash))
+                .thenCompose(signerOpt -> {
+                    if (signerOpt.isEmpty())
+                        throw new IllegalStateException("Couldn't retrieve public signing key!");
+                    return isValidSignature(signerOpt.get(), signed);
+                }).thenCompose(validSig -> {
+                    if (! validSig) {
+                        LOG.warning("Skipping chat message with an invalid signature");
+                        return Futures.of(false);
+                    }
+                    return isValidPayload(msg, author, pki, ipfs);
+                }).thenCompose(valid -> {
+                    if (! valid)
+                        return Futures.of(skip);
+                    return applyMessage(signed, chatUid, userIdentity, ipfs, crypto)
+                            .thenApply(u -> u.withState(u.state.mergeMessageTimestamp(msg, host)));
+                });
+    }
+
+    private static CompletableFuture<Boolean> isValidSignature(PublicSigningKey signer, SignedMessage signed) {
+        byte[] raw = signed.msg.serialize();
+        // a failed check is reported as a failed future in a browser, but may throw in Java
+        return Futures.asyncExceptionally(
+                () -> signer.unsignMessage(ArrayOps.concat(signed.signature, raw), SigningDomain.CHAT)
+                        .thenApply(unsigned -> Arrays.equals(unsigned, raw)),
+                t -> Futures.of(false));
+    }
+
+    private static boolean hasContent(ApplicationMessage m) {
+        return m != null && m.body != null && ! m.body.isEmpty();
+    }
+
+    private CompletableFuture<Boolean> isValidPayload(MessageEnvelope msg,
+                                                      Member author,
+                                                      Optional<CoreNode> pki,
+                                                      ContentAddressedStorage ipfs) {
+        switch (msg.payload.type()) {
+            case Invite: {
+                Invite invite = (Invite) msg.payload;
+                if (members.containsKey(invite.recipientId) || ! invite.recipientId.parent().equals(author.id)) {
+                    LOG.warning("Skipping chat invite with an invalid member id");
+                    return Futures.of(false);
+                }
+                if (pki.isEmpty())
+                    return Futures.of(true);
+                return isIdentityOf(invite.username, invite.identity, pki.get()).thenApply(valid -> {
+                    if (! valid)
+                        LOG.warning("Skipping chat invite whose identity is not in the PKI under that username");
+                    return valid;
+                });
+            }
+            case Join: {
+                if (author.chatIdentity.isPresent())
+                    return Futures.of(true);
+                OwnerProof chatIdentity = ((Join) msg.payload).chatIdentity;
+                if (! chatIdentity.ownedKey.equals(author.identity))
+                    return Futures.of(false);
+                return ipfs.getSigningKey(author.identity, author.identity).thenCompose(keyOpt -> {
+                    if (keyOpt.isEmpty())
+                        throw new IllegalStateException("Couldn't retrieve public signing key!");
+                    return Futures.asyncExceptionally(() -> chatIdentity.verifyOwner(keyOpt.get()).thenApply(x -> true),
+                            t -> Futures.of(false));
+                });
+            }
+            case Application:
+                return Futures.of(hasContent((ApplicationMessage) msg.payload));
+            case ReplyTo:
+                return Futures.of(hasContent(((ReplyTo) msg.payload).content));
+            case Edit:
+                return Futures.of(hasContent(((EditMessage) msg.payload).content));
+            case RemoveMember:
+                return Futures.of(members.containsKey(((RemoveMember) msg.payload).memberToRemove));
+            default:
+                return Futures.of(true);
         }
-        return Futures.of(ChatUpdate.empty(incrementHost(host)));
+    }
+
+    /** Earlier links count too, as a member keeps the identity they were invited with when they change it. */
+    public static CompletableFuture<Boolean> isIdentityOf(String username, PublicKeyHash identity, CoreNode pki) {
+        return pki.getChain(username)
+                .thenApply(chain -> chain.stream().anyMatch(link -> link.owner.equals(identity)));
+    }
+
+    /** Whether every current member of a chat has an identity that the PKI gives their username. */
+    public CompletableFuture<Boolean> hasValidMembers(CoreNode pki) {
+        return Futures.combineAll(members.values().stream()
+                        .filter(m -> ! m.removed)
+                        .map(m -> isIdentityOf(m.username, m.identity, pki))
+                        .collect(Collectors.toList()))
+                .thenApply(res -> res.stream().allMatch(b -> b));
     }
 
     private Chat incrementHost(Member source) {
@@ -297,12 +395,20 @@ public class Chat implements Cborable {
         return new Chat(chatUid, host, current, updated, groupState, recentMessages);
     }
 
-    private Chat mergeMessageTimestamp(TreeClock timestamp, Member source) {
-        TreeClock newTime = current.merge(timestamp);
+    /** Others' counters are capped at what we have seen; they advance only with their own messages. */
+    private Chat mergeMessageTimestamp(MessageEnvelope msg, Member source) {
+        TreeMap<Id, Long> time = new TreeMap<>(current.time);
+        for (Map.Entry<Id, Long> e : msg.timestamp.time.entrySet()) {
+            Id id = e.getKey();
+            if (id.equals(msg.author))
+                time.put(id, Math.max(e.getValue(), time.getOrDefault(id, 0L)));
+            else if (! time.containsKey(id) && members.containsKey(id))
+                time.put(id, 0L);
+        }
         Map<Id, Member> updated = new HashMap<>(members);
         updated.put(source.id, members.get(source.id).incrementMessages());
         updated.put(host, host().incrementMessages());
-        return new Chat(chatUid, host, newTime, updated, groupState, recentMessages);
+        return new Chat(chatUid, host, new TreeClock(time), updated, groupState, recentMessages);
     }
 
     public CompletableFuture<ChatUpdate> join(Member host,

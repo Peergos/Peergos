@@ -125,6 +125,11 @@ public class Messenger {
                 .thenCompose(chatId -> createChatRoot(chatId) // This will error if a chat with this chatId already exists
                         .thenCompose(chatRoot -> chatRoot.getOrMkdirs(PathUtil.get("shared"), network, false, context.mirrorBatId(), crypto)
                                 .thenCompose(shared -> ChatController.getChatState(sourceChatSharedDir, network, crypto)
+                                        .thenCompose(mirrorState -> mirrorState.hasValidMembers(network.coreNode).thenApply(valid -> {
+                                            if (! valid)
+                                                throw new IllegalStateException("A member of this chat has an identity that isn't theirs");
+                                            return mirrorState;
+                                        }))
                                         .thenCompose(mirrorState -> {
                                             Chat ourVersion = mirrorState.copy(new Member(context.username,
                                                     mirrorState.getMember(context.username).id,
