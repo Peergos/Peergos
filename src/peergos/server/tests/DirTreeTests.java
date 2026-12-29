@@ -570,8 +570,9 @@ public class DirTreeTests {
     /** A node bigger than a commit call carries, in several fragments. */
     @Test
     public void nodeBiggerThanACommit() {
-        CryptreeNode.setMaxChildLinkPerBlob(1 << 16);
-        DirTree.setBase(1 << 16);
+        // so few names are above level 0 that the tree is one node
+        CryptreeNode.setMaxChildLinkPerBlob(1 << 30);
+        DirTree.setBase(1 << 30);
         DirTree.setNewDirsAreTrees(true);
         UserContext user = newUser();
         user.getUserRoot().join().mkdir("big", network, false, user.mirrorBatId(), crypto).join();
