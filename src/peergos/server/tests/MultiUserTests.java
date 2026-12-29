@@ -6,6 +6,7 @@ import peergos.server.tests.util.*;
 import peergos.server.util.Args;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.fingerprint.*;
+import peergos.shared.messaging.*;
 import peergos.shared.storage.*;
 import peergos.shared.util.TriFunction;
 import peergos.shared.*;
@@ -24,7 +25,7 @@ import peergos.shared.util.*;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.*;
 import java.util.function.Predicate;
 import java.util.stream.*;
 
@@ -1324,6 +1325,31 @@ public class MultiUserTests {
         FileWrapper keystore = fresh.getByPath(alice.username + "/" + TofuCoreNode.KEY_STORE_NAME).join().get();
         TofuKeyStore stored = TofuKeyStore.fromCbor(CborObject.fromByteArray(Serialize.readFully(keystore, crypto, fresh.network).join()));
         Assert.assertEquals(Optional.of(bob.signer.publicKeyHash), stored.getPublicKey(bob.username));
+        Assert.assertEquals(Optional.of(carol.signer.publicKeyHash), stored.getPublicKey(carol.username));
+    }
+
+    @Test
+    public void inviteOfAUserNotInTheKeystore() throws Exception {
+        String password = random();
+        UserContext alice = PeergosNetworkUtils.ensureSignedUp(random(), random(), network.clear(), crypto);
+        UserContext bob = PeergosNetworkUtils.ensureSignedUp(random(), password, network.clear(), crypto);
+        UserContext carol = PeergosNetworkUtils.ensureSignedUp(random(), random(), network.clear(), crypto);
+        PeergosNetworkUtils.friendBetweenGroups(Arrays.asList(alice), Arrays.asList(bob, carol));
+        Messenger alices = new Messenger(alice), bobs = new Messenger(bob);
+        ChatController chat = alices.createChat().join();
+        chat = alices.invite(chat, Arrays.asList(bob.username), Arrays.asList(bob.signer.publicKeyHash)).join();
+        ChatController bobsChat = bobs.cloneLocallyAndJoin(bob.getByPath(alice.username + "/.messaging/" + chat.chatUuid + "/shared").join().get()).join();
+        alices.invite(chat, Arrays.asList(carol.username), Arrays.asList(carol.signer.publicKeyHash)).join();
+
+        // the merge looks carol up while it holds the lock that saving bob's keystore needs
+        ChatController merged = bobs.mergeMessages(bobsChat, alice.username).get(60, TimeUnit.SECONDS);
+        assertTrue(merged.getMemberNames().contains(carol.username));
+
+        byte[] data = "still writing".getBytes();
+        bob.getUserRoot().join().uploadOrReplaceFile("after.txt", AsyncReader.build(data), data.length, bob.network, crypto, () -> false, x -> {}).get(60, TimeUnit.SECONDS);
+        UserContext fresh = PeergosNetworkUtils.ensureSignedUp(bob.username, password, network.clear(), crypto);
+        FileWrapper keystore = fresh.getByPath(bob.username + "/" + TofuCoreNode.KEY_STORE_NAME).join().get();
+        TofuKeyStore stored = TofuKeyStore.fromCbor(CborObject.fromByteArray(Serialize.readFully(keystore, crypto, fresh.network).join()));
         Assert.assertEquals(Optional.of(carol.signer.publicKeyHash), stored.getPublicKey(carol.username));
     }
 
