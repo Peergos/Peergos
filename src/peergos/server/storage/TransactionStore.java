@@ -27,4 +27,9 @@ public interface TransactionStore {
     Set<Cid> startDeleting(String batch, List<Cid> blocks);
 
     void finishDeleting(String batch);
+
+    /** While any gc collects the owner, closing a transaction leaves its blocks visible as pending */
+    void startCollecting(PublicKeyHash owner, String gc);
+
+    void finishCollecting(PublicKeyHash owner, String gc);
 }

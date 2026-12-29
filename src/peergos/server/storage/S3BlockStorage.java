@@ -1554,6 +1554,16 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
         transactions.finishDeleting(batch);
     }
 
+    @Override
+    public void startCollecting(PublicKeyHash owner, String gc) {
+        transactions.startCollecting(owner, gc);
+    }
+
+    @Override
+    public void finishCollecting(PublicKeyHash owner, String gc) {
+        transactions.finishCollecting(owner, gc);
+    }
+
     private void collectGarbage(JdbcIpnsAndSocial pointers,
                                 UsageStore usage,
                                 CoreNode core,

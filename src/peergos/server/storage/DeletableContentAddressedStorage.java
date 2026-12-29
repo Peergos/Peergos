@@ -57,6 +57,11 @@ public interface DeletableContentAddressedStorage extends ContentAddressedStorag
 
     void finishDeleting(String batch);
 
+    /** @see TransactionStore#startCollecting */
+    void startCollecting(PublicKeyHash owner, String gc);
+
+    void finishCollecting(PublicKeyHash owner, String gc);
+
     boolean hasBlock(PublicKeyHash owner, Cid hash);
 
     void delete(PublicKeyHash owner, Cid block);
@@ -525,6 +530,16 @@ public interface DeletableContentAddressedStorage extends ContentAddressedStorag
 
         @Override
         public void finishDeleting(String batch) {
+            throw new IllegalStateException("Unimplemented!");
+        }
+
+        @Override
+        public void startCollecting(PublicKeyHash owner, String gc) {
+            throw new IllegalStateException("Unimplemented!");
+        }
+
+        @Override
+        public void finishCollecting(PublicKeyHash owner, String gc) {
             throw new IllegalStateException("Unimplemented!");
         }
 

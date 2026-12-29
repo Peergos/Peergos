@@ -140,6 +140,12 @@ public class RAMStorage implements DeletableContentAddressedStorage {
     public void finishDeleting(String batch) {}
 
     @Override
+    public void startCollecting(PublicKeyHash owner, String gc) {}
+
+    @Override
+    public void finishCollecting(PublicKeyHash owner, String gc) {}
+
+    @Override
     public CompletableFuture<List<Cid>> put(PublicKeyHash owner,
                                             PublicKeyHash writer,
                                             List<byte[]> signedHashes,

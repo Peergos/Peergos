@@ -33,11 +33,12 @@ public class GCConcurrentWriteTests {
         return () -> instance;
     }
 
-    /** Runs a write just after the gc's last read of open transactions, or during its first deletion */
+    /** Runs a write just after the gc's last read of open transactions, after its last pointer read, or during its first deletion */
     private static class Hooked extends DelegatingDeletableStorage {
         private int pendingReads = 0;
         Runnable afterLastCheck = () -> {};
         Runnable duringDelete = () -> {};
+        Runnable beforeMark = () -> {};
 
         Hooked(DeletableContentAddressedStorage target) {
             super(target);
@@ -57,6 +58,14 @@ public class GCConcurrentWriteTests {
         }
 
         @Override
+        public Set<Cid> startDeleting(String batch, List<Cid> blocks) {
+            Runnable r = beforeMark;
+            beforeMark = () -> {};
+            r.run();
+            return super.startDeleting(batch, blocks);
+        }
+
+        @Override
         public void bulkDelete(PublicKeyHash owner, List<BlockVersion> blocks) {
             Runnable r = duringDelete;
             duringDelete = () -> {};
@@ -66,7 +75,7 @@ public class GCConcurrentWriteTests {
     }
 
     private record Setup(Hooked storage, FileContentAddressedStorage files, BlockMetadataStore metadb, GarbageCollector gc,
-                         PublicKeyHash writer, byte[] leaf, Cid leafCid, byte[] root, Cid rootCid, Cid garbageCid) {}
+                         JdbcIpnsAndSocial pointers, SigningKeyPair signer, PublicKeyHash writer, byte[] leaf, Cid leafCid, byte[] root, Cid rootCid, Cid garbageCid) {}
 
     private static final List<byte[]> NONE = List.of(new byte[0]);
 
@@ -105,7 +114,7 @@ public class GCConcurrentWriteTests {
         storage.closeTransaction(writer, first).join();
         usage.addUserIfAbsent(USERNAME);
         usage.addWriter(USERNAME, writer);
-        return new Setup(storage, files, metadb, gc, writer, leaf, leafCid, root, rootCid, garbageCid);
+        return new Setup(storage, files, metadb, gc, pointers, signer, writer, leaf, leafCid, root, rootCid, garbageCid);
     }
 
     private static void writeAgain(Setup s, TransactionId tid) {
@@ -133,6 +142,29 @@ public class GCConcurrentWriteTests {
         s.storage.afterLastCheck = () -> writeAgain(s, again);
         s.gc.collect(x -> Futures.of(true));
         assertKeptThenCollected(s, again);
+    }
+
+    @Test
+    public void aBlockCommittedAfterTheLastPointerReadIsKept() throws Exception {
+        Setup s = setup();
+        s.storage.beforeMark = () -> {
+            TransactionId again = s.storage.startTransaction(s.writer).join();
+            writeAgain(s, again);
+            byte[] signed = s.signer.signMessage(new PointerUpdate(MaybeMultihash.empty(), MaybeMultihash.of(s.rootCid),
+                    Optional.of(1L)).serialize(), SigningDomain.POINTER).join();
+            s.pointers.setPointer(s.writer, Optional.empty(), signed).join();
+            s.storage.closeTransaction(s.writer, again).join();
+        };
+        s.gc.collect(x -> Futures.of(true));
+        Assert.assertFalse("garbage is still collected", s.files.hasBlock(s.writer, s.garbageCid));
+        Assert.assertTrue("lost a raw block committed during the gc", s.files.hasBlock(s.writer, s.leafCid));
+        Assert.assertTrue("lost a cbor block committed during the gc", s.files.hasBlock(s.writer, s.rootCid));
+
+        // the next gc reaches them from the pointer, and the closed transaction's rows are gone
+        Assert.assertTrue(s.storage.getOpenTransactionBlocks(s.writer).isEmpty());
+        s.gc.collect(x -> Futures.of(true));
+        Assert.assertTrue(s.files.hasBlock(s.writer, s.leafCid));
+        Assert.assertTrue(s.files.hasBlock(s.writer, s.rootCid));
     }
 
     @Test

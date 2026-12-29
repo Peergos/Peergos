@@ -122,7 +122,9 @@ public interface SqlSupplier {
         return "CREATE TABLE IF NOT EXISTS gc_deleting (" +
                 "batch varchar(64) not null, hash varchar(64) not null, time " + sqlInteger() + " not null);" +
                 "CREATE INDEX IF NOT EXISTS gc_deleting_hash_index ON gc_deleting (hash);" +
-                "CREATE INDEX IF NOT EXISTS gc_deleting_batch_index ON gc_deleting (batch);";
+                "CREATE INDEX IF NOT EXISTS gc_deleting_batch_index ON gc_deleting (batch);" +
+                "CREATE TABLE IF NOT EXISTS gc_collecting (" +
+                "gc varchar(64) not null, owner varchar(64) not null, time " + sqlInteger() + " not null);";
     }
 
     default String createServerIdentitiesTableCommand() {

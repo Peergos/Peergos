@@ -500,148 +500,158 @@ public class GarbageCollector {
         Optional<Set<PublicKeyHash>> identities = identities(username, owner, core);
         if (identities.isEmpty())
             return;
+        // A write can commit its pointer and close its transaction after our last pointer read, so its rows must
+        // stay visible to the deletion checks until we finish.
+        String gc = UUID.randomUUID().toString();
         for (PublicKeyHash identity : identities.get())
-            storage.clearOldTransactions(identity, System.currentTimeMillis() - 24*3600*1000L);
-        SqliteBlockReachability reachability = SqliteBlockReachability.createReachabilityDb(reachabilityDbFile);
-        // First build a bloom (infini) filter of the block versions in RDB
-        // then use this to efficiently filter the blockstore listing
-        long nMetaBlocks = reachability.size();
-        reachability.clearReachable();
-        CidVersionInfiniFilter inRdb = CidVersionInfiniFilter.build(nMetaBlocks, 0.0001);
-        reachability.applyToAllVersions(versions -> versions.forEach(inRdb::add));
-        // Versions are only relevant for versioned S3 buckets, otherwise version is null
-        // For S3, clients write raw blocks directly, we need to get their version directly from S3
-        listBlocks(owner, identities.get(), reachability, inRdb, listFromBlockstore || relist, storage, metadata);
-        // listed blocks stay in the reachability db until they are deleted
-        if (relist)
-            metadata.blockstoreListed(owner);
-        long t1 = System.nanoTime();
-        long nBlocks = reachability.size();
-        LOG.info("Listing " + nBlocks + " blocks took " + (t1 - t0) / 1_000_000_000 + "s");
-
-        List<Cid> pending = openTransactionBlocks(identities.get(), storage);
-        long t2 = System.nanoTime();
-        if (! pending.isEmpty())
-            LOG.info("Listing " + pending.size() + " pending blocks took " + (t2 - t1) / 1_000_000_000 + "s");
-
-        // This pointers call must happen AFTER the block and pending listing for correctness
-        AtomicLong markFailures = new AtomicLong(0);
-        Map<PublicKeyHash, byte[]> allPointers = writerPointers(owner, username, identities.get(), usage, pointers, storage, markFailures);
-        long t3 = System.nanoTime();
-        LOG.info("Listing " + allPointers.size() + " pointers took " + (t3 - t2) / 1_000_000_000 + "s");
-
-        // Get the current roots from the usage store which shouldn't be GC'd until usage has been updated
-        List<Triple<Multihash, String, PublicKeyHash>> usageRoots = usage.getAllTargets(username);
-
-        int markParallelism = 10;
-        ForkJoinPool markPool = Threads.newFJPool(markParallelism, "GC-mark-");
-        AtomicLong totalReachable = new AtomicLong(0);
-        List<ForkJoinTask<Boolean>> usageMarked = usageRoots.stream()
-                .map(r -> markPool.submit(() -> markReachable(owner, storage, (Cid) r.left, r.middle, reachability, metadata, totalReachable, markFailures)))
-                .collect(Collectors.toList());
-        usageMarked.forEach(f -> f.join());
-        long t4 = System.nanoTime();
-        long reachableAfterUsage = totalReachable.get();
-        LOG.info("Marking " + reachableAfterUsage + " reachable from " + usageRoots.size() + " usage roots took " + (t4 - t3) / 1_000_000_000 + "s");
-
-        Set<Multihash> fromUsage = new HashSet<>(usageRoots.size());
-        fromUsage.addAll(usageRoots.stream().map(r -> r.left).collect(Collectors.toSet()));
-        List<ForkJoinTask<Boolean>> marked = allPointers.entrySet().stream()
-                .map(e -> markPool.submit(() -> markReachable(owner, e.getKey(), e.getValue(), reachability, storage, usage, fromUsage, metadata, totalReachable, markFailures)))
-                .collect(Collectors.toList());
-        long rootsProcessed = marked.stream().filter(ForkJoinTask::join).count();
-        markPool.shutdown();
-
-        long t5 = System.nanoTime();
-        if (totalReachable.get() - reachableAfterUsage > 0)
-            LOG.info("Marking " + (totalReachable.get() - reachableAfterUsage) + " reachable from " + rootsProcessed + " pointers took " + (t5 - t4) / 1_000_000_000 + "s");
-        reachability.setReachable(pending, totalReachable);
-
-        long t6 = System.nanoTime();
-        if (! pending.isEmpty())
-            LOG.info("Marking " + pending.size() + " pending blocks reachable took " + (t6 - t5) / 1_000_000_000 + "s");
-
-        // Save pointers snapshot
-        snapshotSaver.apply(allPointers.entrySet().stream()).join();
-
-        AtomicLong cborDelCount = new AtomicLong(0);
-        AtomicLong rawDelCount = new AtomicLong(0);
-        reachability.getUnreachable(del -> {
-            cborDelCount.addAndGet(del.stream().filter(v -> ! v.cid.isRaw()).count());
-            rawDelCount.addAndGet(del.stream().filter(v -> v.cid.isRaw()).count());
-        });
-        // A block that could not be read leaves a subtree unvisited, which is indistinguishable
-        // from unreachable here, so nothing can be collected this round. No snapshot is written
-        // either, so the next run doesn't skip this user and marks again from scratch. Absent
-        // blocks are deliberately not counted here - see markReachable.
-        long failures = markFailures.get();
-        if (failures > 0) {
-            LOG.log(Level.SEVERE, "Skipping deletion of " + (cborDelCount.get() + rawDelCount.get())
-                    + " apparently unreachable blocks: " + failures + " error(s) during the mark phase");
-            return;
-        }
-
-        boolean delete = deleteConfirm.confirmDeleteBlocks(cborDelCount.get(), rawDelCount.get(), nBlocks, username).join();
-        if (! delete)
-            return;
-
-        // A write that started after the pending listing above may have reused a block we listed as
-        // unreachable. Pending must be re-read before pointers, as a write commits its pointer before
-        // closing its transaction.
-        List<Cid> pendingAgain = openTransactionBlocks(identities.get(), storage);
-        Map<PublicKeyHash, byte[]> changedPointers = writerPointers(owner, username, identities.get(), usage, pointers, storage, markFailures)
-                .entrySet().stream()
-                .filter(e -> ! allPointers.containsKey(e.getKey()) || ! Arrays.equals(e.getValue(), allPointers.get(e.getKey())))
-                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-        if (! changedPointers.isEmpty()) {
-            ForkJoinPool remarkPool = Threads.newFJPool(markParallelism, "GC-remark-");
-            List<ForkJoinTask<Boolean>> remarked = changedPointers.entrySet().stream()
-                    .map(e -> remarkPool.submit(() -> markReachable(owner, e.getKey(), e.getValue(), reachability, storage, usage, fromUsage, metadata, totalReachable, markFailures)))
-                    .collect(Collectors.toList());
-            remarked.forEach(ForkJoinTask::join);
-            remarkPool.shutdown();
-            LOG.info("Re-marked from " + changedPointers.size() + " pointers changed during GC");
-        }
-        reachability.setReachable(pendingAgain, totalReachable);
-        if (markFailures.get() > 0) {
-            LOG.log(Level.SEVERE, "Skipping deletion: " + markFailures.get() + " error(s) re-marking from changed pointers");
-            return;
-        }
-
-        int deleteParallelism = 4;
-        long t7 = System.nanoTime();
-        ForkJoinPool pool = Threads.newFJPool(deleteParallelism, "GC-delete-");
-        AtomicLong progressCounter = new AtomicLong(0);
-        List<ForkJoinTask<Pair<Long, Long>>> futures = new ArrayList<>();
-        reachability.getUnreachable(toDel -> futures.add(pool.submit(() ->
-                deleteUnreachableBlocks(owner, identities.get(), toDel, progressCounter, cborDelCount.get() + rawDelCount.get(), storage, metadata, reachability))));
-        Pair<Long, Long> deleted = futures.stream()
-                .map(ForkJoinTask::join)
-                .reduce((a, b) -> new Pair<>(a.left + b.left, a.right + b.right))
-                .orElse(new Pair<>(0L, 0L));
-        pool.shutdown();
-        long deletedCborBlocks = deleted.left;
-        long deletedRawBlocks = deleted.right;
-        long t8 = System.nanoTime();
-        metadata.compact();
-        reachability.compact();
-        long t9 = System.nanoTime();
-        if (cborDelCount.get() + rawDelCount.get() > 0) {
-            LOG.info("Deleting blocks took " + (t8 - t7) / 1_000_000_000 + "s");
-        }
-        // save snapshot to file
-        Map<PublicKeyHash, Multihash> allPointerTargets = allPointers.entrySet()
-                .stream()
-                .flatMap(e -> parsePointerTarget(owner, e.getKey(), e.getValue(), storage).map(m -> Map.entry(e.getKey(), m)).stream())
-                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-        PointerSnapshot gcedVersion = new PointerSnapshot(allPointerTargets);
+            storage.startCollecting(identity, gc);
         try {
-            Files.write(snapshotFile, gcedVersion.serialize(), StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-        } catch (IOException e) {
-            LOG.log(Level.WARNING, e, e::getMessage);
+            for (PublicKeyHash identity : identities.get())
+                storage.clearOldTransactions(identity, System.currentTimeMillis() - 24*3600*1000L);
+            SqliteBlockReachability reachability = SqliteBlockReachability.createReachabilityDb(reachabilityDbFile);
+            // First build a bloom (infini) filter of the block versions in RDB
+            // then use this to efficiently filter the blockstore listing
+            long nMetaBlocks = reachability.size();
+            reachability.clearReachable();
+            CidVersionInfiniFilter inRdb = CidVersionInfiniFilter.build(nMetaBlocks, 0.0001);
+            reachability.applyToAllVersions(versions -> versions.forEach(inRdb::add));
+            // Versions are only relevant for versioned S3 buckets, otherwise version is null
+            // For S3, clients write raw blocks directly, we need to get their version directly from S3
+            listBlocks(owner, identities.get(), reachability, inRdb, listFromBlockstore || relist, storage, metadata);
+            // listed blocks stay in the reachability db until they are deleted
+            if (relist)
+                metadata.blockstoreListed(owner);
+            long t1 = System.nanoTime();
+            long nBlocks = reachability.size();
+            LOG.info("Listing " + nBlocks + " blocks took " + (t1 - t0) / 1_000_000_000 + "s");
+
+            List<Cid> pending = openTransactionBlocks(identities.get(), storage);
+            long t2 = System.nanoTime();
+            if (! pending.isEmpty())
+                LOG.info("Listing " + pending.size() + " pending blocks took " + (t2 - t1) / 1_000_000_000 + "s");
+
+            // This pointers call must happen AFTER the block and pending listing for correctness
+            AtomicLong markFailures = new AtomicLong(0);
+            Map<PublicKeyHash, byte[]> allPointers = writerPointers(owner, username, identities.get(), usage, pointers, storage, markFailures);
+            long t3 = System.nanoTime();
+            LOG.info("Listing " + allPointers.size() + " pointers took " + (t3 - t2) / 1_000_000_000 + "s");
+
+            // Get the current roots from the usage store which shouldn't be GC'd until usage has been updated
+            List<Triple<Multihash, String, PublicKeyHash>> usageRoots = usage.getAllTargets(username);
+
+            int markParallelism = 10;
+            ForkJoinPool markPool = Threads.newFJPool(markParallelism, "GC-mark-");
+            AtomicLong totalReachable = new AtomicLong(0);
+            List<ForkJoinTask<Boolean>> usageMarked = usageRoots.stream()
+                    .map(r -> markPool.submit(() -> markReachable(owner, storage, (Cid) r.left, r.middle, reachability, metadata, totalReachable, markFailures)))
+                    .collect(Collectors.toList());
+            usageMarked.forEach(f -> f.join());
+            long t4 = System.nanoTime();
+            long reachableAfterUsage = totalReachable.get();
+            LOG.info("Marking " + reachableAfterUsage + " reachable from " + usageRoots.size() + " usage roots took " + (t4 - t3) / 1_000_000_000 + "s");
+
+            Set<Multihash> fromUsage = new HashSet<>(usageRoots.size());
+            fromUsage.addAll(usageRoots.stream().map(r -> r.left).collect(Collectors.toSet()));
+            List<ForkJoinTask<Boolean>> marked = allPointers.entrySet().stream()
+                    .map(e -> markPool.submit(() -> markReachable(owner, e.getKey(), e.getValue(), reachability, storage, usage, fromUsage, metadata, totalReachable, markFailures)))
+                    .collect(Collectors.toList());
+            long rootsProcessed = marked.stream().filter(ForkJoinTask::join).count();
+            markPool.shutdown();
+
+            long t5 = System.nanoTime();
+            if (totalReachable.get() - reachableAfterUsage > 0)
+                LOG.info("Marking " + (totalReachable.get() - reachableAfterUsage) + " reachable from " + rootsProcessed + " pointers took " + (t5 - t4) / 1_000_000_000 + "s");
+            reachability.setReachable(pending, totalReachable);
+
+            long t6 = System.nanoTime();
+            if (! pending.isEmpty())
+                LOG.info("Marking " + pending.size() + " pending blocks reachable took " + (t6 - t5) / 1_000_000_000 + "s");
+
+            // Save pointers snapshot
+            snapshotSaver.apply(allPointers.entrySet().stream()).join();
+
+            AtomicLong cborDelCount = new AtomicLong(0);
+            AtomicLong rawDelCount = new AtomicLong(0);
+            reachability.getUnreachable(del -> {
+                cborDelCount.addAndGet(del.stream().filter(v -> ! v.cid.isRaw()).count());
+                rawDelCount.addAndGet(del.stream().filter(v -> v.cid.isRaw()).count());
+            });
+            // A block that could not be read leaves a subtree unvisited, which is indistinguishable
+            // from unreachable here, so nothing can be collected this round. No snapshot is written
+            // either, so the next run doesn't skip this user and marks again from scratch. Absent
+            // blocks are deliberately not counted here - see markReachable.
+            long failures = markFailures.get();
+            if (failures > 0) {
+                LOG.log(Level.SEVERE, "Skipping deletion of " + (cborDelCount.get() + rawDelCount.get())
+                        + " apparently unreachable blocks: " + failures + " error(s) during the mark phase");
+                return;
+            }
+
+            boolean delete = deleteConfirm.confirmDeleteBlocks(cborDelCount.get(), rawDelCount.get(), nBlocks, username).join();
+            if (! delete)
+                return;
+
+            // A write that started after the pending listing above may have reused a block we listed as
+            // unreachable. Pending must be re-read before pointers, as a write commits its pointer before
+            // closing its transaction.
+            List<Cid> pendingAgain = openTransactionBlocks(identities.get(), storage);
+            Map<PublicKeyHash, byte[]> changedPointers = writerPointers(owner, username, identities.get(), usage, pointers, storage, markFailures)
+                    .entrySet().stream()
+                    .filter(e -> ! allPointers.containsKey(e.getKey()) || ! Arrays.equals(e.getValue(), allPointers.get(e.getKey())))
+                    .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+            if (! changedPointers.isEmpty()) {
+                ForkJoinPool remarkPool = Threads.newFJPool(markParallelism, "GC-remark-");
+                List<ForkJoinTask<Boolean>> remarked = changedPointers.entrySet().stream()
+                        .map(e -> remarkPool.submit(() -> markReachable(owner, e.getKey(), e.getValue(), reachability, storage, usage, fromUsage, metadata, totalReachable, markFailures)))
+                        .collect(Collectors.toList());
+                remarked.forEach(ForkJoinTask::join);
+                remarkPool.shutdown();
+                LOG.info("Re-marked from " + changedPointers.size() + " pointers changed during GC");
+            }
+            reachability.setReachable(pendingAgain, totalReachable);
+            if (markFailures.get() > 0) {
+                LOG.log(Level.SEVERE, "Skipping deletion: " + markFailures.get() + " error(s) re-marking from changed pointers");
+                return;
+            }
+
+            int deleteParallelism = 4;
+            long t7 = System.nanoTime();
+            ForkJoinPool pool = Threads.newFJPool(deleteParallelism, "GC-delete-");
+            AtomicLong progressCounter = new AtomicLong(0);
+            List<ForkJoinTask<Pair<Long, Long>>> futures = new ArrayList<>();
+            reachability.getUnreachable(toDel -> futures.add(pool.submit(() ->
+                    deleteUnreachableBlocks(owner, identities.get(), toDel, progressCounter, cborDelCount.get() + rawDelCount.get(), storage, metadata, reachability))));
+            Pair<Long, Long> deleted = futures.stream()
+                    .map(ForkJoinTask::join)
+                    .reduce((a, b) -> new Pair<>(a.left + b.left, a.right + b.right))
+                    .orElse(new Pair<>(0L, 0L));
+            pool.shutdown();
+            long deletedCborBlocks = deleted.left;
+            long deletedRawBlocks = deleted.right;
+            long t8 = System.nanoTime();
+            metadata.compact();
+            reachability.compact();
+            long t9 = System.nanoTime();
+            if (cborDelCount.get() + rawDelCount.get() > 0) {
+                LOG.info("Deleting blocks took " + (t8 - t7) / 1_000_000_000 + "s");
+            }
+            // save snapshot to file
+            Map<PublicKeyHash, Multihash> allPointerTargets = allPointers.entrySet()
+                    .stream()
+                    .flatMap(e -> parsePointerTarget(owner, e.getKey(), e.getValue(), storage).map(m -> Map.entry(e.getKey(), m)).stream())
+                    .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+            PointerSnapshot gcedVersion = new PointerSnapshot(allPointerTargets);
+            try {
+                Files.write(snapshotFile, gcedVersion.serialize(), StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            } catch (IOException e) {
+                LOG.log(Level.WARNING, e, e::getMessage);
+            }
+            LOG.info("GC complete. Freed " + deletedCborBlocks + " cbor blocks and " + deletedRawBlocks +
+                    " raw blocks, total duration: " + (t8 - t7 + t6 - t0) / 1_000_000_000 + "s, metadata.compact took " + (t9 - t8) / 1_000_000_000 + "s");
+        } finally {
+            for (PublicKeyHash identity : identities.get())
+                storage.finishCollecting(identity, gc);
         }
-        LOG.info("GC complete. Freed " + deletedCborBlocks + " cbor blocks and " + deletedRawBlocks +
-                " raw blocks, total duration: " + (t8 - t7 + t6 - t0) / 1_000_000_000 + "s, metadata.compact took " + (t9 - t8) / 1_000_000_000 + "s");
     }
 
     /** The pointers of the user's writers in the usage store, and of any writers their trees name. The usage store

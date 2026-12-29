@@ -89,6 +89,12 @@ public class WriteOnlyStorage implements DeletableContentAddressedStorage {
     public void finishDeleting(String batch) {}
 
     @Override
+    public void startCollecting(PublicKeyHash owner, String gc) {}
+
+    @Override
+    public void finishCollecting(PublicKeyHash owner, String gc) {}
+
+    @Override
     public boolean hasBlock(PublicKeyHash owner, Cid hash) {
         return storage.containsKey(owner) && storage.get(owner).containsKey(hash);
     }

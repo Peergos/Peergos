@@ -18,6 +18,7 @@ public class JdbcTransactionStore implements TransactionStore {
 
     private static final String SELECT_TRANSACTIONS_BLOCKS = "SELECT tid, hash, time FROM transactions WHERE owner=?;";
     private static final String DELETE_TRANSACTION = "DELETE FROM transactions WHERE tid = ? AND owner = ?;";
+    private static final String CLOSE_TRANSACTION = "UPDATE transactions SET closed = ? WHERE tid = ? AND owner = ?;";
     private static final String DELETE_OLD_TRANSACTIONS = "DELETE FROM transactions WHERE time < ? AND owner = ?;";
     private static final int INSERT_COLUMNS = 4;
     // keep the bound parameter count per statement well below sqlite's limit of 32766
@@ -55,6 +56,12 @@ public class JdbcTransactionStore implements TransactionStore {
         try (Connection conn = getConnection()) {
             commands.createTable(commands.createTransactionsTableCommand(), conn);
             commands.createTable(commands.createGcDeletingTableCommand(), conn);
+            try {
+                commands.createTable(commands.ensureColumnExistsCommand("transactions", "closed", commands.sqlInteger()), conn);
+            } catch (SQLException f) {
+                if (!f.getMessage().contains("duplicate column"))
+                    throw new RuntimeException(f);
+            }
             try { // sqlite doesn't have an "if not exists" modifier on "add column"
                 commands.createTable(commands.ensureColumnExistsCommand("transactions", "time", commands.sqlInteger() + " DEFAULT 0"), conn);
             } catch (SQLException f) {
@@ -214,9 +221,69 @@ public class JdbcTransactionStore implements TransactionStore {
 
     @Override
     public void closeTransaction(PublicKeyHash owner, TransactionId tid) {
+        // While a gc collects the owner, the rows stay: this transaction's pointer may have been committed after the
+        // gc's last pointer read, and the gc only checks these rows before deleting. A gc that starts after this
+        // check reads pointers after that commit.
+        boolean keep = isCollecting(owner);
         try (Connection conn = getConnection();
-             PreparedStatement delete = conn.prepareStatement(DELETE_TRANSACTION)) {
-            delete.setString(1, tid.toString());
+             PreparedStatement close = conn.prepareStatement(keep ? CLOSE_TRANSACTION : DELETE_TRANSACTION)) {
+            int param = 1;
+            if (keep)
+                close.setLong(param++, System.currentTimeMillis());
+            close.setString(param++, tid.toString());
+            close.setString(param, owner.toString());
+            close.executeUpdate();
+        } catch (SQLException sqe) {
+            LOG.log(Level.WARNING, sqe.getMessage(), sqe);
+        }
+    }
+
+    private boolean isCollecting(PublicKeyHash owner) {
+        try (Connection conn = getConnection();
+             PreparedStatement select = conn.prepareStatement("SELECT 1 FROM gc_collecting WHERE owner = ? LIMIT 1;")) {
+            select.setString(1, owner.toString());
+            return select.executeQuery().next();
+        } catch (SQLException sqe) {
+            LOG.log(Level.WARNING, sqe.getMessage(), sqe);
+            return true;
+        }
+    }
+
+    @Override
+    public void startCollecting(PublicKeyHash owner, String gc) {
+        deleteClosedIfNotCollecting(owner);
+        try (Connection conn = getConnection();
+             PreparedStatement insert = conn.prepareStatement("INSERT INTO gc_collecting (gc, owner, time) VALUES (?, ?, ?);")) {
+            insert.setString(1, gc);
+            insert.setString(2, owner.toString());
+            insert.setLong(3, System.currentTimeMillis());
+            insert.executeUpdate();
+        } catch (SQLException sqe) {
+            LOG.log(Level.WARNING, sqe.getMessage(), sqe);
+            throw new IllegalStateException(sqe);
+        }
+    }
+
+    @Override
+    public void finishCollecting(PublicKeyHash owner, String gc) {
+        try (Connection conn = getConnection();
+             PreparedStatement delete = conn.prepareStatement("DELETE FROM gc_collecting WHERE gc = ? AND owner = ?;")) {
+            delete.setString(1, gc);
+            delete.setString(2, owner.toString());
+            delete.executeUpdate();
+        } catch (SQLException sqe) {
+            LOG.log(Level.WARNING, sqe.getMessage(), sqe);
+            return;
+        }
+        deleteClosedIfNotCollecting(owner);
+    }
+
+    /** A gc that starts after this reads pointers after the commits of these transactions */
+    private void deleteClosedIfNotCollecting(PublicKeyHash owner) {
+        try (Connection conn = getConnection();
+             PreparedStatement delete = conn.prepareStatement("DELETE FROM transactions WHERE owner = ? AND closed IS NOT NULL " +
+                     "AND NOT EXISTS (SELECT 1 FROM gc_collecting WHERE owner = ?);")) {
+            delete.setString(1, owner.toString());
             delete.setString(2, owner.toString());
             delete.executeUpdate();
         } catch (SQLException sqe) {
