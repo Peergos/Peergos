@@ -10,8 +10,14 @@ import org.eclipse.jetty.security.UserStore;
 import org.eclipse.jetty.security.authentication.BasicAuthenticator;
 import org.eclipse.jetty.security.authentication.DigestAuthenticator;
 import org.eclipse.jetty.server.Connector;
+import org.eclipse.jetty.server.DetectorConnectionFactory;
+import org.eclipse.jetty.server.HttpConfiguration;
+import org.eclipse.jetty.server.HttpConnectionFactory;
+import org.eclipse.jetty.server.SecureRequestCustomizer;
 import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
+import org.eclipse.jetty.server.SslConnectionFactory;
+import org.eclipse.jetty.util.ssl.SslContextFactory;
 import org.eclipse.jetty.util.security.Password;
 import peergos.server.Main;
 import peergos.server.net.MountConfigHandler;
@@ -30,9 +36,11 @@ import peergos.shared.io.ipfs.api.JSONParser;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.logging.Logger;
 
 public class WebdavServer {
@@ -54,8 +62,19 @@ public class WebdavServer {
                                           WebdavFileSystem fs,
                                           String authScheme,
                                           boolean serveCalendars, boolean serveContacts) {
+        return startNonBlocking(port, webdavUser, webdavPassword, fs, authScheme, serveCalendars, serveContacts,
+                Optional.empty());
+    }
+
+    /** With tls, the port also accepts TLS, from a client that will only speak it. */
+    public static Server startNonBlocking(int port,
+                                          String webdavUser, String webdavPassword,
+                                          WebdavFileSystem fs,
+                                          String authScheme,
+                                          boolean serveCalendars, boolean serveContacts,
+                                          Optional<KeyStore> tls) {
         return startWithServlet(port, webdavUser, webdavPassword, authScheme,
-                new WebdavServlet(fs), fs, serveCalendars, serveContacts);
+                new WebdavServlet(fs), fs, serveCalendars, serveContacts, tls);
     }
 
     public static Server startNonBlocking(int port,
@@ -67,7 +86,7 @@ public class WebdavServer {
         // mount path picks which collections to expose, from the user's saved config.
         return startWithServlet(port, webdavUser, webdavPassword, authScheme,
                 new WebdavServlet(peergosUser, peergosPassword, peergosUrl, config), null,
-                true, true);
+                true, true, Optional.empty());
     }
 
     private static Server startWithServlet(int port,
@@ -75,13 +94,29 @@ public class WebdavServer {
                                            String authScheme,
                                            WebdavServlet servlet,
                                            WebdavFileSystem snapshotFs,
-                                           boolean serveCalendars, boolean serveContacts) {
+                                           boolean serveCalendars, boolean serveContacts,
+                                           Optional<KeyStore> tls) {
         logger.info("Starting WEBDAV server version: " + VERSION + " on port: " + port);
         Crypto crypto = Main.initCrypto();
         PublicSigningKey.addProvider(PublicSigningKey.Type.Ed25519, crypto.signer);
         JvmThumbnailer.initJava();
         Server server = new Server();
-        ServerConnector connector = new ServerConnector(server);
+        HttpConfiguration httpConfig = new HttpConfiguration();
+        HttpConnectionFactory http = new HttpConnectionFactory(httpConfig);
+        ServerConnector connector;
+        if (tls.isPresent()) {
+            // the cert has no name for whatever host a client asked by
+            httpConfig.addCustomizer(new SecureRequestCustomizer(false));
+            SslContextFactory.Server ssl = new SslContextFactory.Server();
+            ssl.setKeyStore(tls.get());
+            ssl.setKeyStorePassword(new String(LocalTls.PASSWORD));
+            ssl.setKeyManagerPassword(new String(LocalTls.PASSWORD));
+            // one port for both, so clients already given the http address keep working
+            DetectorConnectionFactory detectTls = new DetectorConnectionFactory(
+                    new SslConnectionFactory(ssl, http.getProtocol()));
+            connector = new ServerConnector(server, detectTls, http);
+        } else
+            connector = new ServerConnector(server, http);
         connector.setHost("127.0.0.1");
         connector.setPort(port);
         server.setConnectors(new Connector[] {connector});
