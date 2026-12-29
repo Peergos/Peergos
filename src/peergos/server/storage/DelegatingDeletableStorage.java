@@ -76,6 +76,16 @@ public class DelegatingDeletableStorage implements DeletableContentAddressedStor
     }
 
     @Override
+    public Set<Cid> startDeleting(String batch, List<Cid> blocks) {
+        return target.startDeleting(batch, blocks);
+    }
+
+    @Override
+    public void finishDeleting(String batch) {
+        target.finishDeleting(batch);
+    }
+
+    @Override
     public boolean hasBlock(PublicKeyHash owner, Cid hash) {
         return target.hasBlock(owner, hash);
     }

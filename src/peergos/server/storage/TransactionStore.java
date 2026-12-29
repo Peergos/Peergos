@@ -19,4 +19,12 @@ public interface TransactionStore {
     List<Cid> getOpenTransactionBlocks(PublicKeyHash owner);
 
     void clearOldTransactions(PublicKeyHash owner, long cutoffUtcMillis);
+
+    /** Marks blocks a gc is about to delete, so a writer that registers one of them waits until finishDeleting.
+     *
+     * @return those of the blocks that are in an open transaction, which must not be deleted
+     */
+    Set<Cid> startDeleting(String batch, List<Cid> blocks);
+
+    void finishDeleting(String batch);
 }

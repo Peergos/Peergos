@@ -281,4 +281,14 @@ public class TransactionalIpfs extends DelegatingDeletableStorage {
     public void clearOldTransactions(PublicKeyHash owner, long cutoffMillis) {
         transactions.clearOldTransactions(owner, cutoffMillis);
     }
+
+    @Override
+    public Set<Cid> startDeleting(String batch, List<Cid> blocks) {
+        return transactions.startDeleting(batch, blocks);
+    }
+
+    @Override
+    public void finishDeleting(String batch) {
+        transactions.finishDeleting(batch);
+    }
 }

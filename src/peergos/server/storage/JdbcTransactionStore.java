@@ -2,6 +2,7 @@ package peergos.server.storage;
 
 import peergos.server.sql.*;
 import peergos.server.util.Logging;
+import peergos.server.util.Threads;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.Multihash;
@@ -21,6 +22,10 @@ public class JdbcTransactionStore implements TransactionStore {
     private static final int INSERT_COLUMNS = 4;
     // keep the bound parameter count per statement well below sqlite's limit of 32766
     private static final int MAX_INSERT_ROWS = 1_000;
+    // marks a gc left by crashing are ignored after this, and a gc never starts a deletion this long after marking
+    public static final long DELETION_MARK_STALE_MILLIS = 10 * 60_000;
+    public static final long DELETION_START_DEADLINE_MILLIS = DELETION_MARK_STALE_MILLIS / 2;
+    private static final long MAX_DELETION_WAIT_MILLIS = 60_000;
 
     private Supplier<Connection> conn;
     private final SqlSupplier commands;
@@ -49,6 +54,7 @@ public class JdbcTransactionStore implements TransactionStore {
 
         try (Connection conn = getConnection()) {
             commands.createTable(commands.createTransactionsTableCommand(), conn);
+            commands.createTable(commands.createGcDeletingTableCommand(), conn);
             try { // sqlite doesn't have an "if not exists" modifier on "add column"
                 commands.createTable(commands.ensureColumnExistsCommand("transactions", "time", commands.sqlInteger() + " DEFAULT 0"), conn);
             } catch (SQLException f) {
@@ -68,6 +74,11 @@ public class JdbcTransactionStore implements TransactionStore {
 
     @Override
     public void addBlock(Multihash hash, TransactionId tid, PublicKeyHash owner) {
+        insertBlock(hash, tid, owner);
+        awaitNotDeleting(List.of(hash));
+    }
+
+    private void insertBlock(Multihash hash, TransactionId tid, PublicKeyHash owner) {
         try (Connection conn = getConnection();
              PreparedStatement insert = conn.prepareStatement(commands.insertTransactionCommand(1))) {
             insert.clearParameters();
@@ -93,8 +104,95 @@ public class JdbcTransactionStore implements TransactionStore {
         // We can't use a transaction here because the sqlite connection is shared between all threads.
         for (int start = 0; start < hashes.size(); start += MAX_INSERT_ROWS) {
             int end = Math.min(start + MAX_INSERT_ROWS, hashes.size());
-            addBlocksChunk(hashes.subList(start, end), tidStr, ownerStr, now);
+            List<Multihash> chunk = hashes.subList(start, end);
+            addBlocksChunk(chunk, tidStr, ownerStr, now);
+            awaitNotDeleting(chunk);
         }
+    }
+
+    /** A gc marks blocks before checking them against open transactions, and a writer registers blocks before
+     *  checking for marks, each in its own committed statement, so at least one of them sees the other: the gc keeps
+     *  the block, or the writer waits for the deletion and stores the block after it.
+     */
+    private void awaitNotDeleting(List<? extends Multihash> hashes) {
+        long start = System.currentTimeMillis();
+        while (true) {
+            long now = System.currentTimeMillis();
+            if (! anyMarked(hashes, now - DELETION_MARK_STALE_MILLIS))
+                return;
+            if (now - start > MAX_DELETION_WAIT_MILLIS)
+                throw new IllegalStateException("Timed out waiting for garbage collection of a block being written");
+            Threads.sleep(100);
+        }
+    }
+
+    private boolean anyMarked(List<? extends Multihash> hashes, long markedAfter) {
+        try (Connection conn = getConnection();
+             PreparedStatement select = conn.prepareStatement("SELECT 1 FROM gc_deleting WHERE time > ? AND hash IN ("
+                     + placeholders(hashes.size()) + ") LIMIT 1;")) {
+            select.setLong(1, markedAfter);
+            for (int i = 0; i < hashes.size(); i++)
+                select.setString(i + 2, hashes.get(i).toString());
+            return select.executeQuery().next();
+        } catch (SQLException sqe) {
+            LOG.log(Level.WARNING, sqe.getMessage(), sqe);
+            throw new IllegalStateException(sqe);
+        }
+    }
+
+    @Override
+    public Set<Cid> startDeleting(String batch, List<Cid> blocks) {
+        long now = System.currentTimeMillis();
+        Set<Cid> pending = new HashSet<>();
+        for (int start = 0; start < blocks.size(); start += MAX_INSERT_ROWS) {
+            List<Cid> chunk = blocks.subList(start, Math.min(start + MAX_INSERT_ROWS, blocks.size()));
+            try (Connection conn = getConnection();
+                 PreparedStatement insert = conn.prepareStatement("INSERT INTO gc_deleting (batch, hash, time) VALUES "
+                         + SqlSupplier.valuePlaceholders(3, chunk.size()) + ";")) {
+                for (int i = 0; i < chunk.size(); i++) {
+                    insert.setString(3 * i + 1, batch);
+                    insert.setString(3 * i + 2, chunk.get(i).toString());
+                    insert.setLong(3 * i + 3, now);
+                }
+                insert.executeUpdate();
+            } catch (SQLException sqe) {
+                LOG.log(Level.WARNING, sqe.getMessage(), sqe);
+                throw new IllegalStateException(sqe);
+            }
+        }
+        for (int start = 0; start < blocks.size(); start += MAX_INSERT_ROWS) {
+            List<Cid> chunk = blocks.subList(start, Math.min(start + MAX_INSERT_ROWS, blocks.size()));
+            try (Connection conn = getConnection();
+                 PreparedStatement select = conn.prepareStatement("SELECT DISTINCT hash FROM transactions WHERE hash IN ("
+                         + placeholders(chunk.size()) + ");")) {
+                for (int i = 0; i < chunk.size(); i++)
+                    select.setString(i + 1, chunk.get(i).toString());
+                ResultSet rs = select.executeQuery();
+                while (rs.next())
+                    pending.add(Cid.decode(rs.getString(1)));
+            } catch (SQLException sqe) {
+                LOG.log(Level.WARNING, sqe.getMessage(), sqe);
+                throw new IllegalStateException(sqe);
+            }
+        }
+        return pending;
+    }
+
+    @Override
+    public void finishDeleting(String batch) {
+        try (Connection conn = getConnection();
+             PreparedStatement delete = conn.prepareStatement("DELETE FROM gc_deleting WHERE batch = ? OR time < ?;")) {
+            delete.setString(1, batch);
+            delete.setLong(2, System.currentTimeMillis() - DELETION_MARK_STALE_MILLIS);
+            delete.executeUpdate();
+        } catch (SQLException sqe) {
+            LOG.log(Level.WARNING, sqe.getMessage(), sqe);
+            throw new IllegalStateException(sqe);
+        }
+    }
+
+    private static String placeholders(int n) {
+        return String.join(",", Collections.nCopies(n, "?"));
     }
 
     private void addBlocksChunk(List<Multihash> hashes, String tidStr, String ownerStr, long now) {

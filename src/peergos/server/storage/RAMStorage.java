@@ -129,6 +129,17 @@ public class RAMStorage implements DeletableContentAddressedStorage {
     }
 
     @Override
+    public Set<Cid> startDeleting(String batch, List<Cid> blocks) {
+        Set<Cid> open = new HashSet<>(getOpenTransactionBlocks(null));
+        return blocks.stream()
+                .filter(open::contains)
+                .collect(Collectors.toSet());
+    }
+
+    @Override
+    public void finishDeleting(String batch) {}
+
+    @Override
     public CompletableFuture<List<Cid>> put(PublicKeyHash owner,
                                             PublicKeyHash writer,
                                             List<byte[]> signedHashes,

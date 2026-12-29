@@ -773,15 +773,35 @@ public class GarbageCollector {
                                                             SqliteBlockReachability reachability) {
         if (toDelete.isEmpty())
             return new Pair<>(0L, 0L);
-        long deletedCborBlocks = toDelete.stream().filter(v -> ! v.cid.isRaw()).count();
-        long deletedRawBlocks = toDelete.size() - deletedCborBlocks;
-        List<Cid> cids = toDelete.stream().map(v -> v.cid).toList();
-        // the user's cbor blocks are listed under each of its identities
-        for (PublicKeyHash identity : identities)
-            metadata.remove(identity, cids);
-        for (BlockVersion block : toDelete)
+        // A block written again after the last look at open transactions, e.g. a champ node returning to earlier bytes,
+        // must survive. Marking before checking for writers lets a writer on any server wait out the deletion.
+        String batch = UUID.randomUUID().toString();
+        long deadline = System.currentTimeMillis() + JdbcTransactionStore.DELETION_START_DEADLINE_MILLIS;
+        List<BlockVersion> deleted;
+        try {
+            Set<Cid> written = storage.startDeleting(batch, toDelete.stream().map(v -> v.cid).distinct().toList());
+            deleted = toDelete.stream()
+                    .filter(v -> ! written.contains(v.cid))
+                    .toList();
+            if (deleted.size() < toDelete.size())
+                LOG.info("Kept " + (toDelete.size() - deleted.size()) + " blocks written during GC");
+            if (! deleted.isEmpty()) {
+                List<Cid> cids = deleted.stream().map(v -> v.cid).toList();
+                // the user's cbor blocks are listed under each of its identities
+                for (PublicKeyHash identity : identities)
+                    metadata.remove(identity, cids);
+                if (! deleteBefore(deadline, () -> storage.bulkDelete(owner, deleted))) {
+                    LOG.warning("Skipped deleting " + deleted.size() + " blocks: rate limited past the deletion deadline");
+                    return new Pair<>(0L, 0L);
+                }
+            }
+        } finally {
+            storage.finishDeleting(batch);
+        }
+        for (BlockVersion block : deleted)
             reachability.removeBlock(block);
-        getWithBackoff(() -> {storage.bulkDelete(owner, toDelete); return true;});
+        long deletedCborBlocks = deleted.stream().filter(v -> ! v.cid.isRaw()).count();
+        long deletedRawBlocks = deleted.size() - deletedCborBlocks;
 
         long logEvery = Math.max(1_000, totalBlocksToDelete / 10);
         long updatedProgress = progress.addAndGet(toDelete.size());
@@ -854,6 +874,21 @@ public class GarbageCollector {
         if (isRoot)
             reachability.setReachable(queue, totalReachable);
         return true;
+    }
+
+    /** Writers ignore deletion marks once they are stale, so a deletion must not start after the deadline */
+    private static boolean deleteBefore(long deadline, Runnable delete) {
+        long sleep = 1000;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                delete.run();
+                return true;
+            } catch (RateLimitException e) {
+                Threads.sleep(Math.min(sleep, Math.max(0, deadline - System.currentTimeMillis())));
+                sleep *= 2;
+            }
+        }
+        return false;
     }
 
     private static <V> V getWithBackoff(Supplier<V> req) {

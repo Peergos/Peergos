@@ -214,6 +214,16 @@ public class FileContentAddressedStorage implements DeletableContentAddressedSto
     }
 
     @Override
+    public Set<Cid> startDeleting(String batch, List<Cid> blocks) {
+        return transactions.startDeleting(batch, blocks);
+    }
+
+    @Override
+    public void finishDeleting(String batch) {
+        transactions.finishDeleting(batch);
+    }
+
+    @Override
     public CompletableFuture<List<Cid>> put(PublicKeyHash owner,
                                             PublicKeyHash writer,
                                             List<byte[]> signedHashes,

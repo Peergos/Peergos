@@ -98,14 +98,16 @@ public class BulkCommitStorage extends DelegatingStorage {
                 .thenCompose(hashes -> updates(owner, commit, hashes)
                         .thenCompose(updates -> verifyBlockLists(owner, commit, hashes)
                                 .thenCompose(x -> verify(owner, commit, hashes, updates))
-                                .thenCompose(inCall -> {
+                                .thenCompose(verified -> {
+                                    Map<Cid, byte[]> inCall = verified.cborInCall;
                                     List<Registration> registered = registerNewWriters(owner, commit, updates, inCall);
                                     boolean[] landed = {false};
                                     // from a future, as a refusal is thrown before the transaction's future exists
                                     return Futures.of(true).thenCompose(x -> withTransaction(owner, commit.tid, commit.hasPointerUpdate(),
                                             // the transaction has to outlive the pointer update, or the blocks
                                             // it holds are collectable in the window before they are reachable
-                                            tid -> writeBlocks(owner, commit, updates, inCall, tid)
+                                            tid -> checkPresent(owner, verified.external, tid)
+                                                    .thenCompose(y -> writeBlocks(owner, commit, updates, inCall, tid))
                                                     .thenCompose(written -> {
                                                         List<SignedPointerUpdate> signed = commit.writers.stream()
                                                                 .flatMap(w -> w.pointer.stream())
@@ -189,7 +191,9 @@ public class BulkCommitStorage extends DelegatingStorage {
      *
      * @return the cbor blocks in the call, by hash
      */
-    private CompletableFuture<Map<Cid, byte[]>> verify(PublicKeyHash owner,
+    private record Verified(Map<Cid, byte[]> cborInCall, Set<Cid> external) {}
+
+    private CompletableFuture<Verified> verify(PublicKeyHash owner,
                                                        BulkCommit commit,
                                                        List<List<Cid>> hashes,
                                                        List<Optional<PointerUpdate>> updates) {
@@ -243,12 +247,22 @@ public class BulkCommitStorage extends DelegatingStorage {
             }
         }
 
+        return Futures.of(new Verified(cborInCall, external));
+    }
+
+    /** The blocks the commit links to but doesn't carry are registered in its transaction before they are checked,
+     *  so a gc either keeps them or has deleted them by the time they are checked.
+     */
+    private CompletableFuture<Boolean> checkPresent(PublicKeyHash owner, Set<Cid> external, TransactionId tid) {
+        if (external.isEmpty())
+            return Futures.of(true);
+        unfiltered.addToTransaction(owner, new ArrayList<>(external), tid);
         // in bulk: a move between writing spaces links every block it moves, which one at a time outlasts a gateway
         return unfiltered.getMissing(owner, external)
                 .thenApply(missing -> {
                     if (! missing.isEmpty())
                         throw new IllegalStateException("Bulk commit references a block we don't have: " + missing.iterator().next());
-                    return cborInCall;
+                    return true;
                 });
     }
 

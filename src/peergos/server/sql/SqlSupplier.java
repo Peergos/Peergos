@@ -114,7 +114,15 @@ public interface SqlSupplier {
     default String createTransactionsTableCommand() {
         return "CREATE TABLE IF NOT EXISTS transactions (" +
                 "tid varchar(64) not null, owner varchar(64) not null, hash varchar(64) not null, time " + sqlInteger()+");" +
-                "CREATE INDEX IF NOT EXISTS transactions_tid_index ON transactions (owner, tid);";
+                "CREATE INDEX IF NOT EXISTS transactions_tid_index ON transactions (owner, tid);" +
+                "CREATE INDEX IF NOT EXISTS transactions_hash_index ON transactions (hash);";
+    }
+
+    default String createGcDeletingTableCommand() {
+        return "CREATE TABLE IF NOT EXISTS gc_deleting (" +
+                "batch varchar(64) not null, hash varchar(64) not null, time " + sqlInteger() + " not null);" +
+                "CREATE INDEX IF NOT EXISTS gc_deleting_hash_index ON gc_deleting (hash);" +
+                "CREATE INDEX IF NOT EXISTS gc_deleting_batch_index ON gc_deleting (batch);";
     }
 
     default String createServerIdentitiesTableCommand() {
