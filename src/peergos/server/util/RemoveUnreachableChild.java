@@ -26,6 +26,9 @@ import java.util.stream.*;
  *  The child's own blocks are not touched: there is no pointer to reach them through, so whatever
  *  it held is already gone and only the reference to it can still be repaired.
  *
+ *  The same goes for a child whose writing space still has a pointer but no longer holds the child's own node, which
+ *  someone with write access to it can do.
+ *
  *  It also removes a link to a child in the parent's own writing space whose metadata is gone - what
  *  a delete that removed the child's data but not the parent's link to it leaves. That child can't be
  *  opened or deleted in the app either.
@@ -107,17 +110,22 @@ public class RemoveUnreachableChild {
                 toRemove.add(child.cap);
                 continue;
             }
-            PublicKeyHash childWriter = sameWriterNode.isPresent() ?
+            AbsoluteCapability target = sameWriterNode.isPresent() ?
                     linkTarget(context, parent, child.cap, sameWriterNode.get()) :
-                    child.cap.writer;
+                    child.cap;
+            PublicKeyHash childWriter = target.writer;
             if (childWriter.equals(parent.writer()))
                 throw new IllegalStateException(childName + " is reachable - it is in " + parentPath
                         + "'s writing space and its metadata is present. Delete it in the app rather than with this.");
-            if (pointerIsSet(context, childWriter))
-                throw new IllegalStateException(childName + " is reachable - its writing space " + childWriter
-                        + " still has a pointer. Delete it in the app rather than with this.");
-            System.out.println("Found " + parentPath.resolve(childName) + " in writing space " + childWriter
-                    + ", which has no pointer");
+            if (pointerIsSet(context, childWriter)) {
+                if (hasNode(context, parent, target))
+                    throw new IllegalStateException(childName + " is reachable - its writing space " + childWriter
+                            + " still has a pointer. Delete it in the app rather than with this.");
+                System.out.println("Found " + parentPath.resolve(childName) + " in writing space " + childWriter
+                        + ", which no longer holds its node");
+            } else
+                System.out.println("Found " + parentPath.resolve(childName) + " in writing space " + childWriter
+                        + ", which has no pointer");
             toRemove.add(child.cap);
             deadWriters.add(childWriter);
         }
@@ -149,15 +157,21 @@ public class RemoveUnreachableChild {
      *  the writer the parent names is the parent's own. Follow the link to the writer that matters.
      *  The link node is readable whatever state its target is in, which is what makes this work at all.
      */
-    private static PublicKeyHash linkTarget(UserContext context, FileWrapper parent, AbsoluteCapability childCap, CryptreeNode node) {
+    private static AbsoluteCapability linkTarget(UserContext context, FileWrapper parent, AbsoluteCapability childCap, CryptreeNode node) {
         NetworkAccess network = context.network;
         if (! node.getProperties(node.getParentKey(childCap.rBaseKey)).isLink)
-            return childCap.writer;
+            return childCap;
         Set<NamedAbsoluteCapability> targets = node
                 .getDirectChildrenCapabilities(childCap, parent.version, network).join();
         if (targets.size() != 1)
             throw new IllegalStateException("A link node should name exactly one target, not " + targets.size());
-        return targets.iterator().next().cap.writer;
+        return targets.iterator().next().cap;
+    }
+
+    private static boolean hasNode(UserContext context, FileWrapper parent, AbsoluteCapability cap) {
+        NetworkAccess network = context.network;
+        Snapshot version = parent.version.withWriter(cap.owner, cap.writer, network).join();
+        return network.getMetadata(version.get(cap.writer), cap).join().isPresent();
     }
 
     private static boolean pointerIsSet(UserContext context, PublicKeyHash writer) {

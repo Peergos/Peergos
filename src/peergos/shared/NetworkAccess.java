@@ -848,7 +848,7 @@ public class NetworkAccess {
                 .thenCompose(btreeValue -> {
                     if (btreeValue.isPresent()) {
                         return champStorage.get(cap.owner, (Cid) btreeValue.get(), bat)
-                                .thenApply(value -> value.map(cbor -> CryptreeNode.fromCbor(cbor, cap.rBaseKey, btreeValue.get())))
+                                .thenApply(value -> value.flatMap(cbor -> parseNode(cbor, cap, btreeValue.get())))
                                 .thenApply(res -> {
                                     if (res.isPresent())
                                         cache.putParsed(cacheKey, cap.rBaseKey, res.get());
@@ -858,6 +858,16 @@ public class NetworkAccess {
                     cache.putAbsent(cacheKey);
                     return CompletableFuture.completedFuture(Optional.empty());
                 });
+    }
+
+    /** A node its writer wrote malformed is treated as absent, as one that is missing is */
+    private static Optional<CryptreeNode> parseNode(CborObject cbor, AbsoluteCapability cap, Multihash hash) {
+        try {
+            return Optional.of(CryptreeNode.fromCbor(cbor, cap.rBaseKey, hash));
+        } catch (RuntimeException e) {
+            LOG.log(Level.WARNING, "Ignoring a malformed node", e);
+            return Optional.empty();
+        }
     }
 
     private CompletableFuture<List<Cid>> bulkUploadFragments(List<Fragment> fragments,

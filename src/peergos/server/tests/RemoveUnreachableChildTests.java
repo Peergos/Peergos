@@ -56,8 +56,9 @@ public class RemoveUnreachableChildTests {
         PublicKeyHash dead = context.getByPath(b).join().get().writer();
         emptyPointer(context, context.getByPath(b).join().get().signingPair());
 
-        // the parent is now unusable: listing it resolves the dead writer
-        Assert.assertTrue(listingFails(context, a));
+        // the parent still lists, without it, but its link to the dead writer stays until removed
+        Assert.assertEquals(Set.of("sibling"), listedNames(context, a));
+        Assert.assertTrue(linkedNames(context, a).contains("b"));
 
         Assert.assertTrue(RemoveUnreachableChild.removeUnreachableChild(context, a, "b", false));
 
@@ -144,7 +145,7 @@ public class RemoveUnreachableChildTests {
         emptyPointer(context, context.getByPath(b).join().get().signingPair());
 
         Assert.assertTrue(RemoveUnreachableChild.removeUnreachableChild(context, a, "b", true));
-        Assert.assertTrue("a dry run repaired the drive", listingFails(context, a));
+        Assert.assertTrue("a dry run repaired the drive", linkedNames(context, a).contains("b"));
     }
 
     /** Set a writing space's pointer to empty, which is what an interrupted revocation leaves. */
@@ -174,6 +175,12 @@ public class RemoveUnreachableChildTests {
         FileWrapper folder = context.getByPath(dir).join().get();
         return folder.getChildrenCapabilities(crypto.hasher, context.network).join().stream()
                 .map(c -> c.name.name)
+                .collect(java.util.stream.Collectors.toSet());
+    }
+
+    private static Set<String> listedNames(UserContext context, Path dir) {
+        return context.getByPath(dir).join().get().getChildren(crypto.hasher, context.network).join().stream()
+                .map(FileWrapper::getName)
                 .collect(java.util.stream.Collectors.toSet());
     }
 
