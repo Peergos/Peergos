@@ -429,7 +429,8 @@ public class FileContentAddressedStorage implements DeletableContentAddressedSto
 
     @Override
     public CompletableFuture<BlockMetadata> getBlockMetadata(PublicKeyHash owner, Cid block) {
-        return getRaw(Arrays.asList(id().join()), owner, block, Optional.empty(), ourId, hasher, true)
+        // our own accounting, which has no BAT: refused, it would skip a revocation after an identity change
+        return getRaw(Arrays.asList(id().join()), owner, block, Optional.empty(), ourId, hasher, false, true)
                 .thenApply(rawOpt -> BlockMetadataStore.extractMetadata(block, rawOpt.get()));
     }
 
