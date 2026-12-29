@@ -5,6 +5,7 @@ import peergos.shared.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.display.*;
+import peergos.shared.io.ipfs.*;
 import peergos.shared.messaging.messages.*;
 import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
@@ -211,10 +212,10 @@ public class ChatController {
     public CompletableFuture<ChatController> mergeMessages(String username,
                                                            MessageStore mirrorStore) {
         Member mirrorHost = state.getMember(username);
-        return applyAndCommit((chat, ourStore) -> chat.merge(chatUuid, mirrorHost.id, context.signer, mirrorStore, context.network.dhtClient, context.crypto), username);
+        return applyAndCommit((chat, ourStore) -> chat.merge(chatUuid, mirrorHost.id, context.signer, mirrorStore, context.network.coreNode, context.network.dhtClient, context.crypto), username);
     }
 
-    private CompletableFuture<Snapshot> copyFile(FileWrapper dir, Path sourcePath, String mirrorUsername, Snapshot v, Committer c) {
+    private CompletableFuture<Snapshot> copyFile(FileWrapper dir, Path sourcePath, Multihash contentHash, String mirrorUsername, Snapshot v, Committer c) {
         // Try copying file from source first, and then fallback to mirror we are currently merging
         return Futures.asyncExceptionally(() -> context.getByPath(sourcePath.toString(), v),
                         t -> Futures.of(Optional.<FileWrapper>empty()))
@@ -236,10 +237,19 @@ public class ChatController {
                     // A media file's name is unique, so one already there is this file, mirrored before or our own
                     // named back at us: skipped, or the merge would fail on it now and at every later merge of this chat.
                     return f.getInputStream(f.version.get(f.writer()), context.network, context.crypto, x -> {})
-                            .thenCompose(r -> dir.uploadFileSection(v, c, f.getName(), r, false, 0, f.getSize(),
-                                    Optional.empty(), true, false, false, context.network, context.crypto, () -> false, x -> {},
-                                    context.crypto.random.randomBytes(RelativeCapability.MAP_KEY_LENGTH), Optional.empty(),
-                                    Optional.of(Bat.random(context.crypto.random)), dir.mirrorBatId()));
+                            .thenCompose(r -> hasher.hashFromStream(r, f.getSize())
+                                    .thenCompose(h -> r.reset().thenApply(r2 -> new Pair<>(r2, h))))
+                            .thenCompose(p -> {
+                                if (! p.right.equals(contentHash)) {
+                                    LOG.warning("Not copying a chat attachment that doesn't match its hash");
+                                    return Futures.of(v);
+                                }
+                                AsyncReader r = p.left;
+                                return dir.uploadFileSection(v, c, f.getName(), r, false, 0, f.getSize(),
+                                        Optional.empty(), true, false, false, context.network, context.crypto, () -> false, x -> {},
+                                        context.crypto.random.randomBytes(RelativeCapability.MAP_KEY_LENGTH), Optional.empty(),
+                                        Optional.of(Bat.random(context.crypto.random)), dir.mirrorBatId());
+                            });
                 });
     }
 
@@ -283,7 +293,7 @@ public class ChatController {
         return context.getByPath(context.username, in)
                 .thenApply(Optional::get)
                 .thenCompose(home -> home.getOrMkdirs(mediaFileParentPath, false, home.mirrorBatId(), context.network, context.crypto, in, committer))
-                .thenCompose(dir -> copyFile(dir.right, sourcePath, currentMirrorUsername, dir.left, committer));
+                .thenCompose(dir -> copyFile(dir.right, sourcePath, ref.contentHash, currentMirrorUsername, dir.left, committer));
     }
 
     private CompletableFuture<Snapshot> overwriteState(FileWrapper root, Chat c, Snapshot v, Committer com) {
