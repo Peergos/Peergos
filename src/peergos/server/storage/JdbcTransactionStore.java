@@ -297,10 +297,13 @@ public class JdbcTransactionStore implements TransactionStore {
 
     public void clearOldTransactions(PublicKeyHash owner, long cutoffMillis) {
         try (Connection conn = getConnection();
-             PreparedStatement delete = conn.prepareStatement(DELETE_OLD_TRANSACTIONS)) {
-            delete.setLong(1, cutoffMillis);
-            delete.setString(2, owner.toString());
-            delete.executeUpdate();
+             PreparedStatement delete = conn.prepareStatement(DELETE_OLD_TRANSACTIONS);
+             PreparedStatement stopped = conn.prepareStatement("DELETE FROM gc_collecting WHERE time < ? AND owner = ?;")) {
+            for (PreparedStatement s : List.of(delete, stopped)) { // stopped: left by a gc that ended before it finished
+                s.setLong(1, cutoffMillis);
+                s.setString(2, owner.toString());
+                s.executeUpdate();
+            }
         } catch (SQLException sqe) {
             LOG.log(Level.WARNING, sqe.getMessage(), sqe);
         }
