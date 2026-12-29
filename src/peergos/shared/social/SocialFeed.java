@@ -192,7 +192,7 @@ public class SocialFeed {
                 .collect(Collectors.toList()))
                 .thenCompose(retrieved -> {
                     Map<String, List<Triple<SharedItem, FileWrapper, SocialPost>>> commentsOnOurs = retrieved.stream()
-                            .filter(t -> t.right.parent.map(p -> p.path.startsWith("/" + context.username)).orElse(false))
+                            .filter(t -> t.right.parent.map(p -> p.path.startsWith("/" + context.username + "/")).orElse(false))
                             .collect(Collectors.groupingBy(t -> t.right.parent.get().path));
                     return Futures.reduceAll(commentsOnOurs.entrySet().stream(), v,
                             (s, e) -> mergeCommentsIntoParent(e.getKey(), e.getValue(), s, c),
