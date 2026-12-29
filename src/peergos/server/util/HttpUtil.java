@@ -19,6 +19,18 @@ public class HttpUtil {
      *  body, so the read itself has to be bounded or a body of any size will be parsed into memory. */
     public static final int MAX_CONTROL_BODY_SIZE = 1024 * 1024;
 
+    /** The other address of localhost: browsers and file managers try it before 127.0.0.1, so a local server has to
+     *  answer there too, or another program can. Empty without ipv6, and on Android, where the app holds it itself. */
+    public static Optional<InetAddress> ipv6Localhost() {
+        try {
+            InetAddress address = InetAddress.getByName("::1");
+            boolean isAndroid = "The Android Project".equals(System.getProperty("java.vm.vendor"));
+            return isAndroid || NetworkInterface.getByInetAddress(address) == null ? Optional.empty() : Optional.of(address);
+        } catch (IOException e) {
+            return Optional.empty();
+        }
+    }
+
     public static boolean allowedQuery(HttpExchange exchange, boolean isPublicServer) {
         // only allow http POST requests unless we are a public server (not localhost)
         if (! exchange.getRequestMethod().equals("POST") && ! isPublicServer) {
