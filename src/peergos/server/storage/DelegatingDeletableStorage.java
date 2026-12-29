@@ -86,8 +86,8 @@ public class DelegatingDeletableStorage implements DeletableContentAddressedStor
     }
 
     @Override
-    public void startCollecting(PublicKeyHash owner, String gc) {
-        target.startCollecting(owner, gc);
+    public void markCollecting(PublicKeyHash owner, String gc) {
+        target.markCollecting(owner, gc);
     }
 
     @Override

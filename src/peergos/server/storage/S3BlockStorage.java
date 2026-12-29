@@ -1555,8 +1555,8 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
     }
 
     @Override
-    public void startCollecting(PublicKeyHash owner, String gc) {
-        transactions.startCollecting(owner, gc);
+    public void markCollecting(PublicKeyHash owner, String gc) {
+        transactions.markCollecting(owner, gc);
     }
 
     @Override

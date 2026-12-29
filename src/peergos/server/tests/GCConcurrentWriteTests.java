@@ -185,4 +185,33 @@ public class GCConcurrentWriteTests {
         written.get(10, TimeUnit.SECONDS);
         assertKeptThenCollected(s, again);
     }
+
+    @Test
+    public void aStoppedGcStopsKeepingClosedTransactions() throws Exception {
+        Supplier<Connection> db = getDb();
+        JdbcTransactionStore store = JdbcTransactionStore.build(db, new SqliteCommands());
+        PublicKeyHash owner = new PublicKeyHash(new Cid(1, Cid.Codec.DagCbor, Multihash.Type.sha2_256, crypto.random.randomBytes(32)));
+        Cid block = new Cid(1, Cid.Codec.Raw, Multihash.Type.sha2_256, crypto.random.randomBytes(32));
+
+        store.markCollecting(owner, "gc");
+        TransactionId kept = store.startTransaction(owner);
+        store.addBlock(block, kept, owner);
+        store.closeTransaction(owner, kept);
+        Assert.assertEquals("closed during a gc, so kept", List.of(block), store.getOpenTransactionBlocks(owner));
+
+        // the gc stopped without finishing, and its mark has gone stale
+        try (PreparedStatement age = db.get().prepareStatement("UPDATE gc_collecting SET time = 0;")) {
+            age.executeUpdate();
+        }
+        TransactionId after = store.startTransaction(owner);
+        Cid other = new Cid(1, Cid.Codec.Raw, Multihash.Type.sha2_256, crypto.random.randomBytes(32));
+        store.addBlock(other, after, owner);
+        store.closeTransaction(owner, after);
+        Assert.assertEquals("a stale mark keeps nothing", List.of(block), store.getOpenTransactionBlocks(owner));
+
+        // the next gc of the owner drops what the stopped one kept
+        store.markCollecting(owner, "next");
+        Assert.assertTrue(store.getOpenTransactionBlocks(owner).isEmpty());
+        store.finishCollecting(owner, "next");
+    }
 }

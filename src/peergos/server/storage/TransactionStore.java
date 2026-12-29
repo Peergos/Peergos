@@ -29,8 +29,9 @@ public interface TransactionStore {
 
     void finishDeleting(String batch);
 
-    /** While any gc collects the owner, closing a transaction leaves its blocks visible as pending */
-    void startCollecting(PublicKeyHash owner, String gc);
+    /** While any gc collects the owner, closing a transaction leaves its blocks visible as pending. A gc calls this
+     *  again well within JdbcTransactionStore.COLLECTING_STALE_MILLIS, or its mark is ignored. */
+    void markCollecting(PublicKeyHash owner, String gc);
 
     void finishCollecting(PublicKeyHash owner, String gc);
 }

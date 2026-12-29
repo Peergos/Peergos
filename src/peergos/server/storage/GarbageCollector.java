@@ -503,8 +503,10 @@ public class GarbageCollector {
         // A write can commit its pointer and close its transaction after our last pointer read, so its rows must
         // stay visible to the deletion checks until we finish.
         String gc = UUID.randomUUID().toString();
-        for (PublicKeyHash identity : identities.get())
-            storage.startCollecting(identity, gc);
+        Heartbeat heartbeat = new Heartbeat(() -> {
+            for (PublicKeyHash identity : identities.get())
+                storage.markCollecting(identity, gc);
+        });
         try {
             for (PublicKeyHash identity : identities.get())
                 storage.clearOldTransactions(identity, System.currentTimeMillis() - 24*3600*1000L);
@@ -620,7 +622,7 @@ public class GarbageCollector {
             AtomicLong progressCounter = new AtomicLong(0);
             List<ForkJoinTask<Pair<Long, Long>>> futures = new ArrayList<>();
             reachability.getUnreachable(toDel -> futures.add(pool.submit(() ->
-                    deleteUnreachableBlocks(owner, identities.get(), toDel, progressCounter, cborDelCount.get() + rawDelCount.get(), storage, metadata, reachability))));
+                    deleteUnreachableBlocks(owner, identities.get(), toDel, progressCounter, cborDelCount.get() + rawDelCount.get(), storage, metadata, reachability, heartbeat))));
             Pair<Long, Long> deleted = futures.stream()
                     .map(ForkJoinTask::join)
                     .reduce((a, b) -> new Pair<>(a.left + b.left, a.right + b.right))
@@ -649,6 +651,7 @@ public class GarbageCollector {
             LOG.info("GC complete. Freed " + deletedCborBlocks + " cbor blocks and " + deletedRawBlocks +
                     " raw blocks, total duration: " + (t8 - t7 + t6 - t0) / 1_000_000_000 + "s, metadata.compact took " + (t9 - t8) / 1_000_000_000 + "s");
         } finally {
+            heartbeat.close();
             for (PublicKeyHash identity : identities.get())
                 storage.finishCollecting(identity, gc);
         }
@@ -780,13 +783,19 @@ public class GarbageCollector {
                                                             long totalBlocksToDelete,
                                                             DeletableContentAddressedStorage storage,
                                                             BlockMetadataStore metadata,
-                                                            SqliteBlockReachability reachability) {
+                                                            SqliteBlockReachability reachability,
+                                                            Heartbeat heartbeat) {
         if (toDelete.isEmpty())
             return new Pair<>(0L, 0L);
+        if (heartbeat.safeUntil() <= System.currentTimeMillis()) {
+            LOG.warning("Skipped deleting " + toDelete.size() + " blocks: this gc's collecting mark may have gone stale");
+            return new Pair<>(0L, 0L);
+        }
         // A block written again after the last look at open transactions, e.g. a champ node returning to earlier bytes,
         // must survive. Marking before checking for writers lets a writer on any server wait out the deletion.
         String batch = UUID.randomUUID().toString();
-        long deadline = System.currentTimeMillis() + JdbcTransactionStore.DELETION_START_DEADLINE_MILLIS;
+        long deadline = Math.min(System.currentTimeMillis() + JdbcTransactionStore.DELETION_START_DEADLINE_MILLIS,
+                heartbeat.safeUntil());
         List<BlockVersion> deleted;
         try {
             Set<Cid> written = storage.startDeleting(batch, identities, toDelete.stream().map(v -> v.cid).distinct().toList());
@@ -884,6 +893,51 @@ public class GarbageCollector {
         if (isRoot)
             reachability.setReachable(queue, totalReachable);
         return true;
+    }
+
+    /** Keeps this gc's gc_collecting rows fresh. Writers ignore stale ones and drop closed transactions' rows, which
+     *  the deletion checks rely on, so deleting is only safe while the rows have never been close to stale. */
+    static class Heartbeat implements AutoCloseable {
+        private static final long INTERVAL_MILLIS = 60_000;
+        private static final long SAFE_MILLIS = JdbcTransactionStore.COLLECTING_STALE_MILLIS / 2;
+        private final Runnable refresh;
+        private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "GC-heartbeat");
+            t.setDaemon(true);
+            return t;
+        });
+        private volatile long lastBeat;
+        private volatile boolean lapsed = false;
+
+        Heartbeat(Runnable refresh) {
+            this.refresh = refresh;
+            lastBeat = System.currentTimeMillis();
+            refresh.run();
+            timer.scheduleWithFixedDelay(this::beat, INTERVAL_MILLIS, INTERVAL_MILLIS, TimeUnit.MILLISECONDS);
+        }
+
+        private void beat() {
+            long start = System.currentTimeMillis();
+            try {
+                refresh.run();
+            } catch (Exception e) {
+                LOG.log(Level.WARNING, "Couldn't refresh the gc's collecting mark: " + e.getMessage(), e);
+                return;
+            }
+            if (start - lastBeat > SAFE_MILLIS)
+                lapsed = true;
+            lastBeat = start;
+        }
+
+        /** @return when deleting stops being safe */
+        long safeUntil() {
+            return lapsed ? 0 : lastBeat + SAFE_MILLIS;
+        }
+
+        @Override
+        public void close() {
+            timer.shutdownNow();
+        }
     }
 
     /** Writers ignore deletion marks once they are stale, so a deletion must not start after the deadline */

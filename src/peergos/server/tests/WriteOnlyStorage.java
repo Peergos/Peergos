@@ -89,7 +89,7 @@ public class WriteOnlyStorage implements DeletableContentAddressedStorage {
     public void finishDeleting(String batch) {}
 
     @Override
-    public void startCollecting(PublicKeyHash owner, String gc) {}
+    public void markCollecting(PublicKeyHash owner, String gc) {}
 
     @Override
     public void finishCollecting(PublicKeyHash owner, String gc) {}

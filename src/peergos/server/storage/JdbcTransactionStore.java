@@ -27,6 +27,8 @@ public class JdbcTransactionStore implements TransactionStore {
     public static final long DELETION_MARK_STALE_MILLIS = 10 * 60_000;
     public static final long DELETION_START_DEADLINE_MILLIS = DELETION_MARK_STALE_MILLIS / 2;
     private static final long MAX_DELETION_WAIT_MILLIS = 60_000;
+    // a gc refreshes its gc_collecting rows well within this, so older ones are left by a gc that stopped
+    public static final long COLLECTING_STALE_MILLIS = 10 * 60_000;
 
     private Supplier<Connection> conn;
     private final SqlSupplier commands;
@@ -247,8 +249,9 @@ public class JdbcTransactionStore implements TransactionStore {
 
     private boolean isCollecting(PublicKeyHash owner) {
         try (Connection conn = getConnection();
-             PreparedStatement select = conn.prepareStatement("SELECT 1 FROM gc_collecting WHERE owner = ? LIMIT 1;")) {
+             PreparedStatement select = conn.prepareStatement("SELECT 1 FROM gc_collecting WHERE owner = ? AND time > ? LIMIT 1;")) {
             select.setString(1, owner.toString());
+            select.setLong(2, System.currentTimeMillis() - COLLECTING_STALE_MILLIS);
             return select.executeQuery().next();
         } catch (SQLException sqe) {
             LOG.log(Level.WARNING, sqe.getMessage(), sqe);
@@ -257,13 +260,25 @@ public class JdbcTransactionStore implements TransactionStore {
     }
 
     @Override
-    public void startCollecting(PublicKeyHash owner, String gc) {
+    public void markCollecting(PublicKeyHash owner, String gc) {
+        long now = System.currentTimeMillis();
+        try (Connection conn = getConnection();
+             PreparedStatement refresh = conn.prepareStatement("UPDATE gc_collecting SET time = ? WHERE gc = ? AND owner = ?;")) {
+            refresh.setLong(1, now);
+            refresh.setString(2, gc);
+            refresh.setString(3, owner.toString());
+            if (refresh.executeUpdate() > 0)
+                return;
+        } catch (SQLException sqe) {
+            LOG.log(Level.WARNING, sqe.getMessage(), sqe);
+            throw new IllegalStateException(sqe);
+        }
         deleteClosedIfNotCollecting(owner);
         try (Connection conn = getConnection();
              PreparedStatement insert = conn.prepareStatement("INSERT INTO gc_collecting (gc, owner, time) VALUES (?, ?, ?);")) {
             insert.setString(1, gc);
             insert.setString(2, owner.toString());
-            insert.setLong(3, System.currentTimeMillis());
+            insert.setLong(3, now);
             insert.executeUpdate();
         } catch (SQLException sqe) {
             LOG.log(Level.WARNING, sqe.getMessage(), sqe);
@@ -289,9 +304,10 @@ public class JdbcTransactionStore implements TransactionStore {
     private void deleteClosedIfNotCollecting(PublicKeyHash owner) {
         try (Connection conn = getConnection();
              PreparedStatement delete = conn.prepareStatement("DELETE FROM transactions WHERE owner = ? AND closed IS NOT NULL " +
-                     "AND NOT EXISTS (SELECT 1 FROM gc_collecting WHERE owner = ?);")) {
+                     "AND NOT EXISTS (SELECT 1 FROM gc_collecting WHERE owner = ? AND time > ?);")) {
             delete.setString(1, owner.toString());
             delete.setString(2, owner.toString());
+            delete.setLong(3, System.currentTimeMillis() - COLLECTING_STALE_MILLIS);
             delete.executeUpdate();
         } catch (SQLException sqe) {
             LOG.log(Level.WARNING, sqe.getMessage(), sqe);
