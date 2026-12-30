@@ -64,7 +64,8 @@ public class BufferedStorage extends DelegatingStorage {
     @Override
     public Optional<byte[]> getLocal(Cid hash) {
         OpLog.BlockWrite b = buffered(hash);
-        return b != null ? Optional.of(b.block) : target.getLocal(hash);
+        byte[] held = b != null ? b.block : recentlyCommitted(hash);
+        return held != null ? Optional.of(held) : target.getLocal(hash);
     }
 
     /** A block we hold, whether it is still awaiting a commit or already in one that is in flight. */
