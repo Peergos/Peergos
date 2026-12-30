@@ -3579,6 +3579,8 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                             Snapshot version,
                                                             Committer committer) {
         int batchSize = Math.max(1, CryptreeNode.getMaxChildLinksPerBlob());
+        // in name order, so each batch into a directory tree touches only the nodes its names sort into
+        children.sort(Comparator.comparing(FileWrapper::getName));
         List<List<FileWrapper>> batches = new ArrayList<>();
         for (int i = 0; i < children.size(); i += batchSize)
             batches.add(children.subList(i, Math.min(children.size(), i + batchSize)));
