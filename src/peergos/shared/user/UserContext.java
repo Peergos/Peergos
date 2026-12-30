@@ -2833,7 +2833,13 @@ public class UserContext {
                 .thenCompose(links -> Futures.reduceAll(links.stream()
                                 .filter(l -> l.props.expiry.isPresent() && l.props.expiry.get().isBefore(now))
                                 .collect(Collectors.toList()), 0,
-                        (n, l) -> deleteSecretLinkFrom(l.props.label, Arrays.asList(l.paths())).thenApply(x -> n + 1),
+                        // one that can't be deleted mustn't keep the others open
+                        (n, l) -> Futures.asyncExceptionally(
+                                () -> deleteSecretLinkFrom(l.props.label, Arrays.asList(l.paths())).thenApply(x -> n + 1),
+                                t -> {
+                                    LOG.log(Level.WARNING, "Couldn't delete an expired secret link", t);
+                                    return Futures.of(n);
+                                }),
                         (a, b) -> b));
     }
 
