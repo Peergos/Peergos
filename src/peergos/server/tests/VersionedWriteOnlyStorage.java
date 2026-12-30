@@ -100,6 +100,20 @@ public class VersionedWriteOnlyStorage implements DeletableContentAddressedStora
     }
 
     @Override
+    public Set<Cid> startDeleting(String batch, Set<PublicKeyHash> owners, List<Cid> blocks) {
+        return Set.of();
+    }
+
+    @Override
+    public void finishDeleting(String batch) {}
+
+    @Override
+    public void markCollecting(PublicKeyHash owner, String gc) {}
+
+    @Override
+    public void finishCollecting(PublicKeyHash owner, String gc) {}
+
+    @Override
     public boolean hasBlock(PublicKeyHash owner, Cid hash) {
         return storage.get(owner).containsKey(hash);
     }

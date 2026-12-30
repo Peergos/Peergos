@@ -1544,6 +1544,26 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
         transactions.clearOldTransactions(owner, cutoffMillis);
     }
 
+    @Override
+    public Set<Cid> startDeleting(String batch, Set<PublicKeyHash> owners, List<Cid> blocks) {
+        return transactions.startDeleting(batch, owners, blocks);
+    }
+
+    @Override
+    public void finishDeleting(String batch) {
+        transactions.finishDeleting(batch);
+    }
+
+    @Override
+    public void markCollecting(PublicKeyHash owner, String gc) {
+        transactions.markCollecting(owner, gc);
+    }
+
+    @Override
+    public void finishCollecting(PublicKeyHash owner, String gc) {
+        transactions.finishCollecting(owner, gc);
+    }
+
     private void collectGarbage(JdbcIpnsAndSocial pointers,
                                 UsageStore usage,
                                 CoreNode core,
@@ -2344,8 +2364,10 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
             if (! hasBulkDeleteError.get())
                 System.out.println("Falling back to parallel individual block deletes... (B2 doesn't implement bulk delete)" + e.getMessage());
             hasBulkDeleteError.set(true);
-            for (BlockVersion version : versions) {
-                new Thread(() -> delete(owner, version)).start();
+            // waited for, as the gc lifts its deletion marks when this returns
+            try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+                for (BlockVersion version : versions)
+                    executor.submit(() -> delete(owner, version));
             }
             return;
         }
