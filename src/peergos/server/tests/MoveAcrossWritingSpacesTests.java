@@ -136,6 +136,23 @@ public class MoveAcrossWritingSpacesTests {
         Assert.assertArrayEquals(data, read(fresh, t.resolve("renamed/a.txt")));
     }
 
+    /** The web interface renames with the parent an earlier change returned, which doesn't know the folder's writer. */
+    @Test(timeout = 60_000)
+    public void folderWithItsOwnWriterCanBeRenamedWithTheParentAChangeReturned() {
+        UserContext owner = signIn("mr" + suffix());
+        Path home = PathUtil.get(owner.username);
+        mkdir(owner, home, "f");
+        mkdir(owner, home, "t");
+        Path f = home.resolve("f"), t = home.resolve("t");
+        LinkProperties link = owner.createSecretLink(f.toString(), true, Optional.empty(), Optional.empty(), "", false).join();
+        owner.deleteSecretLink(link.label, f, true).join();
+        move(owner, f, t, "f");
+
+        FileWrapper parent = owner.getByPath(t).join().get().mkdir("other", owner.network, false, owner.mirrorBatId(), crypto).join();
+        parent.getChild("f", crypto.hasher, owner.network).join().get().rename("renamed", parent, t.resolve("f"), owner).join();
+        Assert.assertTrue(signIn(owner.username).getByPath(t.resolve("renamed")).join().isPresent());
+    }
+
     @Test
     public void writingSpaceNestedInTheMovedFolderKeepsItsShareAndOutlivesTheOldOne() {
         UserContext owner = signIn("mn" + suffix());

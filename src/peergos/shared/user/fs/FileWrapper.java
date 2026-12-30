@@ -2946,7 +2946,10 @@ public class FileWrapper {
         return network.synchronizer.applyComplexUpdate(owner(), signer,
                 // the parent's listing is written too, and a folder that kept its own writer can be in it with no link
                 (initial, committer) -> initial.withWriter(owner(), parent.writer(), network).thenCompose(s -> parent.getUpdated(s, network)
-                        .thenCompose(freshParent -> freshParent.getChildren(new HashSet<>(Arrays.asList(oldName, newFilename)), network.hasher, network, true)
+                        // from the versions we hold the lock on, and the folder itself, as it is writable, not a friend's shares
+                        .thenCompose(freshParent -> freshParent.withTrieNodeOpt(Optional.empty())
+                                .withVersion(freshParent.version.mergeAndOverwriteWith(s))
+                                .getChildren(new HashSet<>(Arrays.asList(oldName, newFilename)), network.hasher, network, true)
                                 .thenCompose(found -> {
                                     if (found.stream().anyMatch(f -> f.getName().equals(newFilename)))
                                         throw new IllegalStateException("Cannot rename, child already exists with name: " + newFilename);
