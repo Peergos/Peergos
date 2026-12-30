@@ -73,6 +73,8 @@ public class DirTree {
         public final Optional<byte[]> levelKey;
         // the chunk a conversion left at the old chain's end, which a delete of the directory removes
         public final Optional<Pair<byte[], Optional<Bat>>> blocker;
+        // fields a later version added, kept when this one rewrites the node
+        public final SortedMap<String, Cborable> unknown;
 
         public NodeData(int level,
                         List<NamedRelativeCapability> entries,
@@ -82,6 +84,18 @@ public class DirTree {
                         Optional<Integer> base,
                         Optional<byte[]> levelKey,
                         Optional<Pair<byte[], Optional<Bat>>> blocker) {
+            this(level, entries, children, allocated, free, base, levelKey, blocker, new TreeMap<>());
+        }
+
+        public NodeData(int level,
+                        List<NamedRelativeCapability> entries,
+                        List<Integer> children,
+                        Optional<Integer> allocated,
+                        List<Integer> free,
+                        Optional<Integer> base,
+                        Optional<byte[]> levelKey,
+                        Optional<Pair<byte[], Optional<Bat>>> blocker,
+                        SortedMap<String, Cborable> unknown) {
             if (children.size() != entries.size() + 1)
                 throw new IllegalStateException("A directory tree node needs one more child than entries");
             this.level = level;
@@ -92,6 +106,7 @@ public class DirTree {
             this.base = base;
             this.levelKey = levelKey;
             this.blocker = blocker;
+            this.unknown = unknown;
         }
 
         public static NodeData empty() {
@@ -113,7 +128,7 @@ public class DirTree {
                             .map(r -> new NamedRelativeCapability(e.name, r.cap, r.isDir, r.mimetype, r.created))
                             .orElseGet(() -> relative(newUs, e.toAbsolute(us))))
                     .collect(Collectors.toList());
-            return new NodeData(level, updated, children, allocated, free, base, levelKey, Optional.empty());
+            return new NodeData(level, updated, children, allocated, free, base, levelKey, Optional.empty(), unknown);
         }
 
         public GTree.Node<NamedRelativeCapability> toNode(int id) {
@@ -129,14 +144,15 @@ public class DirTree {
                                         List<Integer> free,
                                         Optional<Integer> base,
                                         Optional<byte[]> levelKey,
-                                        Optional<Pair<byte[], Optional<Bat>>> blocker) {
+                                        Optional<Pair<byte[], Optional<Bat>>> blocker,
+                                        SortedMap<String, Cborable> unknown) {
             return new NodeData(n.level, new ArrayList<>(n.values), new ArrayList<>(n.children), allocated, free, base,
-                    levelKey, blocker);
+                    levelKey, blocker, unknown);
         }
 
         @Override
         public CborObject toCbor() {
-            SortedMap<String, Cborable> state = new TreeMap<>();
+            SortedMap<String, Cborable> state = new TreeMap<>(unknown);
             state.put("v", new CborObject.CborLong(level));
             state.put("c", new CborObject.CborList(entries));
             state.put("i", new CborObject.CborList(children.stream()
@@ -156,6 +172,8 @@ public class DirTree {
             return CborObject.CborMap.build(state);
         }
 
+        private static final Set<String> KNOWN = Set.of("v", "c", "i", "a", "B", "k", "f", "b", "bb");
+
         public static NodeData fromCbor(Cborable cbor) {
             if (! (cbor instanceof CborObject.CborMap))
                 throw new IllegalStateException("Incorrect cbor for DirTree.NodeData: " + cbor);
@@ -169,8 +187,12 @@ public class DirTree {
             Optional<Pair<byte[], Optional<Bat>>> blocker = m.containsKey("b") ?
                     Optional.of(new Pair<>(m.getByteArray("b"), m.containsKey("bb") ? Optional.of(m.get("bb", Bat::fromCbor)) : Optional.empty())) :
                     Optional.empty();
+            SortedMap<String, Cborable> unknown = new TreeMap<>();
+            for (String key : m.keySet())
+                if (! KNOWN.contains(key))
+                    unknown.put(key, m.get(key));
             return new NodeData((int) m.getLong("v"), m.getList("c", NamedRelativeCapability::fromCbor),
-                    m.getList("i", c -> (int) ((CborObject.CborLong) c).value), allocated, free, base, levelKey, blocker);
+                    m.getList("i", c -> (int) ((CborObject.CborLong) c).value), allocated, free, base, levelKey, blocker, unknown);
         }
     }
 
@@ -190,6 +212,7 @@ public class DirTree {
     private final NetworkAccess network;
     private final Map<Integer, CryptreeNode> raw = new HashMap<>();
     private final Map<Integer, GTree.Node<NamedRelativeCapability>> nodes = new HashMap<>();
+    private final Map<Integer, SortedMap<String, Cborable>> unknownFields = new HashMap<>();
     private final Map<Integer, Pair<byte[], Optional<Bat>>> locations = new ConcurrentHashMap<>();
     private final int allocated;
     private final List<Integer> free;
@@ -212,6 +235,7 @@ public class DirTree {
         this.blocker = rootData.blocker;
         raw.put(ROOT, root);
         nodes.put(ROOT, rootData.toNode(ROOT));
+        unknownFields.put(ROOT, rootData.unknown);
     }
 
     /** The chunk a conversion left at the end of the directory's old chain, if any. */
@@ -429,6 +453,7 @@ public class DirTree {
                                                     synchronized (nodes) {
                                                         raw.put(id, rc.fileAccess);
                                                         nodes.put(id, data.toNode(id));
+                                                        unknownFields.put(id, data.unknown);
                                                     }
                                                     return true;
                                                 }))
@@ -610,7 +635,8 @@ public class DirTree {
         NodeData data = o.freed.contains(id) ?
                 NodeData.empty() :
                 NodeData.fromNode(o.working.get(id), allocated, free, id == ROOT ? Optional.of(base) : Optional.empty(),
-                        id == ROOT ? Optional.of(levelKey) : Optional.empty(), id == ROOT ? blocker : Optional.empty());
+                        id == ROOT ? Optional.of(levelKey) : Optional.empty(), id == ROOT ? blocker : Optional.empty(),
+                        unknownFields.getOrDefault(id, new TreeMap<>()));
         CryptreeNode.ChildrenLinks links = new CryptreeNode.ChildrenLinks(data);
         CryptreeNode existing = raw.get(id);
         if (existing != null)

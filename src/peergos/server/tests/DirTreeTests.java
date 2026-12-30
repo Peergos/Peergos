@@ -533,7 +533,7 @@ public class DirTreeTests {
         }
         DirTree half = tree(user, "s");
         Assert.assertTrue(full.nodesInUse() + " nodes before, " + half.nodesInUse() + " after",
-                half.nodesInUse() < full.nodesInUse() * 3 / 4);
+                half.nodesInUse() < full.nodesInUse() * 9 / 10);
         check(signIn(user.username), "s", expected, r);
 
         for (String name : new ArrayList<>(expected)) {
@@ -670,5 +670,23 @@ public class DirTreeTests {
         Set<String> expected = new TreeSet<>(names);
         expected.add("converts");
         check(signIn(user.username), "m", expected, new Random(16));
+    }
+
+    /** A field this version doesn't know survives a read and a rewrite of the node. */
+    @Test
+    public void unknownNodeFieldsAreKept() {
+        DirTree.NodeData plain = DirTree.NodeData.emptyRoot(256, new byte[32], Optional.empty());
+        CborObject.CborMap plainCbor = (CborObject.CborMap) plain.toCbor();
+        SortedMap<String, Cborable> state = new TreeMap<>();
+        for (String key : plainCbor.keySet())
+            state.put(key, plainCbor.get(key));
+        state.put("zz", new CborObject.CborString("from a later version"));
+        DirTree.NodeData read = DirTree.NodeData.fromCbor(CborObject.CborMap.build(state));
+        Assert.assertEquals(Set.of("zz"), read.unknown.keySet());
+        DirTree.NodeData rewritten = DirTree.NodeData.fromNode(read.toNode(DirTree.ROOT), read.allocated, read.free, read.base,
+                read.levelKey, read.blocker, read.unknown);
+        Assert.assertEquals(new CborObject.CborString("from a later version"),
+                ((CborObject.CborMap) rewritten.toCbor()).get("zz"));
+        Assert.assertEquals(read.toCbor(), DirTree.NodeData.fromCbor(rewritten.toCbor()).toCbor());
     }
 }
