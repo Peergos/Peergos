@@ -1,0 +1,264 @@
+package peergos.server.tests;
+
+import org.junit.*;
+import peergos.server.*;
+import peergos.server.storage.*;
+import peergos.server.util.*;
+import peergos.shared.*;
+import peergos.shared.crypto.*;
+import peergos.shared.crypto.hash.*;
+import peergos.shared.crypto.symmetric.*;
+import peergos.shared.io.ipfs.*;
+import peergos.shared.mutable.*;
+import peergos.shared.storage.*;
+import peergos.shared.storage.auth.*;
+import peergos.shared.user.*;
+import peergos.shared.user.fs.*;
+import peergos.shared.user.fs.cryptree.*;
+import peergos.shared.util.*;
+
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.stream.*;
+
+/** Someone with write access to a folder holds the signing key of its writing space, so can write any tree there.
+ *  Whatever they write, its owner must still be able to list, delete and revoke it.
+ */
+public class BrokenSharedFolderTests {
+    private static Args args = UserTests.useMemoryDbs(UserTests.buildArgs()).with("enable-gc", "false");
+    private static UserService service;
+    private static final Crypto crypto = Main.initCrypto();
+    private final Random random = new Random();
+
+    @BeforeClass
+    public static void init() {
+        service = Main.PKI_INIT.main(args).localApi;
+    }
+
+    private UserContext signIn(String username) {
+        NetworkAccess network = NetworkAccess.buildBuffered(new CachingStorage(service.storage, 1_000, 50 * 1024),
+                service.bats, service.coreNode, service.account, service.mutable, 0, service.social,
+                service.controller, service.usage, service.serverMessages, crypto.hasher, Arrays.asList("peergos"), false);
+        return PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
+    }
+
+    /** An owner with a/b, holding two files, shared with write access with a writer, and the writer's view of b */
+    private Pair<UserContext, UserContext> sharedFolder(String prefix) {
+        String suffix = "" + Math.abs(random.nextInt() % 1_000_000);
+        UserContext owner = signIn(prefix + "o" + suffix);
+        UserContext writer = signIn(prefix + "w" + suffix);
+        PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(writer));
+        owner.getUserRoot().join().mkdir("a", owner.network, false, owner.mirrorBatId(), crypto).join();
+        Path a = PathUtil.get(owner.username, "a");
+        mkdir(owner, a, "b");
+        mkdir(owner, a, "sibling");
+        Path b = a.resolve("b");
+        upload(owner, b, "one.txt");
+        upload(owner, b, "two.txt");
+        owner.shareWriteAccessWith(b, Set.of(writer.username)).join();
+        return new Pair<>(owner, signIn(writer.username));
+    }
+
+    @Test
+    public void aFolderWhoseChunksLoopCanBeListedAndRevoked() {
+        Pair<UserContext, UserContext> users = sharedFolder("l");
+        UserContext owner = users.left, writer = users.right;
+        Path a = PathUtil.get(owner.username, "a"), b = a.resolve("b");
+        FileWrapper writersB = writer.getByPath(b).join().get();
+        SigningPrivateKeyAndPublicHash oldKey = writersB.signingPair();
+        loopBackToItself(writer, writersB);
+
+        UserContext fresh = signIn(owner.username);
+        Assert.assertEquals(Set.of("one.txt", "two.txt"), names(fresh, b));
+        Assert.assertEquals(Set.of("b", "sibling"), names(fresh, a));
+        Assert.assertTrue(fresh.getByPath(b.resolve("two.txt")).join().isPresent());
+        Assert.assertTrue(fresh.getByPath(b.resolve("absent")).join().isEmpty());
+
+        fresh.unShareWriteAccessWith(b, Set.of(writer.username)).join();
+        UserContext after = signIn(owner.username);
+        Assert.assertEquals(Set.of("one.txt", "two.txt"), names(after, b));
+        Assert.assertNotEquals(oldKey.publicKeyHash, after.getByPath(b).join().get().writer());
+        Threads.sleep(2_000);
+        Assert.assertFalse("the revoked key can still move its pointer", movePointer(owner, oldKey));
+    }
+
+    @Test
+    public void aFolderWhoseChunksLoopCanBeDeleted() {
+        Pair<UserContext, UserContext> users = sharedFolder("d");
+        UserContext owner = users.left, writer = users.right;
+        Path a = PathUtil.get(owner.username, "a"), b = a.resolve("b");
+        loopBackToItself(writer, writer.getByPath(b).join().get());
+
+        UserContext fresh = signIn(owner.username);
+        FileWrapper folder = fresh.getByPath(b).join().get();
+        folder.remove(fresh.getByPath(a).join().get(), b, fresh).join();
+        UserContext after = signIn(owner.username);
+        Assert.assertEquals(Set.of("sibling"), names(after, a));
+        mkdir(after, a, "b");
+        Assert.assertTrue(after.getByPath(b).join().isPresent());
+    }
+
+    @Test
+    public void aFolderWhoseRootNodeIsGoneCanBeDetached() {
+        Pair<UserContext, UserContext> users = sharedFolder("r");
+        UserContext owner = users.left, writer = users.right;
+        Path a = PathUtil.get(owner.username, "a"), b = a.resolve("b");
+        FileWrapper writersB = writer.getByPath(b).join().get();
+        PublicKeyHash removedWriter = writersB.writer();
+        deleteRootNode(writer, writersB);
+
+        UserContext fresh = signIn(owner.username);
+        Assert.assertEquals("the parent still lists", Set.of("sibling"), names(fresh, a));
+        Assert.assertTrue(RemoveUnreachableChild.removeUnreachableChild(fresh, a, "b", false));
+
+        UserContext after = signIn(owner.username);
+        Assert.assertFalse(isOwnedBy(after, after.getByPath(a).join().get().writer(), removedWriter));
+        mkdir(after, a, "b");
+        Assert.assertTrue(after.getByPath(b).join().isPresent());
+    }
+
+    @Test
+    public void aFolderOfManyChunksIsNotTakenForALoop() {
+        int originalMaxLinks = CryptreeNode.getMaxChildLinksPerBlob();
+        CryptreeNode.setMaxChildLinkPerBlob(3);
+        try {
+            Pair<UserContext, UserContext> users = sharedFolder("m");
+            UserContext owner = users.left, writer = users.right;
+            Path b = PathUtil.get(owner.username, "a", "b");
+            Set<String> expected = new HashSet<>(Set.of("one.txt", "two.txt"));
+            for (int i = 0; i < 9; i++) {
+                upload(owner, b, "f" + i);
+                expected.add("f" + i);
+            }
+            Assert.assertEquals(expected, names(owner, b));
+            Assert.assertTrue(owner.getByPath(b.resolve("f8")).join().isPresent());
+
+            // in a later chunk, so the rename and the delete walk along the chunks to find it
+            FileWrapper folder = owner.getByPath(b).join().get();
+            owner.getByPath(b.resolve("f7")).join().get().rename("g7", folder, b.resolve("f7"), owner).join();
+            folder = owner.getByPath(b).join().get();
+            owner.getByPath(b.resolve("f8")).join().get().remove(folder, b.resolve("f8"), owner).join();
+            expected.remove("f7");
+            expected.add("g7");
+            expected.remove("f8");
+            Assert.assertEquals(expected, names(signIn(owner.username), b));
+
+            owner.unShareWriteAccessWith(b, Set.of(writer.username)).join();
+            UserContext after = signIn(owner.username);
+            Assert.assertEquals(expected, names(after, b));
+
+            Path a = b.getParent();
+            after.getByPath(b).join().get().remove(after.getByPath(a).join().get(), b, after).join();
+            Assert.assertEquals(Set.of("sibling"), names(signIn(owner.username), a));
+        } finally {
+            CryptreeNode.setMaxChildLinkPerBlob(originalMaxLinks);
+        }
+    }
+
+    @Test
+    public void aChangedFragmentIsRefused() {
+        RAMStorage ram = new RAMStorage(crypto.hasher);
+        PublicKeyHash owner = new PublicKeyHash(new Cid(1, Cid.Codec.DagCbor, Multihash.Type.id, new byte[0]));
+        byte[] data = new byte[1024];
+        random.nextBytes(data);
+        Cid hash = new Cid(1, Cid.Codec.Raw, Multihash.Type.sha2_256, crypto.hasher.sha256(data).join());
+        byte[] changed = Arrays.copyOf(data, data.length);
+        changed[0] ^= 1;
+        ContentAddressedStorage tampering = new DelegatingStorage(ram) {
+            @Override
+            public CompletableFuture<Optional<byte[]>> getRaw(PublicKeyHash o, Cid h, Optional<BatWithId> bat) {
+                return Futures.of(Optional.of(changed));
+            }
+
+            @Override
+            public CompletableFuture<List<FragmentWithHash>> downloadFragments(PublicKeyHash o, List<Cid> hashes,
+                                                                               List<BatWithId> bats, Hasher h,
+                                                                               ProgressConsumer<Long> monitor,
+                                                                               double spaceIncreaseFactor) {
+                return NetworkAccess.downloadFragments(o, hashes, bats, this, h, monitor, spaceIncreaseFactor);
+            }
+
+            @Override
+            public ContentAddressedStorage directToOrigin() {
+                return this;
+            }
+        };
+        for (ContentAddressedStorage verifying : List.of(
+                new HashVerifyingStorage(tampering, crypto.hasher),
+                new CachingVerifyingStorage(tampering, 100 * 1024, 100, List.of(hash), crypto.hasher))) {
+            String refusal;
+            try {
+                verifying.downloadFragments(owner, List.of(hash), List.of(), crypto.hasher, x -> {}, 1.0).join();
+                refusal = "";
+            } catch (Exception e) {
+                refusal = peergos.shared.util.Exceptions.getRootCause(e).getMessage();
+            }
+            Assert.assertTrue(verifying.getClass().getSimpleName() + " accepted a fragment that doesn't match its hash",
+                    refusal.contains("Incorrect hash"));
+        }
+    }
+
+    /** Rewrite a folder's first chunk with its next chunk link pointing back at itself */
+    private static void loopBackToItself(UserContext writer, FileWrapper dir) {
+        NetworkAccess network = writer.network;
+        WritableAbsoluteCapability cap = dir.writableFilePointer();
+        CryptreeNode node = dir.getPointer().fileAccess;
+        SymmetricKey parentKey = node.getParentKey(cap.rBaseKey);
+        List<NamedRelativeCapability> links = node.getDirectChildrenCapabilities(cap, dir.version, network).join().stream()
+                .map(n -> new NamedRelativeCapability(n.name, cap.relativise(n.cap), n.isDir, n.mimetype, n.created))
+                .collect(Collectors.toList());
+        RelativeCapability self = RelativeCapability.buildSubsequentChunk(cap.getMapKey(), cap.bat, cap.rBaseKey);
+        SigningPrivateKeyAndPublicHash signer = dir.signingPair();
+        CryptreeNode.DirAndChildren looped = CryptreeNode.createDir(node.committedHash(), cap.rBaseKey, cap.wBaseKey.get(),
+                Optional.of(signer), node.getProperties(parentKey), node.getParentCapability(cap.rBaseKey), parentKey, self,
+                new CryptreeNode.ChildrenLinks(links), cap.bat, node.mirrorBatId(), crypto.random, crypto.hasher).join();
+        network.synchronizer.applyComplexUpdate(cap.owner, signer, (v, c) -> IpfsTransaction.call(cap.owner,
+                tid -> looped.commit(v, c, cap, signer, network, tid), network.dhtClient)).join();
+    }
+
+    private static void deleteRootNode(UserContext writer, FileWrapper dir) {
+        NetworkAccess network = writer.network;
+        WritableAbsoluteCapability cap = dir.writableFilePointer();
+        SigningPrivateKeyAndPublicHash signer = dir.signingPair();
+        network.synchronizer.applyComplexUpdate(cap.owner, signer, (v, c) -> IpfsTransaction.call(cap.owner,
+                tid -> network.deleteChunk(v, c, dir.getPointer().fileAccess, cap.owner, cap.getMapKey(), signer, tid),
+                network.dhtClient)).join();
+    }
+
+    private static boolean movePointer(UserContext owner, SigningPrivateKeyAndPublicHash key) {
+        PublicKeyHash ownerKey = owner.signer.publicKeyHash;
+        PointerUpdate current = service.mutable.getPointerTarget(ownerKey, key.publicKeyHash, service.storage).join();
+        PointerUpdate move = new PointerUpdate(current.updated, MaybeMultihash.empty(), current.sequence.map(s -> s + 1));
+        try {
+            return service.mutable.setPointer(ownerKey, key, move).join();
+        } catch (Exception refused) {
+            return false;
+        }
+    }
+
+    private static Set<String> names(UserContext context, Path dir) {
+        return context.getByPath(dir).join().get().getChildren(crypto.hasher, context.network).join().stream()
+                .map(FileWrapper::getName)
+                .collect(Collectors.toSet());
+    }
+
+    private static boolean isOwnedBy(UserContext context, PublicKeyHash parent, PublicKeyHash child) {
+        return UserContext.getWriterData(context.network, context.signer.publicKeyHash, parent).join()
+                .props.get()
+                .directOwnedKeys(context.signer.publicKeyHash, context.network.dhtClient, crypto.hasher).join()
+                .contains(child);
+    }
+
+    private static void mkdir(UserContext context, Path parent, String name) {
+        FileWrapper dir = context.getByPath(parent).join().get();
+        dir.mkdir(name, context.network, false, dir.mirrorBatId(), crypto).join();
+    }
+
+    private static void upload(UserContext context, Path parent, String name) {
+        byte[] data = ("contents of " + name).getBytes();
+        context.getByPath(parent).join().get()
+                .uploadOrReplaceFile(name, AsyncReader.build(data), data.length, context.network, crypto,
+                        () -> false, x -> {}).join();
+    }
+}

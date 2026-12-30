@@ -513,14 +513,30 @@ public class FileWrapper {
                 .collect(Collectors.toSet());
         return version.withWriters(owner, childWriters, network)
                 .thenCompose(fullVersion -> network.retrieveAllMetadata(caps.stream().map(n -> n.cap).collect(Collectors.toList()), fullVersion)
-                        .thenCompose(p -> Futures.combineAll(p.left.stream()
-                                .map(rc -> {
-                                    FileProperties props = rc.getProperties();
-                                    if (! props.isLink)
-                                        return Futures.of(new FileWrapper(rc, Optional.empty(), entryWriter, ownername, fullVersion));
-                                    return NetworkAccess.getFileFromLink(owner, rc, entryWriter, ownername, network, version);
-                                })
-                                .collect(Collectors.toSet())).thenApply(set -> new Pair<>(set, p.right))));
+                        .thenCompose(p -> Futures.combineAllInOrder(p.left.stream()
+                                // one child that can't be loaded, e.g. a link whose target is gone, is left out like a missing one
+                                .map(rc -> Futures.asyncExceptionally(() -> {
+                                            FileProperties props = rc.getProperties();
+                                            if (! props.isLink)
+                                                return Futures.of(Either.<FileWrapper, AbsoluteCapability>a(
+                                                        new FileWrapper(rc, Optional.empty(), entryWriter, ownername, fullVersion)));
+                                            return NetworkAccess.getFileFromLink(owner, rc, entryWriter, ownername, network, version)
+                                                    .thenApply(Either::<FileWrapper, AbsoluteCapability>a);
+                                        }, t -> {
+                                            LOG.log(Level.INFO, "Couldn't load a child", t);
+                                            return Futures.of(Either.<FileWrapper, AbsoluteCapability>b(rc.capability));
+                                        }))
+                                .collect(Collectors.toList())).thenApply(loaded -> {
+                                    Set<FileWrapper> files = loaded.stream()
+                                            .filter(e -> e.isA())
+                                            .map(e -> e.a())
+                                            .collect(Collectors.toSet());
+                                    List<AbsoluteCapability> missing = new ArrayList<>(p.right);
+                                    loaded.stream()
+                                            .filter(e -> ! e.isA())
+                                            .forEach(e -> missing.add(e.b()));
+                                    return new Pair<>(files, missing);
+                                })));
     }
 
     @JsMethod
@@ -3655,6 +3671,12 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
         public final List<AbsoluteCapability> nestedWritingSpaces = new ArrayList<>();
         // the directory, or link, in the moved subtree whose child each nested writing space is
         public final List<AbsoluteCapability> nestedHolders = new ArrayList<>();
+        // a next chunk or child link can lead back to a node already reached
+        private final Set<Location> visited = new HashSet<>();
+
+        private boolean firstVisit(AbsoluteCapability cap) {
+            return CryptreeNode.firstVisit(visited, cap);
+        }
 
         private void record(AbsoluteCapability cap, CryptreeNode chunk) {
             moved.add(new Pair<>(cap.getMapKey(), cap.bat));
@@ -3699,9 +3721,12 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                                           MovedSubtree res,
                                                                           Predicate<MovedSubtree> enough,
                                                                           Snapshot version) {
+        List<AbsoluteCapability> unvisited = nodes.stream()
+                .filter(res::firstVisit)
+                .collect(Collectors.toList());
         List<List<AbsoluteCapability>> batches = new ArrayList<>();
-        for (int i = 0; i < nodes.size(); i += SEARCH_BATCH_SIZE)
-            batches.add(nodes.subList(i, Math.min(i + SEARCH_BATCH_SIZE, nodes.size())));
+        for (int i = 0; i < unvisited.size(); i += SEARCH_BATCH_SIZE)
+            batches.add(unvisited.subList(i, Math.min(i + SEARCH_BATCH_SIZE, unvisited.size())));
         return Futures.reduceAll(batches, res, (r, batch) -> enough.test(r) ?
                         Futures.of(r) :
                         network.retrieveMetadataInWriter(batch, version)
@@ -3785,6 +3810,8 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                              MovedSubtree res,
                                                              Snapshot version,
                                                              Committer committer) {
+        if (! res.firstVisit(currentCap))
+            return Futures.of(version);
         FileProperties props = chunk.getProperties(chunk.getParentKey(currentCap.rBaseKey));
         Optional<byte[]> streamSecret = props.streamSecret;
         boolean normalFile = ! chunk.isDirectory() && streamSecret.isPresent() && props.hasSupportedChunkSize();
@@ -3865,12 +3892,18 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
     private static class SubtreeReads {
         private final Map<ByteArrayWrapper, CryptreeNode> nodes = new ConcurrentHashMap<>();
         private final Map<ByteArrayWrapper, CompletableFuture<Pair<Set<NamedAbsoluteCapability>, List<RetrievedCapability>>>> children = new ConcurrentHashMap<>();
+        // a child link can lead back up to a directory whose deletion is waiting on its children
+        private final Set<Location> visited = new HashSet<>();
         private final Hasher hasher;
         private final NetworkAccess network;
 
         SubtreeReads(Hasher hasher, NetworkAccess network) {
             this.hasher = hasher;
             this.network = network;
+        }
+
+        boolean firstVisit(AbsoluteCapability cap) {
+            return CryptreeNode.firstVisit(visited, cap);
         }
 
         CompletableFuture<Optional<CryptreeNode>> node(AbsoluteCapability cap, Snapshot current) {
@@ -3927,6 +3960,8 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                                NetworkAccess network,
                                                                Snapshot version,
                                                                Committer committer) {
+        if (! reads.firstVisit(currentCap))
+            return Futures.of(version);
         return version.withWriter(currentCap.owner, currentCap.writer, network)
                 .thenCompose(current -> reads.node(currentCap, current)
                         .thenCompose(mOpt -> {

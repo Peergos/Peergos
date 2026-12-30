@@ -1,7 +1,9 @@
 package peergos.shared.storage;
 
+import peergos.shared.*;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.hash.*;
+import peergos.shared.user.fs.FragmentWithHash;
 import peergos.shared.io.ipfs.Cid;
 import peergos.shared.io.ipfs.Multihash;
 import peergos.shared.storage.auth.*;
@@ -94,5 +96,16 @@ public class HashVerifyingStorage extends DelegatingStorage {
                 .thenCompose(arrOpt -> arrOpt.map(bytes -> verify(bytes, hash, () -> bytes)
                         .thenApply(Optional::of))
                         .orElseGet(() -> Futures.of(Optional.empty())));
+    }
+
+    /** Each fragment comes through our own get or getRaw, which check it against its hash */
+    @Override
+    public CompletableFuture<List<FragmentWithHash>> downloadFragments(PublicKeyHash owner,
+                                                                       List<Cid> hashes,
+                                                                       List<BatWithId> bats,
+                                                                       Hasher h,
+                                                                       ProgressConsumer<Long> monitor,
+                                                                       double spaceIncreaseFactor) {
+        return NetworkAccess.downloadFragments(owner, hashes, bats, this, h, monitor, spaceIncreaseFactor);
     }
 }
