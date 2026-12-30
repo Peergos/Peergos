@@ -1,6 +1,5 @@
 package peergos.shared.storage;
 
-import peergos.shared.*;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.user.fs.FragmentWithHash;
@@ -98,7 +97,7 @@ public class HashVerifyingStorage extends DelegatingStorage {
                         .orElseGet(() -> Futures.of(Optional.empty())));
     }
 
-    /** Each fragment comes through our own get or getRaw, which check it against its hash */
+    /** The storage below us can read them together, and each is checked against the hash we asked for */
     @Override
     public CompletableFuture<List<FragmentWithHash>> downloadFragments(PublicKeyHash owner,
                                                                        List<Cid> hashes,
@@ -106,6 +105,18 @@ public class HashVerifyingStorage extends DelegatingStorage {
                                                                        Hasher h,
                                                                        ProgressConsumer<Long> monitor,
                                                                        double spaceIncreaseFactor) {
-        return NetworkAccess.downloadFragments(owner, hashes, bats, this, h, monitor, spaceIncreaseFactor);
+        return source.downloadFragments(owner, hashes, bats, h, monitor, spaceIncreaseFactor)
+                .thenCompose(fragments -> {
+                    if (fragments.size() != hashes.size())
+                        throw new IllegalStateException("Asked for " + hashes.size() + " fragments, but got " + fragments.size());
+                    return Futures.combineAllInOrder(IntStream.range(0, hashes.size())
+                            .mapToObj(i -> verify(block(hashes.get(i), fragments.get(i).fragment.data), hashes.get(i), () -> fragments.get(i)))
+                            .collect(Collectors.toList()));
+                });
+    }
+
+    /** Old fragments are a cbor byte array, of which a FragmentWithHash holds the contents */
+    private static byte[] block(Cid hash, byte[] fragment) {
+        return hash.isIdentity() || hash.isRaw() ? fragment : new CborObject.CborByteArray(fragment).serialize();
     }
 }

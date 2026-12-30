@@ -731,14 +731,27 @@ public class NetworkAccess {
                                                                  String ownername,
                                                                  NetworkAccess network,
                                                                  Snapshot version) {
+        return getFileFromLink(owner, link, entryWriter, ownername, network, version, CryptreeNode.startWalk(link.capability));
+    }
+
+    private static CompletableFuture<FileWrapper> getFileFromLink(PublicKeyHash owner,
+                                                                  RetrievedCapability link,
+                                                                  Optional<SigningPrivateKeyAndPublicHash> entryWriter,
+                                                                  String ownername,
+                                                                  NetworkAccess network,
+                                                                  Snapshot version,
+                                                                  Set<Location> followed) {
         // the link is formatted as a directory cryptree node and the target is the solitary child
         return link.fileAccess.getDirectChildrenCapabilities(link.capability, version, network)
                 .thenCompose(children -> {
                     if (children.size() != 1)
                         throw new IllegalStateException("Link cryptree nodes must have exactly one child link!");
                     AbsoluteCapability cap = children.stream().findFirst().get().cap;
+                    if (! CryptreeNode.firstVisit(followed, cap))
+                        throw new IllegalStateException("A link that leads back to itself");
                     Set<PublicKeyHash> childWriters = Collections.singleton(cap.writer);
                     return version.withWriters(owner, childWriters, network)
+                            .thenCompose(fullVersion -> network.ensureHasPointer(cap, fullVersion))
                             .thenCompose(fullVersion -> network.retrieveAllMetadata(Collections.singletonList(cap), fullVersion)
                                     .thenCompose(p -> p.left.isEmpty() ? // try again once
                                             network.retrieveAllMetadata(Collections.singletonList(cap), fullVersion) :
@@ -754,7 +767,7 @@ public class NetworkAccess {
                                         // We have a link chain! Be sure to use the name from the first link,
                                         // and remaining properties from the final target, whose writer only the
                                         // inner version holds
-                                        return getFileFromLink(owner, rc, entryWriter, ownername, network, fullVersion)
+                                        return getFileFromLink(owner, rc, entryWriter, ownername, network, fullVersion, followed)
                                                 .thenApply(f -> new FileWrapper(f.getPointer(), Optional.of(link), entryWriter, ownername, f.version));
                                     }));
                 });
@@ -793,6 +806,28 @@ public class NetworkAccess {
                         .thenCompose(bstore -> resolveMetadata(base, cap, bat, committedRoot,
                                 preferring(bstore, dhtClient), dhtClient, hasher, cache));
                 });
+    }
+
+    /** The pointer of a broken writing space can be empty, but having none is also what a cache answers that can't reach
+     *  the server */
+    private CompletableFuture<Snapshot> ensureHasPointer(AbsoluteCapability cap, Snapshot version) {
+        if (version.contains(cap.writer))
+            return Futures.of(version);
+        return mutable.getPointer(cap.owner, cap.writer).thenApply(pointer -> {
+            if (pointer.isEmpty())
+                throw new RuntimeException("Couldn't find the pointer of writer " + cap.writer);
+            return version;
+        });
+    }
+
+    /** Whether a writing space names a node for this, which may be malformed or not be there just now */
+    public CompletableFuture<Boolean> namesNode(Snapshot version, AbsoluteCapability cap) {
+        return version.withWriter(cap.owner, cap.writer, this).thenCompose(v -> {
+            Optional<WriterData> space = v.get(cap.writer).props;
+            if (space.isEmpty() || space.get().tree.isEmpty())
+                return Futures.of(false);
+            return tree.get(space.get(), cap.owner, cap.writer, cap.getMapKey()).thenApply(MaybeMultihash::isPresent);
+        });
     }
 
     public static CompletableFuture<Optional<BatWithId>> calculateBat(AbsoluteCapability cap, Hasher hasher) {
@@ -860,10 +895,13 @@ public class NetworkAccess {
                 });
     }
 
-    /** A node its writer wrote malformed is treated as absent, as one that is missing is */
+    /** A node its writer wrote malformed is treated as absent, as one that is missing is. One of a version we don't
+     *  know isn't, as a newer client may have written it. */
     private static Optional<CryptreeNode> parseNode(CborObject cbor, AbsoluteCapability cap, Multihash hash) {
         try {
             return Optional.of(CryptreeNode.fromCbor(cbor, cap.rBaseKey, hash));
+        } catch (CryptreeNode.UnknownVersionException e) {
+            throw e;
         } catch (RuntimeException e) {
             LOG.log(Level.WARNING, "Ignoring a malformed node", e);
             return Optional.empty();

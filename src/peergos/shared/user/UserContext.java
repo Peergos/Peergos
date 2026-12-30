@@ -5067,7 +5067,7 @@ public class UserContext {
                     CryptreeNode newRoot = file.getPointer().fileAccess
                             .withWriterLink(originalCap.rBaseKey, signerLink)
                             .withParentLink(file.getParentKey(), newParentLink);
-                    FileWrapper.MovedSubtree moved = new FileWrapper.MovedSubtree();
+                    FileWrapper.MovedSubtree moved = new FileWrapper.MovedSubtree(parentCap);
                     return IpfsTransaction.call(owner, tid -> network.uploadChunk(p.left, c, newRoot, owner,
                                             originalCap.getMapKey(), newSigner, tid)
                                     .thenCompose(v -> FileWrapper.copyAllChunks(false, originalCap, newSigner,
