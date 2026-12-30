@@ -188,6 +188,38 @@ public class BrokenSharedFolderTests {
         after.deleteSecretLink(several.label, b.resolve("two.txt"), false).join();
     }
 
+    /** What the owner has renamed is still shared, so taking someone else off must not end that share or link */
+    @Test
+    public void whatTheOwnerHasRenamedStaysShared() {
+        Pair<UserContext, UserContext> users = sharedFolder("n");
+        UserContext owner = users.left, writer = users.right;
+        UserContext reader = signIn("nr" + Math.abs(random.nextInt() % 1_000_000));
+        PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(reader));
+        Path b = PathUtil.get(owner.username, "a", "b"), sibling = b.resolveSibling("sibling");
+        mkdir(owner, b, "before");
+        upload(owner, b.resolve("before"), "shared.txt");
+        upload(owner, sibling, "linked.txt");
+        owner.shareReadAccessWith(b.resolve("before").resolve("shared.txt"), Set.of(reader.username)).join();
+        LinkProperties several = link(owner, b.resolve("before").resolve("shared.txt"), b.resolve("one.txt"), sibling.resolve("linked.txt"));
+        rename(owner, b.resolve("before"), "after");
+        rename(owner, sibling, "beside");
+
+        signIn(owner.username).unShareWriteAccessWith(b, Set.of(writer.username)).join();
+        UserContext after = signIn(owner.username);
+        Path shared = b.resolve("after").resolve("shared.txt"), linked = b.resolveSibling("beside").resolve("linked.txt");
+        Assert.assertTrue(signIn(reader.username).getByPath(shared).join().isPresent());
+        UserContext guest = UserContext.fromSecretLinkV2(several.toLinkString(owner.signer.publicKeyHash),
+                () -> Futures.of(""), after.network.clear(), crypto).join();
+        for (Path item : List.of(shared, b.resolve("one.txt"), linked))
+            Assert.assertTrue(item + " is still in the link", guest.getByPath(item).join().isPresent());
+        after.unShareReadAccessWith(shared, Set.of(reader.username)).join();
+        Assert.assertTrue(signIn(reader.username).getByPath(shared).join().isEmpty());
+    }
+
+    private static void rename(UserContext owner, Path item, String name) {
+        owner.getByPath(item).join().get().rename(name, owner.getByPath(item.getParent()).join().get(), item, owner).join();
+    }
+
     private static LinkProperties link(UserContext owner, Path... items) {
         return owner.createSecretLink(Stream.of(items).map(Path::toString).collect(Collectors.toList()), List.of(),
                 Optional.empty(), Optional.empty(), "", false).join();

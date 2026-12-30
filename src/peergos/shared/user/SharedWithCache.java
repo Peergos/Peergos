@@ -374,34 +374,35 @@ public class SharedWithCache {
                 });
     }
 
+    /** The records of what is below a renamed folder go with it, as do its paths in the links it is in. */
     public CompletableFuture<Snapshot> rename(Path initial, Path after, Snapshot in, Committer committer, NetworkAccess network) {
         if (! initial.getParent().equals(after.getParent()))
             throw new IllegalStateException("Not a valid rename!");
-        String initialFilename = getFilename(initial);
-        String newFilename = getFilename(after);
-        return getSharedWith(initial, in)
-                .thenCompose(sharees -> applyAndCommit(after, current ->
-                        current.add(Access.READ, newFilename, sharees.readAccess)
-                                .add(Access.WRITE, newFilename, sharees.writeAccess)
-                                .addLinks(newFilename, withRenamedMember(current.get(initialFilename).links,
-                                        initial, after))
-                                .clear(initialFilename), in, committer, network));
+        String oldName = getFilename(initial), newName = getFilename(after);
+        return getAllDescendantShares(initial, in).thenCompose(shares -> shares.isEmpty() ?
+                Futures.of(in) :
+                clearSharedWith(initial, in, committer, network)
+                        .thenCompose(s -> Futures.reduceAll(shares.entrySet(), s,
+                                (v, e) -> {
+                                    SharedWithState moved = withMovedMembers(e.getValue(), initial, after);
+                                    FileSharedWithState item = moved.get(oldName);
+                                    return e.getKey().equals(initial.getParent()) ?
+                                            applyAndCommit(after, there -> there.add(Access.READ, newName, item.readAccess)
+                                                    .add(Access.WRITE, newName, item.writeAccess)
+                                                    .addLinks(newName, item.links), v, committer, network) :
+                                            // a state is stored in a file in its folder
+                                            applyAndCommit(PathUtil.getUntrimmed(movedPath(e.getKey().toString(), initial, after).get()).resolve(DIR_CACHE_FILENAME),
+                                                    there -> there.addAll(moved), v, committer, network);
+                                },
+                                (a, b) -> b))
+                        .thenCompose(s -> moveMembersOutside(shares, initial, after, s, committer, network)));
     }
 
     /**
      * A link records the path of each item it holds, for the owner's own display. Those strings do
-     * not follow a rename on their own, and every later edit of the link re-resolves them, so a
-     * rename would otherwise make the link uneditable.
+     * not follow a move or rename on their own, and every later edit of the link re-resolves them, so
+     * it would otherwise make the link uneditable.
      */
-    private static Set<LinkProperties> withRenamedMember(Set<LinkProperties> links, Path from, Path to) {
-        return links.stream()
-                .map(l -> l.members.isEmpty() ? l : l.withMembers(l.members.stream()
-                        .map(m -> movedPath(m.path, from, to).map(m::withPath).orElse(m))
-                        .collect(Collectors.toList())))
-                .collect(Collectors.toSet());
-    }
-
-    /** As a rename, but for every member at or below a moved path. */
     public static SharedWithState withMovedMembers(SharedWithState state, Path from, Path to) {
         Map<String, Set<LinkProperties>> links = state.links().entrySet().stream()
                 .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().stream()

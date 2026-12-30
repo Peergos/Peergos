@@ -5013,15 +5013,22 @@ public class UserContext {
                 .thenCompose(gone -> {
                     if (! gone.contains(true))
                         return Futures.errored(failure);
-                    if (! gone.contains(false))
-                        return Futures.of(in);
                     List<LinkMember> left = new ArrayList<>(), lost = new ArrayList<>();
                     for (int i = 0; i < items.size(); i++)
                         (gone.get(i) ? lost : left).add(items.get(i));
-                    return Futures.reduceAll(lost, in,
-                                    (s, m) -> sharedWithCache.removeSecretLink(PathUtil.get(m.path), props.label, s, c, network),
-                                    (a, b) -> b)
-                            .thenCompose(s -> updateSecretLink(path, props.withMembers(left), s, c));
+                    return linkMembers(props, in).thenCompose(found -> {
+                        // one renamed outside of what got new keys is still in the link, under its new path
+                        found.stream()
+                                .filter(f -> left.stream().noneMatch(m -> PathUtil.get(m.path).equals(PathUtil.get(f.path))))
+                                .forEach(left::add);
+                        // as deleting the last item of a link oneself does
+                        return left.isEmpty() ?
+                                forgetSecretLink(props.label, lost.stream().map(m -> m.path).collect(Collectors.toList()), in, c) :
+                                Futures.reduceAll(lost, in,
+                                                (s, m) -> sharedWithCache.removeSecretLink(PathUtil.get(m.path), props.label, s, c, network),
+                                                (a, b) -> b)
+                                        .thenCompose(s -> updateSecretLink(path, props.withMembers(left), s, c));
+                    });
                 });
     }
 
