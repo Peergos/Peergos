@@ -314,46 +314,64 @@ public class GarbageCollector {
         }
     }
 
+    /** The pointers a completed collection marked from, and the user's block count when it finished. Unchanged
+     *  pointers mean unchanged reachability, not unchanged storage: blocks uploaded in a transaction that closed
+     *  without a pointer update are garbage that no usage counts. */
     private static class PointerSnapshot implements Cborable {
+        private static final long UNKNOWN = -1;
 
         public final Map<PublicKeyHash, Multihash> roots;
+        public final long blocks;
+        // blocks were kept for an open transaction, or added while collecting, so may be garbage
+        public final boolean dirty;
 
-        public PointerSnapshot(Map<PublicKeyHash, Multihash> roots) {
+        public PointerSnapshot(Map<PublicKeyHash, Multihash> roots, long blocks, boolean dirty) {
             this.roots = roots;
+            this.blocks = blocks;
+            this.dirty = dirty;
         }
 
-        @Override
-        public boolean equals(Object o) {
-            if (o == null || getClass() != o.getClass()) return false;
-            PointerSnapshot that = (PointerSnapshot) o;
-            return Objects.equals(roots, that.roots);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hashCode(roots);
+        public boolean canSkip(Map<PublicKeyHash, Multihash> currentRoots, long currentBlocks) {
+            // no roots doesn't mean unchanged: a user with none yet, or whose blocks were still pending, looks the same
+            // once their account is deleted, with blocks to collect
+            return ! dirty && blocks != UNKNOWN && blocks == currentBlocks && ! roots.isEmpty() && roots.equals(currentRoots);
         }
 
         @Override
         public CborObject toCbor() {
-            return new CborObject.CborList(roots.entrySet()
+            CborObject.CborList rootsList = new CborObject.CborList(roots.entrySet()
                 .stream()
                 .sorted(Comparator.comparing(Map.Entry::getKey))
                 .flatMap(e -> Stream.of(e.getKey().toCbor(), new CborObject.CborMerkleLink(e.getValue())))
                 .collect(Collectors.toList()));
+            SortedMap<String, Cborable> state = new TreeMap<>();
+            state.put("r", rootsList);
+            state.put("b", new CborObject.CborLong(blocks));
+            state.put("d", new CborObject.CborBoolean(dirty));
+            return CborObject.CborMap.build(state);
         }
 
-        public static PointerSnapshot fromCbor(Cborable cbor) {
-            if (! (cbor instanceof CborObject.CborList))
-                throw new IllegalStateException("Invalid cbor for PointerSnapshot!");
-            CborObject.CborList list = (CborObject.CborList) cbor;
+        private static Map<PublicKeyHash, Multihash> parseRoots(CborObject.CborList list) {
             if (list.value.size() % 2 != 0)
                 throw new IllegalStateException("Invalid cbor list length for PointerSnapshot!");
             HashMap<PublicKeyHash, Multihash> res = new HashMap<>();
             for (int i=0; i < list.value.size()/2; i++)
                 res.put(list.get(2*i, PublicKeyHash::fromCbor), list.get(2*i + 1, c -> ((CborObject.CborMerkleLink)c).target));
-            return new PointerSnapshot(res);
+            return res;
         }
+
+        public static PointerSnapshot fromCbor(Cborable cbor) {
+            // the legacy format has only the roots
+            if (cbor instanceof CborObject.CborList list)
+                return new PointerSnapshot(parseRoots(list), UNKNOWN, true);
+            if (! (cbor instanceof CborObject.CborMap m))
+                throw new IllegalStateException("Invalid cbor for PointerSnapshot!");
+            return new PointerSnapshot(parseRoots(m.get("r", c -> (CborObject.CborList) c)), m.getLong("b"), m.getBoolean("d"));
+        }
+    }
+
+    private static long blockCount(Set<PublicKeyHash> identities, BlockMetadataStore metadata) {
+        return identities.stream().mapToLong(metadata::size).sum();
     }
 
     /** Remove pointers for deleted users, allowing their blocks to be GC'd
@@ -473,6 +491,9 @@ public class GarbageCollector {
         Path snapshotFile = reachabilityDbDir.resolve("pointer-snapshots")
                 .resolve(username + ".cbor");
         snapshotFile.getParent().toFile().mkdirs();
+        Optional<Set<PublicKeyHash>> identities = identities(username, owner, core);
+        if (identities.isEmpty())
+            return;
         boolean relist = metadata.needsBlockstoreListing(owner);
         // load snapshot
         if (! relist && snapshotFile.toFile().exists()) {
@@ -486,10 +507,8 @@ public class GarbageCollector {
                                 .flatMap(d -> parsePointerTarget(owner, w, d, storage)
                                         .map(m -> Map.entry(w, m))).stream())
                         .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-                PointerSnapshot initialUsageRoots = new PointerSnapshot(allPointers);
-                // no roots doesn't mean unchanged: a user with none yet, or whose blocks were still pending, looks the same
-                // once their account is deleted, with blocks to collect
-                if (! loaded.roots.isEmpty() && loaded.equals(initialUsageRoots)) {
+                if (loaded.canSkip(allPointers, blockCount(identities.get(), metadata))
+                        && openTransactionBlocks(identities.get(), storage).isEmpty()) {
                     return;
                 }
             } catch (IOException e) {
@@ -497,9 +516,6 @@ public class GarbageCollector {
             }
         }
         LOG.info("Starting GC for " + username);
-        Optional<Set<PublicKeyHash>> identities = identities(username, owner, core);
-        if (identities.isEmpty())
-            return;
         // A write can commit its pointer and close its transaction after our last pointer read, so its rows must
         // stay visible to the deletion checks until we finish.
         String gc = UUID.randomUUID().toString();
@@ -517,6 +533,7 @@ public class GarbageCollector {
             reachability.clearReachable();
             CidVersionInfiniFilter inRdb = CidVersionInfiniFilter.build(nMetaBlocks, 0.0001);
             reachability.applyToAllVersions(versions -> versions.forEach(inRdb::add));
+            long blocksBeforeListing = blockCount(identities.get(), metadata);
             // Versions are only relevant for versioned S3 buckets, otherwise version is null
             // For S3, clients write raw blocks directly, we need to get their version directly from S3
             listBlocks(owner, identities.get(), reachability, inRdb, listFromBlockstore || relist, storage, metadata);
@@ -620,9 +637,10 @@ public class GarbageCollector {
             long t7 = System.nanoTime();
             ForkJoinPool pool = Threads.newFJPool(deleteParallelism, "GC-delete-");
             AtomicLong progressCounter = new AtomicLong(0);
+            AtomicLong removedMetadataRows = new AtomicLong(0);
             List<ForkJoinTask<Pair<Long, Long>>> futures = new ArrayList<>();
             reachability.getUnreachable(toDel -> futures.add(pool.submit(() ->
-                    deleteUnreachableBlocks(owner, identities.get(), toDel, progressCounter, cborDelCount.get() + rawDelCount.get(), storage, metadata, reachability, heartbeat))));
+                    deleteUnreachableBlocks(owner, identities.get(), toDel, progressCounter, cborDelCount.get() + rawDelCount.get(), storage, metadata, reachability, heartbeat, removedMetadataRows))));
             Pair<Long, Long> deleted = futures.stream()
                     .map(ForkJoinTask::join)
                     .reduce((a, b) -> new Pair<>(a.left + b.left, a.right + b.right))
@@ -642,7 +660,11 @@ public class GarbageCollector {
                     .stream()
                     .flatMap(e -> parsePointerTarget(owner, e.getKey(), e.getValue(), storage).map(m -> Map.entry(e.getKey(), m)).stream())
                     .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-            PointerSnapshot gcedVersion = new PointerSnapshot(allPointerTargets);
+            long blocksAfter = blockCount(identities.get(), metadata);
+            // any block added after the count before listing makes the counts disagree, whether it was listed or not
+            boolean dirty = ! pending.isEmpty() || ! pendingAgain.isEmpty()
+                    || blocksAfter != blocksBeforeListing - removedMetadataRows.get();
+            PointerSnapshot gcedVersion = new PointerSnapshot(allPointerTargets, blocksAfter, dirty);
             try {
                 Files.write(snapshotFile, gcedVersion.serialize(), StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
             } catch (IOException e) {
@@ -784,7 +806,8 @@ public class GarbageCollector {
                                                             DeletableContentAddressedStorage storage,
                                                             BlockMetadataStore metadata,
                                                             SqliteBlockReachability reachability,
-                                                            Heartbeat heartbeat) {
+                                                            Heartbeat heartbeat,
+                                                            AtomicLong removedMetadataRows) {
         if (toDelete.isEmpty())
             return new Pair<>(0L, 0L);
         if (heartbeat.safeUntil() <= System.currentTimeMillis()) {
@@ -808,7 +831,7 @@ public class GarbageCollector {
                 List<Cid> cids = deleted.stream().map(v -> v.cid).toList();
                 // the user's cbor blocks are listed under each of its identities
                 for (PublicKeyHash identity : identities)
-                    metadata.remove(identity, cids);
+                    removedMetadataRows.addAndGet(metadata.remove(identity, cids));
                 if (! deleteBefore(deadline, () -> storage.bulkDelete(owner, deleted))) {
                     LOG.warning("Skipped deleting " + deleted.size() + " blocks: rate limited past the deletion deadline");
                     return new Pair<>(0L, 0L);

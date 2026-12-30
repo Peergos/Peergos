@@ -43,15 +43,18 @@ public class RamBlockMetadataStore implements BlockMetadataStore {
     }
 
     @Override
-    public void remove(PublicKeyHash owner, List<Cid> blocks) {
+    public long remove(PublicKeyHash owner, List<Cid> blocks) {
+        long removed = 0;
         for (Cid block : blocks) {
             Map<PublicKeyHash, BlockMetadata> owners = store.get(block);
             if (owners == null)
                 continue;
-            owners.remove(owner);
+            if (owners.remove(owner) != null)
+                removed++;
             if (owners.isEmpty())
                 store.remove(block);
         }
+        return removed;
     }
 
     @Override

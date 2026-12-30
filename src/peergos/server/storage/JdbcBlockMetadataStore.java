@@ -145,7 +145,8 @@ public class JdbcBlockMetadataStore implements BlockMetadataStore {
     }
 
     @Override
-    public void remove(PublicKeyHash owner, List<Cid> blocks) {
+    public long remove(PublicKeyHash owner, List<Cid> blocks) {
+        long removed = 0;
         for (int start = 0; start < blocks.size(); start += MAX_DELETE_ROWS) {
             List<Cid> chunk = blocks.subList(start, Math.min(start + MAX_DELETE_ROWS, blocks.size()));
             String placeholders = chunk.stream()
@@ -156,12 +157,13 @@ public class JdbcBlockMetadataStore implements BlockMetadataStore {
                 delete.setBytes(1, owner.toBytes());
                 for (int i = 0; i < chunk.size(); i++)
                     delete.setBytes(i + 2, chunk.get(i).toBytes());
-                delete.executeUpdate();
+                removed += delete.executeUpdate();
             } catch (SQLException sqe) {
                 LOG.log(Level.WARNING, sqe.getMessage(), sqe);
                 throw new RuntimeException(sqe);
             }
         }
+        return removed;
     }
 
     @Override

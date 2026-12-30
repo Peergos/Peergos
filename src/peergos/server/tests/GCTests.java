@@ -511,6 +511,90 @@ public class GCTests {
                 storage.storage.get(writer).containsKey(garbage));
     }
 
+    /** Blocks uploaded in a transaction that closes without a pointer update are counted by no usage, so a gc that
+     *  skips a user because their pointers are unchanged would let them store unlimited garbage.
+     */
+    @Test
+    public void garbageIsCollectedWhilePointersAreUnchanged() throws Exception {
+        Path dir = Files.createTempDirectory("peergos-gc-test");
+        SqliteCommands cmds = new SqliteCommands();
+        BlockMetadataStore metadb = new JdbcBlockMetadataStore(getDb(), cmds);
+        WriteOnlyStorage storage = new WriteOnlyStorage(metadb);
+        JdbcIpnsAndSocial pointers = new JdbcIpnsAndSocial(getDb(), cmds);
+        JdbcUsageStore usage = new JdbcUsageStore(getDb(), cmds);
+        PublicKeyHash writer = userWithTree(storage, metadb, pointers, usage);
+
+        AtomicInteger fullRuns = new AtomicInteger(0);
+        GarbageCollector gc = new GarbageCollector(storage, pointers, usage, new RamPki(), dir,
+                (x, y, z, u) -> { fullRuns.incrementAndGet(); return Futures.of(true); }, u -> Futures.of(true), true);
+        gc.collect(s -> Futures.of(true));
+        int live = storage.storage.get(writer).size();
+        gc.collect(s -> Futures.of(true));
+        Assert.assertEquals("an idle user is skipped", 1, fullRuns.get());
+
+        Random r = new Random(3);
+        for (int i = 0; i < 25; i++)
+            addGarbage(writer, storage, metadb, r);
+        for (int i = 0; i < 3; i++)
+            gc.collect(s -> Futures.of(true));
+        Assert.assertEquals("uncommitted blocks were left", live, storage.storage.get(writer).size());
+    }
+
+    @Test
+    public void garbageUploadedDuringACollectionIsCollectedByTheNext() throws Exception {
+        Path dir = Files.createTempDirectory("peergos-gc-test");
+        SqliteCommands cmds = new SqliteCommands();
+        BlockMetadataStore metadb = new JdbcBlockMetadataStore(getDb(), cmds);
+        WriteOnlyStorage storage = new WriteOnlyStorage(metadb);
+        JdbcIpnsAndSocial pointers = new JdbcIpnsAndSocial(getDb(), cmds);
+        JdbcUsageStore usage = new JdbcUsageStore(getDb(), cmds);
+        PublicKeyHash writer = userWithTree(storage, metadb, pointers, usage);
+
+        Random r = new Random(5);
+        AtomicBoolean upload = new AtomicBoolean(true);
+        GarbageCollector gc = new GarbageCollector(storage, pointers, usage, new RamPki(), dir,
+                (x, y, z, u) -> {
+                    // after the listing, so this run can't see them
+                    if (upload.getAndSet(false))
+                        for (int i = 0; i < 5; i++)
+                            addGarbage(writer, storage, metadb, r);
+                    return Futures.of(true);
+                }, u -> Futures.of(true), true);
+        gc.collect(s -> Futures.of(true));
+        int afterFirst = storage.storage.get(writer).size();
+        gc.collect(s -> Futures.of(true));
+        Assert.assertEquals("blocks uploaded during the first run are collected by the second",
+                afterFirst - 5, storage.storage.get(writer).size());
+    }
+
+    private PublicKeyHash userWithTree(WriteOnlyStorage storage,
+                                       BlockMetadataStore metadb,
+                                       JdbcIpnsAndSocial pointers,
+                                       JdbcUsageStore usage) {
+        SigningKeyPair signer = SigningKeyPair.random(crypto.random, crypto.signer);
+        PublicKeyHash writer = ContentAddressedStorage.hashKey(signer.publicSigningKey);
+        String username = "user";
+        usage.addUserIfAbsent(username);
+        usage.addWriter(username, writer);
+        usage.confirmUsage(username, writer, 10*1024*1024, false);
+        storage.storage.put(writer, new HashMap<>());
+        Cid root = generateTree(42, 10,
+                blocks -> blocks.forEach(b -> storage.storage.get(writer).put(b, true)),
+                (b, kids) -> metadb.put(writer, b, null, new BlockMetadata(10, kids, Collections.emptyList())));
+        byte[] signedCas = signer.signMessage(new PointerUpdate(MaybeMultihash.empty(),
+                MaybeMultihash.of(root), Optional.of(1L)).serialize(), SigningDomain.POINTER).join();
+        pointers.setPointer(writer, Optional.empty(), signedCas).join();
+        usage.updateWriterUsageAtomically(writer, MaybeMultihash.empty(), MaybeMultihash.of(root),
+                Collections.emptySet(), Collections.emptySet(), 1024*1024, 0, false);
+        return writer;
+    }
+
+    private void addGarbage(PublicKeyHash writer, WriteOnlyStorage storage, BlockMetadataStore metadb, Random r) {
+        Cid garbage = r.nextBoolean() ? randomRaw(r) : randomCbor(r);
+        storage.storage.get(writer).put(garbage, true);
+        metadb.put(writer, garbage, null, new BlockMetadata(10, Collections.emptyList(), Collections.emptyList()));
+    }
+
     private Cid generateTree(int seed, int nLeafBlocksLeft, Consumer<List<Cid>> listConsumer, BiConsumer<Cid, List<Cid>> linksConsumer) {
         Random r = new Random(seed);
         List<Cid> buffer = new ArrayList<>(1000);
