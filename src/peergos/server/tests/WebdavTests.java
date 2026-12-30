@@ -4,6 +4,7 @@ import org.eclipse.jetty.server.Server;
 import org.junit.*;
 import org.peergos.util.Pair;
 import peergos.server.*;
+import peergos.server.mount.WebdavBackend;
 import peergos.server.tests.util.TestPorts;
 import peergos.server.util.Args;
 import peergos.server.webdav.MountConfig;
@@ -173,6 +174,62 @@ public class WebdavTests {
             Assert.assertArrayEquals("Modified content should match", modifiedContent, getModified.body());
         } finally {
             webdavServer.stop();
+        }
+    }
+
+    /** A client can send a request's body a moment after its headers, and has to get the answer to what it asked. The
+     *  body, when left unread, also made the server close the connection without a word. */
+    @Test
+    public void webdavBodyAfterItsHeaders() throws Exception {
+        String username = generateUsername();
+        String password = "testpassword";
+        PeergosNetworkUtils.ensureSignedUp(username, password, network, crypto);
+        int webdavPort = TestPorts.getPort();
+        Server webdavServer = WebdavServer.startNonBlocking(webdavPort, "user", "pass",
+                username, password, "http://localhost:" + args.getInt("port"), "basic", MountConfig.disabled());
+        try {
+            HttpClient client = HttpClient.newHttpClient();
+            Map<String, String> bodies = Map.of(
+                    "PROPFIND", "<propfind xmlns=\"DAV:\"><prop><getetag/></prop></propfind>",
+                    "PROPPATCH", "<propertyupdate xmlns=\"DAV:\"><set><prop><getetag>a</getetag></prop></set></propertyupdate>");
+            for (String method : bodies.keySet()) {
+                HttpRequest.BodyPublisher body = HttpRequest.BodyPublishers.ofString(bodies.get(method));
+                HttpResponse<String> res = client.send(
+                        HttpRequest.newBuilder(URI.create("http://localhost:" + webdavPort + "/" + username))
+                                .method(method, HttpRequest.BodyPublishers.fromPublisher(subscriber ->
+                                        CompletableFuture.delayedExecutor(500, TimeUnit.MILLISECONDS).execute(() -> body.subscribe(subscriber)),
+                                        body.contentLength()))
+                                .header("Authorization", "Basic " + Base64.getEncoder().encodeToString("user:pass".getBytes()))
+                                .header("Depth", "0")
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString());
+                Assert.assertEquals(method, 207, res.statusCode());
+                Assert.assertTrue(res.body(), res.body().contains("getetag") && ! res.body().contains("creationdate"));
+            }
+        } finally {
+            webdavServer.stop();
+        }
+    }
+
+    @Test
+    public void linuxDriveSignsInWithBasic() throws Exception {
+        Assume.assumeTrue("the drive is only mounted by gvfs on Linux",
+                System.getProperty("os.name").toLowerCase().startsWith("linux"));
+        String username = generateUsername();
+        String password = "testpassword";
+        UserContext user = PeergosNetworkUtils.ensureSignedUp(username, password, network, crypto);
+        int webdavPort = TestPorts.getPort();
+        WebdavBackend backend = new WebdavBackend();
+        backend.enable(new MountConfig(true, false, true, false, username, password, "user", "pass", webdavPort,
+                "digest", "", ""), user, args.getPeergosDir());
+        try {
+            HttpResponse<String> res = HttpClient.newHttpClient().send(
+                    HttpRequest.newBuilder(URI.create("http://localhost:" + webdavPort + "/")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            Assert.assertTrue(res.headers().map().toString(),
+                    res.headers().firstValue("WWW-Authenticate").orElse("").startsWith("Basic"));
+        } finally {
+            backend.disable();
         }
     }
 

@@ -50,8 +50,10 @@ public class WebdavBackend implements MountBackend {
         // three; only the drive is gated on mountDrive. Thumbnail-cache seeding is for the drive
         // (and a no-op unless running under flatpak).
         WebdavFileSystem fs = new WebdavFileSystem(context, config, wantsDrive);
+        // gvfs sends a file again without its contents when it has to sign in again, as digest asks every minute
+        String authType = isLinux() ? "basic" : config.authType;
         Server server = WebdavServer.startNonBlocking(config.webdavPort, config.webdavUsername,
-                config.webdavPassword, fs, config.authType, config.syncCalendar, config.syncContacts);
+                config.webdavPassword, fs, authType, config.syncCalendar, config.syncContacts);
         Server prevServer = activeServer.getAndSet(server);
         if (prevServer != null) try { prevServer.stop(); } catch (Exception ignored) {}
 
@@ -102,6 +104,10 @@ public class WebdavBackend implements MountBackend {
     public java.util.Optional<String> activeMountPoint() {
         WebdavMount mount = activeMount.get();
         return mount == null ? java.util.Optional.empty() : java.util.Optional.of(mount.getMountPoint());
+    }
+
+    private static boolean isLinux() {
+        return System.getProperty("os.name", "").toLowerCase().startsWith("linux");
     }
 
     private static boolean isMac() {

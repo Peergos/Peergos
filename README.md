@@ -541,6 +541,8 @@ You can run a local webdav bridge which allows you to access your Peergos files 
 ```
 You can then browse to your home directory with http://localhost:8090/$YOUR-USERNAME
 
+On Linux add `-webdav.authorization.scheme basic`, as GNOME's client (gvfs) can save files as empty with the default, digest.
+
 Development
 --------
 ### Dependencies
