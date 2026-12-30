@@ -46,7 +46,8 @@ import java.util.stream.*;
 public class CryptreeNode implements Cborable {
     private static final java.util.logging.Logger LOG = java.util.logging.Logger.getGlobal();
     private static final int CURRENT_VERSION = 1;
-    private static final int META_DATA_PADDING_BLOCKSIZE = 16;
+    // large enough that a file and a directory with names of similar length have properties of one size
+    private static final int META_DATA_PADDING_BLOCKSIZE = 512;
     private static final int BASE_BLOCK_PADDING_BLOCKSIZE = 64;
     private static final int MIN_FRAGMENT_SIZE = 4096;
     private static int MAX_CHILD_LINKS_PER_BLOB = 500;
