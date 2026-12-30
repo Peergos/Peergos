@@ -987,6 +987,17 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
                 return Futures.of(Optional.of(new Pair<>(cached.get(), null)));
             }
         }
+        return getStored(peerIds, owner, hash, range, enforceAuth, bat, persistP2pBlock);
+    }
+
+    /** From the block buffer or S3, not the cbor cache: a gc doesn't clear the cache, so it can hold a deleted block */
+    private CompletableFuture<Optional<Pair<byte[], String>>> getStored(List<Multihash> peerIds,
+                                                                        PublicKeyHash owner,
+                                                                        Cid hash,
+                                                                        Optional<Pair<Integer, Integer>> range,
+                                                                        boolean enforceAuth,
+                                                                        Optional<BatWithId> bat,
+                                                                        boolean persistP2pBlock) {
         Optional<byte[]> buffered = blockBuffer.get(owner, hash).join();
         if (buffered.isPresent()) {
             if (enforceAuth && ! authoriser.allowRead(hash, buffered.get(), id, generateAuth(hash, bat, id, hasher)).join())
@@ -1180,9 +1191,8 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
     public boolean hasBlock(PublicKeyHash owner, Cid hash) {
         if (blockBuffer.hasBlock(owner, hash))
             return true;
-        if (! hash.isRaw() && cborCache.hasBlock(hash))
-            return true;
-        if (owner != null && ! blockMetadata.getAll(owner, List.of(hash)).isEmpty())
+        // not from the cbor cache, which a gc doesn't clear
+        if (owner != null && blockMetadata.unrecorded(owner, List.of(hash)).isEmpty())
             return true;
         return getWithBackoff(() -> hasBlockWithoutBackoff(owner, hash, false));
     }
@@ -1260,7 +1270,8 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
                                               AtomicLong retrievalSize) {
         // Before the presence check, so gc can't delete a block we've decided to reuse
         transactions.addBlocks(new ArrayList<>(hashes), tid, owner);
-        Map<Cid, BlockMetadata> present = blockMetadata.getAll(owner, hashes);
+        Set<Cid> unrecorded = new HashSet<>(blockMetadata.unrecorded(owner, hashes));
+        Map<Cid, BlockMetadata> present = blockMetadata.getAll(owner, hashes.stream().filter(h -> ! unrecorded.contains(h)).toList());
         long original = skippedCount.get();
         if (original/100 != (original + present.size())/100) {
             long skipped = (original + present.size())/100 * 100;
@@ -1644,7 +1655,8 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
             try {
                 parallelism.acquire();
                 try {
-                    if (getSize(owner, c).join().isEmpty())
+                    // these have no metadata row, and a cached one can be of a block a gc has deleted
+                    if ((noReads ? getSize(owner, c) : getSizeOnly(owner, c)).join().isEmpty())
                         missing.add(c);
                 } finally {
                     parallelism.release();
@@ -1924,9 +1936,12 @@ public class S3BlockStorage implements DeletableContentAddressedStorage {
         Optional<BlockMetadata> cached = blockMetadata.get(owner, h);
         if (cached.isPresent())
             return Futures.of(cached.get());
-        Optional<Pair<byte[], String>> data = getRaw(peerIds, owner, h, h.isRaw() ?
+        Optional<Pair<Integer, Integer>> range = h.isRaw() ?
                 Optional.of(new Pair<>(0, Bat.MAX_RAW_BLOCK_PREFIX_SIZE - 1)) :
-                Optional.empty(), false, bat, false).join();
+                Optional.empty();
+        Optional<Pair<byte[], String>> data = (noReads ?
+                getRaw(peerIds, owner, h, range, false, bat, false) :
+                getStored(peerIds, owner, h, range, false, bat, false)).join();
         if (data.isEmpty())
             throw new BlockAbsentException(h);
         byte[] bloc = data.get().left;
