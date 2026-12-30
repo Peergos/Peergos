@@ -510,6 +510,28 @@ public class NetworkAccess {
                         res.stream().flatMap(p -> p.right.stream()).collect(Collectors.toList())));
     }
 
+    /** Those of these chunks, which weren't found, that are stored after all. A chunk also isn't found when the server
+     *  doesn't have its block. This fails then, for a caller that would drop what the chunk holds if it were gone. A
+     *  malformed one is left out. */
+    public CompletableFuture<List<RetrievedCapability>> readAgain(List<AbsoluteCapability> notFound, Snapshot version) {
+        return Futures.combineAllInOrder(notFound.stream()
+                .map(cap -> version.withWriter(cap.owner, cap.writer, this).thenCompose(v -> ! hasTree(v, cap.writer) ?
+                        Futures.of(Optional.<RetrievedCapability>empty()) :
+                        tree.get(v.get(cap.writer).props.get(), cap.owner, cap.writer, cap.getMapKey())
+                                .thenCompose(hash -> ! hash.isPresent() ?
+                                        Futures.of(Optional.<RetrievedCapability>empty()) :
+                                        calculateBat(cap, hasher)
+                                                .thenCompose(bat -> dhtClient.get(cap.owner, (Cid) hash.get(), bat))
+                                                .thenApply(block -> {
+                                                    if (block.isEmpty())
+                                                        throw new IllegalStateException("Couldn't read a file or folder, as the server doesn't have block " + hash);
+                                                    return parseNode(block.get(), cap, hash.get())
+                                                            .map(node -> new RetrievedCapability(cap, node));
+                                                }))))
+                .collect(Collectors.toList()))
+                .thenApply(found -> found.stream().flatMap(Optional::stream).collect(Collectors.toList()));
+    }
+
     /** Those of the given caps, which have the same writer, that are in its tree, without following it to a successor */
     public CompletableFuture<List<RetrievedCapability>> retrieveMetadataInWriter(List<AbsoluteCapability> links, Snapshot current) {
         if (links.isEmpty() || ! hasTree(current, links.get(0).writer))

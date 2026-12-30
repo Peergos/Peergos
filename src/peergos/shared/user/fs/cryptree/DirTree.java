@@ -252,6 +252,8 @@ public class DirTree {
     // the root's node count, free ids, base and level key can be trusted, which a write needs
     private final boolean metaSound;
     private final Map<Integer, Pair<byte[], Optional<Bat>>> locations = new ConcurrentHashMap<>();
+    // leave out nodes that are stored but can't be read, rather than failing
+    private boolean onlyReadable = false;
     private final int allocated;
     private final List<Integer> free;
     private final int base;
@@ -487,7 +489,11 @@ public class DirTree {
                     return chunk.getNextChunkLocation(cap.rBaseKey, Optional.empty(), cap.getMapKey(), cap.bat, network.hasher);
                 }).thenCompose(loc -> {
                     AbsoluteCapability nextCap = cap.withMapKey(loc.left, loc.right);
-                    return chunk.getNextChunk(version, nextCap, network).thenCompose(next -> {
+                    // a chunk that is there but can't be read isn't the end, as converting without it would drop its children
+                    return chunk.getNextChunk(version, nextCap, network).thenCompose(found -> found.isPresent() ?
+                            Futures.of(found) :
+                            network.readAgain(Collections.singletonList(nextCap), version)
+                                    .thenApply(l -> l.stream().findFirst())).thenCompose(next -> {
                         if (next.isEmpty())
                             return Futures.of(Optional.of(loc));
                         if (! seen.add(new ByteArrayWrapper(loc.left)))
@@ -516,6 +522,12 @@ public class DirTree {
     }
 
     private CompletableFuture<Boolean> fetch(Collection<Integer> ids, boolean required) {
+        return fetch(ids, required, ! onlyReadable);
+    }
+
+    /** @param readAgain fail rather than take a node for missing when the server just doesn't have a block. Not for ids that
+     *                   are normally missing, as it is another look-up. */
+    private CompletableFuture<Boolean> fetch(Collection<Integer> ids, boolean required, boolean readAgain) {
         List<Integer> missing = ids.stream()
                 .filter(id -> ! nodes.containsKey(id))
                 .distinct()
@@ -531,11 +543,13 @@ public class DirTree {
                         caps.add(cap.withMapKey(locs.get(i).left, locs.get(i).right));
                     }
                     return network.retrieveAllMetadata(caps, version)
+                            .thenCompose(res -> ! readAgain ? Futures.of(res.left) : network.readAgain(res.right, version)
+                                    .thenApply(more -> Stream.concat(res.left.stream(), more.stream()).collect(Collectors.toList())))
                             .thenCompose(found -> {
-                                if (required && found.left.size() != missing.size())
+                                if (required && found.size() != missing.size())
                                     throw new MalformedTree("Missing directory tree nodes, found " +
-                                            found.left.size() + " of " + missing.size());
-                                return Futures.combineAll(found.left.stream()
+                                            found.size() + " of " + missing.size());
+                                return Futures.combineAll(found.stream()
                                         .map(rc -> nodeData(rc.fileAccess, rc.capability, network)
                                                 .thenApply(data -> {
                                                     int id = idByMapKey.get(new ByteArrayWrapper(rc.capability.getMapKey()));
@@ -736,7 +750,7 @@ public class DirTree {
         }
         if (toCheck.isEmpty())
             return Futures.of(true);
-        return fetch(toCheck, false).thenApply(x -> {
+        return fetch(toCheck, false, false).thenApply(x -> {
             synchronized (nodes) {
                 for (int id : o.reused) {
                     GTree.Node<NamedRelativeCapability> n = nodes.get(id);
@@ -866,7 +880,7 @@ public class DirTree {
     /** The stored node ids from start on, up to the first that isn't: those the chain of chunks reaches. */
     private CompletableFuture<List<Integer>> chainPast(int start, List<Integer> found) {
         List<Integer> batch = IntStream.range(start, start + 32).boxed().collect(Collectors.toList());
-        return fetch(batch, false).thenCompose(x -> {
+        return fetch(batch, false, false).thenCompose(x -> {
             for (int id : batch) {
                 if (! nodes.containsKey(id))
                     return Futures.of(found);
@@ -956,6 +970,12 @@ public class DirTree {
     /** Every child, a level of nodes at a time. */
     public CompletableFuture<List<NamedRelativeCapability>> getAll() {
         return walk(Integer.MAX_VALUE).thenApply(this::inOrder);
+    }
+
+    /** The children that can be found, for a directory being deleted, which a lost block mustn't prevent. */
+    public CompletableFuture<List<NamedRelativeCapability>> getReadable() {
+        onlyReadable = true;
+        return getAll();
     }
 
     /** Check the tree's structure, throwing if it is broken.
@@ -1176,7 +1196,10 @@ public class DirTree {
                         Futures.of(true) :
                         // a link to a child that no longer exists doesn't hold its name, as a chunk rewrite drops it
                         base.withWriter(cap.owner, p.left.cap.toAbsolute(cap).writer, network)
-                                .thenCompose(v -> network.getMetadata(v.get(p.left.cap.toAbsolute(cap).writer), p.left.cap.toAbsolute(cap)))
+                                .thenCompose(v -> network.getMetadata(v.get(p.left.cap.toAbsolute(cap).writer), p.left.cap.toAbsolute(cap))
+                                        .thenCompose(c -> c.isPresent() ? Futures.of(c) :
+                                                network.readAgain(Collections.singletonList(p.left.cap.toAbsolute(cap)), v)
+                                                        .thenApply(l -> l.stream().map(r -> r.fileAccess).findFirst())))
                                 .thenApply(c -> {
                             if (c.isPresent())
                                 throw new IllegalStateException("Name conflict in target directory " + newName);

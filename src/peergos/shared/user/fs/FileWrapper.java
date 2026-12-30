@@ -3951,7 +3951,7 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
             existing = children.putIfAbsent(key, res);
             if (existing != null)
                 return existing;
-            Futures.asyncExceptionally(() -> dir.getAllChildrenCapabilities(current, cap, hasher, network)
+            Futures.asyncExceptionally(() -> dir.getReadableChildrenCapabilities(current, cap, hasher, network)
                             .thenCompose(caps -> network.retrieveAllMetadata(caps.stream().map(c -> c.cap).collect(Collectors.toList()), current)
                                     .thenApply(retrieved -> new Pair<>(caps, retrieved.left))),
                     Futures::errored)

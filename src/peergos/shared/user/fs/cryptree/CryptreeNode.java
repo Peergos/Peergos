@@ -408,6 +408,21 @@ public class CryptreeNode implements Cborable {
                 getAllChildrenCapabilitiesInSnapshot(version, us, hasher, network, startWalk(us), complete));
     }
 
+    /** Like getAllChildrenCapabilities, but without the children that can't be found, for deleting a directory. */
+    public CompletableFuture<Set<NamedAbsoluteCapability>> getReadableChildrenCapabilities(Snapshot inVersion,
+                                                                                           AbsoluteCapability us,
+                                                                                           Hasher hasher,
+                                                                                           NetworkAccess network) {
+        return inVersion.withWriter(us.owner, us.writer, network)
+                .thenCompose(version -> isDirTree(us, network).thenCompose(isTree -> isTree ?
+                        DirTree.load(this, us, version, network)
+                                .thenCompose(DirTree::getReadable)
+                                .thenApply(all -> all.stream()
+                                        .map(c -> c.toAbsolute(us))
+                                        .collect(Collectors.toSet())) :
+                        getAllChildrenCapabilitiesInSnapshot(version, us, hasher, network)));
+    }
+
     private CompletableFuture<Set<NamedAbsoluteCapability>> getAllChildrenCapabilitiesInSnapshot(Snapshot version,
                                                                                                  AbsoluteCapability us,
                                                                                                  Hasher hasher,
@@ -1001,9 +1016,13 @@ public class CryptreeNode implements Cborable {
                     });
         }
 
-        CompletableFuture<Optional<RetrievedCapability>> nextChunk(CryptreeNode chunk, Snapshot current, AbsoluteCapability nextChunkCap) {
+        CompletableFuture<Optional<RetrievedCapability>> nextChunk(CryptreeNode chunk, Snapshot current, AbsoluteCapability nextChunkCap, boolean inTree) {
             CompletableFuture<Optional<RetrievedCapability>> prefetched = nextChunks.remove(new ByteArrayWrapper(nextChunkCap.getMapKey()));
-            return prefetched != null ? prefetched : chunk.getNextChunk(current, nextChunkCap, network);
+            // a tree's node that is there but can't be read isn't the end, as the children after it would be dropped
+            return (prefetched != null ? prefetched : chunk.getNextChunk(current, nextChunkCap, network))
+                    .thenCompose(next -> next.isPresent() || ! inTree ? Futures.of(next) :
+                            network.readAgain(Collections.singletonList(nextChunkCap), current)
+                                    .thenApply(l -> l.stream().findFirst()));
         }
     }
 
@@ -1092,7 +1111,7 @@ public class CryptreeNode implements Cborable {
                 return version.withWriter(us.cap.owner, us.cap.writer, network)
                         .thenCompose(s -> (singleChunkFile ?
                                 Futures.of(Optional.<RetrievedCapability>empty()) :
-                                listings.nextChunk(this, s, nextChunkCap))
+                                listings.nextChunk(this, s, nextChunkCap, tree.isPresent()))
                                 .thenCompose(opt -> {
                                     // the rotated folder ends where the old one looped
                                     if (!opt.isPresent() || ! listings.firstVisit(nextChunkCap))

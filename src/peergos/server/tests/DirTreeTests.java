@@ -6,6 +6,8 @@ import peergos.server.*;
 import peergos.server.util.*;
 import peergos.shared.*;
 import peergos.shared.crypto.*;
+import peergos.shared.crypto.hash.*;
+import peergos.shared.io.ipfs.*;
 import peergos.shared.storage.*;
 import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
@@ -716,6 +718,88 @@ public class DirTreeTests {
         Assert.assertEquals(new CborObject.CborString("from a later version"),
                 ((CborObject.CborMap) rewritten.toCbor()).get("zz"));
         Assert.assertEquals(read.toCbor(), DirTree.NodeData.fromCbor(rewritten.toCbor()).toCbor());
+    }
+
+    /** A server that has lost the block of a tree node mustn't make a change drop the children below it. */
+    @Test
+    public void lostNodeBlockLosesNoChildren() throws Exception {
+        DirTree.setBase(4);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        Set<String> names = IntStream.range(0, 60).mapToObj(i -> String.format("f%03d", i)).collect(Collectors.toSet());
+        upload(user, "d", names);
+        FileWrapper dir = dir(user, "d");
+        WritableAbsoluteCapability cap = dir.writableFilePointer();
+        DirTree.NodeData root = dir.getPointer().fileAccess.getLinkedData(cap.owner, cap.rBaseKey, CryptreeNode.ChildrenLinks::fromCbor,
+                crypto.hasher, user.network, x -> {}).join().tree.get();
+        java.lang.reflect.Method locationOf = DirTree.class.getDeclaredMethod("locationOf", byte[].class, int.class, boolean.class, Hasher.class);
+        locationOf.setAccessible(true);
+        Snapshot version = dir.version;
+        CommittedWriterData wd = version.get(cap.writer);
+        Set<Cid> nodeBlocks = new HashSet<>();
+        for (int id = 1; id < root.allocated.get(); id++) {
+            Pair<byte[], Optional<Bat>> loc = ((CompletableFuture<Pair<byte[], Optional<Bat>>>) locationOf.invoke(null,
+                    root.secret.get(), id, cap.bat.isPresent(), crypto.hasher)).join();
+            MaybeMultihash h = user.network.tree.get(wd.props.get(), cap.owner, cap.writer, loc.left).join();
+            if (h.isPresent())
+                nodeBlocks.add((Cid) h.get());
+        }
+        Assert.assertTrue(nodeBlocks.size() > 3);
+
+        for (Cid lost : nodeBlocks) {
+            DirTree.clearNodeCache();
+            UserContext hidden = PeergosNetworkUtils.ensureSignedUp(user.username, "password",
+                    network.withStorage(s -> new Hiding(s, lost)), crypto);
+            try {
+                dir(hidden, "d").getChildren(crypto.hasher, hidden.network).join();
+                Assert.fail("Listed a directory with a lost node");
+            } catch (Exception expected) {}
+            for (String name : List.of("f000", "f015", "f030", "f045", "f059x")) {
+                try {
+                    dir(hidden, "d").uploadOrReplaceFile(name, AsyncReader.build(new byte[1]), 0, 1, hidden.network, crypto, x -> {}).join();
+                } catch (Exception refused) {}
+            }
+        }
+        DirTree.clearNodeCache();
+        UserContext fresh = PeergosNetworkUtils.ensureSignedUp(user.username, "password", network, crypto);
+        Set<String> listed = dir(fresh, "d").getChildren(crypto.hasher, fresh.network).join().stream()
+                .map(FileWrapper::getName)
+                .collect(Collectors.toSet());
+        Assert.assertTrue(listed.containsAll(names));
+    }
+
+    /** Answers that it doesn't have one block. */
+    private static class Hiding extends DelegatingStorage {
+        private final ContentAddressedStorage target;
+        private final Cid lost;
+
+        Hiding(ContentAddressedStorage target, Cid lost) {
+            super(target);
+            this.target = target;
+            this.lost = lost;
+        }
+
+        @Override
+        public ContentAddressedStorage directToOrigin() {
+            return this;
+        }
+
+        @Override
+        public CompletableFuture<List<byte[]>> getChampLookup(PublicKeyHash owner, Cid root, List<ChunkMirrorCap> caps, Optional<Cid> committedRoot) {
+            return target.getChampLookup(owner, root, caps, committedRoot).thenApply(blocks -> blocks.stream()
+                    .filter(b -> ! crypto.hasher.hash(b, false).join().equals(lost))
+                    .collect(Collectors.toList()));
+        }
+
+        @Override
+        public CompletableFuture<Optional<byte[]>> getRaw(PublicKeyHash owner, Cid hash, Optional<BatWithId> bat) {
+            return hash.equals(lost) ? Futures.of(Optional.empty()) : target.getRaw(owner, hash, bat);
+        }
+
+        @Override
+        public CompletableFuture<Optional<CborObject>> get(PublicKeyHash owner, Cid hash, Optional<BatWithId> bat) {
+            return hash.equals(lost) ? Futures.of(Optional.empty()) : target.get(owner, hash, bat);
+        }
     }
 
     private static void rewriteRoot(UserContext user, FileWrapper dir, UnaryOperator<DirTree.NodeData> change) {
