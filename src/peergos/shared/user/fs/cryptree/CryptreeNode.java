@@ -399,13 +399,16 @@ public class CryptreeNode implements Cborable {
                                                                          Hasher hasher,
                                                                          NetworkAccess network,
                                                                          boolean complete) {
+        Set<Location> seen = startWalk(us);
+        // looked up while we find out whether this is a tree, as a chunked directory needs both
+        CompletableFuture<Optional<RetrievedCapability>> next = nextChunk(version, us, network, hasher, seen, complete);
         return isDirTree(us, network).thenCompose(isTree -> isTree ?
                 DirTree.load(this, us, version, network)
                         .thenCompose(DirTree::getAll)
                         .thenApply(all -> all.stream()
                                 .map(c -> c.toAbsolute(us))
                                 .collect(Collectors.toSet())) :
-                getAllChildrenCapabilitiesInSnapshot(version, us, hasher, network, startWalk(us), complete));
+                getAllChildrenCapabilitiesInSnapshot(version, us, hasher, network, seen, complete, next));
     }
 
     /** Like getAllChildrenCapabilities, but without the children that can't be found, for deleting a directory. */
@@ -428,16 +431,14 @@ public class CryptreeNode implements Cborable {
                                                                                                  Hasher hasher,
                                                                                                  NetworkAccess network,
                                                                                                  Set<Location> seen,
-                                                                                                 boolean complete) {
+                                                                                                 boolean complete,
+                                                                                                 CompletableFuture<Optional<RetrievedCapability>> moreChildrenFuture) {
         CompletableFuture<Set<NamedAbsoluteCapability>> childrenFuture = getDirectChildrenCapabilities(us, version, network);
-
-        CompletableFuture<Optional<RetrievedCapability>> moreChildrenFuture = complete ?
-                nextChunkToChange(version, us, network, hasher, seen) :
-                nextDirChunk(version, us, network, hasher, seen);
 
         return childrenFuture.thenCompose(children -> moreChildrenFuture.thenCompose(moreChildrenSource -> {
                     CompletableFuture<Set<NamedAbsoluteCapability>> moreChildren = moreChildrenSource
-                            .map(d -> d.fileAccess.getAllChildrenCapabilitiesInSnapshot(version, d.capability, hasher, network, seen, complete))
+                            .map(d -> d.fileAccess.getAllChildrenCapabilitiesInSnapshot(version, d.capability, hasher, network, seen, complete,
+                                    d.fileAccess.nextChunk(version, d.capability, network, hasher, seen, complete)))
                             .orElse(CompletableFuture.completedFuture(Collections.emptySet()));
                     return moreChildren.thenApply(moreRetrievedChildren -> Stream.concat(
                                     children.stream(),
@@ -453,13 +454,15 @@ public class CryptreeNode implements Cborable {
                                                                                          AbsoluteCapability us,
                                                                                          Hasher hasher,
                                                                                          NetworkAccess network) {
+        Set<Location> seen = startWalk(us);
+        CompletableFuture<Optional<RetrievedCapability>> next = nextDirChunk(version, us, network, hasher, seen);
         return isDirTree(us, network).thenCompose(isTree -> isTree ?
                 DirTree.load(this, us, version, network)
                         .thenCompose(t -> t.getByNames(names))
                         .thenApply(found -> found.stream()
                                 .map(c -> c.toAbsolute(us))
                                 .collect(Collectors.toSet())) :
-            getAllChildrenCapabilitiesInSnapshot(version, us, hasher, network)
+            getAllChildrenCapabilitiesInSnapshot(version, us, hasher, network, seen, false, next)
                     .thenApply(all -> all.stream()
                             .filter(c -> names.contains(c.name.name))
                             .collect(Collectors.toSet())));
@@ -788,6 +791,17 @@ public class CryptreeNode implements Cborable {
 
     public static IllegalStateException loopedFolder() {
         return new IllegalStateException("This folder's chunks loop back on themselves, so it can't be changed. It can still be deleted, or have write access to it revoked.");
+    }
+
+    private CompletableFuture<Optional<RetrievedCapability>> nextChunk(Snapshot version,
+                                                                       AbsoluteCapability us,
+                                                                       NetworkAccess network,
+                                                                       Hasher hasher,
+                                                                       Set<Location> seen,
+                                                                       boolean complete) {
+        return complete ?
+                nextChunkToChange(version, us, network, hasher, seen) :
+                nextDirChunk(version, us, network, hasher, seen);
     }
 
     /** The next chunk of a folder, or empty where it loops back to one this walk has already visited, as reads
