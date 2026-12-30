@@ -115,4 +115,12 @@ public class RecurrenceTests {
         Assert.assertEquals(Optional.empty(), Recurrence.parse("FREQ=WEEKLY;BYDAY=XX"));
         Assert.assertEquals(Optional.empty(), Recurrence.parse("FREQ=WEEKLY;INTERVAL=0"));
     }
+
+    /** One entry's rule must not stop the rest of its calendar from being read. */
+    @Test
+    public void aStepPastTheLastYearEndsTheSeries() {
+        for (String rule : List.of("FREQ=YEARLY;INTERVAL=999999999", "FREQ=YEARLY;INTERVAL=2147483647",
+                "FREQ=DAILY;INTERVAL=2147483647;BYMONTH=2;BYMONTHDAY=30"))
+            Assert.assertEquals(rule, at("2026-01-05T09:00"), expand(rule, "2026-01-05T09:00", 100));
+    }
 }

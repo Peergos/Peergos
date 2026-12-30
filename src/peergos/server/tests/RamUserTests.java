@@ -19,6 +19,7 @@ import peergos.shared.io.ipfs.Cid;
 import peergos.shared.login.mfa.*;
 import peergos.shared.social.*;
 import peergos.shared.storage.BlockCache;
+import peergos.shared.storage.ChunkMirrorCap;
 import peergos.shared.storage.ContentAddressedStorage;
 import peergos.shared.storage.DelegatingStorage;
 import peergos.shared.storage.UnauthedCachingStorage;
@@ -1036,6 +1037,55 @@ public class RamUserTests extends UserTests {
             reader.readIntoArray(read, 0, read.length).join();
             Assert.assertArrayEquals(Arrays.copyOfRange(fileData, target, target + read.length), read);
         }
+    }
+
+    /** What is looked up ahead can answer at once, and what waited for that answer reads on in the same call */
+    @Test(timeout = 120_000)
+    public void readOnDuringALookupAhead() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "test", network, crypto);
+        byte[] fileData = new byte[3 * Chunk.LEGACY_SIZE];
+        new Random(11).nextBytes(fileData);
+        context.getUserRoot().join().uploadOrReplaceFile("read-on.bin", new AsyncReader.ArrayBacked(fileData), fileData.length,
+                context.network, context.crypto, () -> false, l -> {}).join();
+        FileWrapper file = context.getByPath(PathUtil.get(username, "read-on.bin")).join().get();
+        FileProperties props = file.getFileProperties();
+        AbsoluteCapability cap = file.getPointer().capability;
+        byte[] thirdChunk = FileProperties.calculateMapKey(props.streamSecret.get(), cap.getMapKey(), cap.bat,
+                2L * props.chunkSize, props.chunkSize, crypto.hasher).join().left;
+
+        // the second chunk's data comes in the middle of the lookup of the third, ahead of its turn
+        AtomicBoolean reading = new AtomicBoolean();
+        CompletableFuture<Runnable> secondChunk = new CompletableFuture<>();
+        NetworkAccess inOrder = network.clear().withStorage(s -> new DelegatingStorage(s) {
+            @Override
+            public ContentAddressedStorage directToOrigin() {
+                return this;
+            }
+
+            @Override
+            public CompletableFuture<List<FragmentWithHash>> downloadFragments(PublicKeyHash owner, List<Cid> hashes, List<BatWithId> bats,
+                                                                               Hasher h, ProgressConsumer<Long> monitor, double spaceIncreaseFactor) {
+                CompletableFuture<List<FragmentWithHash>> data = super.downloadFragments(owner, hashes, bats, h, monitor, spaceIncreaseFactor);
+                if (! reading.compareAndSet(true, false))
+                    return data;
+                CompletableFuture<List<FragmentWithHash>> held = new CompletableFuture<>();
+                secondChunk.complete(() -> held.complete(data.join()));
+                return held;
+            }
+
+            @Override
+            public CompletableFuture<List<byte[]>> getChampLookup(PublicKeyHash owner, Cid root, List<ChunkMirrorCap> caps, Optional<Cid> committedRoot) {
+                if (caps.stream().anyMatch(c -> Arrays.equals(c.mapKey, thirdChunk)))
+                    secondChunk.join().run();
+                return super.getChampLookup(owner, root, caps, committedRoot);
+            }
+        });
+        AsyncReader reader = file.getBufferedInputStream(inOrder, crypto, props.sizeHigh(), props.sizeLow(), 1, l -> {}).join();
+        reading.set(true);
+        byte[] read = new byte[fileData.length];
+        reader.readIntoArray(read, 0, read.length).get(60, TimeUnit.SECONDS);
+        Assert.assertArrayEquals(fileData, read);
     }
 
     @Test

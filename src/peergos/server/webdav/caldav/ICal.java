@@ -295,6 +295,11 @@ public final class ICal {
         return v.length() == 15 && property.param("TZID").isEmpty();
     }
 
+    /** The day a DATE names, yyyyMMdd. */
+    public static Optional<LocalDate> localDate(String v) {
+        return v.length() == 8 ? localDateTime(v + "T000000").map(LocalDateTime::toLocalDate) : Optional.empty();
+    }
+
     /** A DATE-TIME's local part, yyyyMMdd'T'HHmmss, with no zone. */
     public static Optional<LocalDateTime> localDateTime(String v) {
         if (v.length() != 15 || v.charAt(8) != 'T')
@@ -312,10 +317,13 @@ public final class ICal {
         }
     }
 
-    /** RFC 5545 durations, which unlike ISO 8601 allow weeks and disallow months. */
+    /**
+     * RFC 5545 durations, which unlike ISO 8601 allow weeks and disallow months. A number of
+     * more than nine digits is not read, as long ones overflow a Duration.
+     */
     public static Optional<Duration> parseDuration(String value) {
         java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("([+-])?P(?:(\\d+)W)?(?:(\\d+)D)?(?:T(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+)S)?)?")
+                .compile("([+-])?P(?:(\\d{1,9})W)?(?:(\\d{1,9})D)?(?:T(?:(\\d{1,9})H)?(?:(\\d{1,9})M)?(?:(\\d{1,9})S)?)?")
                 .matcher(value.trim());
         if (! m.matches())
             return Optional.empty();
