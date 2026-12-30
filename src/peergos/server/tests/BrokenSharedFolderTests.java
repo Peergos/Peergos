@@ -152,6 +152,47 @@ public class BrokenSharedFolderTests {
             Assert.assertFalse("a revoked key can still move its pointer", movePointer(owner, old));
     }
 
+    /** Nobody misbehaves here: anyone with write access may delete and rename what is in a folder */
+    @Test
+    public void aFolderWhoseSharedItemsWereDeletedOrRenamedCanBeRevoked() {
+        Pair<UserContext, UserContext> users = sharedFolder("g");
+        UserContext owner = users.left, writer = users.right;
+        Path b = PathUtil.get(owner.username, "a", "b");
+        for (String name : List.of("deleted", "renamed", "folder", "replaced")) {
+            mkdir(owner, b, name);
+            upload(owner, b.resolve(name), "x.txt");
+        }
+        upload(owner, b, "read.txt");
+        owner.shareReadAccessWith(b.resolve("read.txt"), Set.of(writer.username)).join();
+        owner.shareWriteAccessWith(b.resolve("folder"), Set.of(writer.username)).join();
+        owner.shareWriteAccessWith(b.resolve("replaced"), Set.of(writer.username)).join();
+        link(owner, b.resolve("renamed"));
+        link(owner, b.resolve("deleted").resolve("x.txt"));
+        LinkProperties several = link(owner, b.resolve("one.txt"), b.resolve("two.txt"));
+
+        UserContext member = signIn(writer.username);
+        for (String name : List.of("deleted", "folder", "replaced", "read.txt", "one.txt"))
+            member.getByPath(b.resolve(name)).join().get()
+                    .remove(member.getByPath(b).join().get(), b.resolve(name), member).join();
+        member.getByPath(b.resolve("renamed")).join().get()
+                .rename("other", member.getByPath(b).join().get(), b.resolve("renamed"), member).join();
+        mkdir(member, b, "replaced");
+
+        signIn(owner.username).unShareWriteAccessWith(b, Set.of(writer.username)).join();
+        Assert.assertTrue(signIn(writer.username).getByPath(b).join().isEmpty());
+        UserContext after = signIn(owner.username);
+        Assert.assertEquals(Set.of("two.txt", "other", "replaced"), names(after, b));
+        UserContext guest = UserContext.fromSecretLinkV2(several.toLinkString(owner.signer.publicKeyHash),
+                () -> Futures.of(""), after.network.clear(), crypto).join();
+        Assert.assertTrue("a link keeps the items that are left", guest.getByPath(b.resolve("two.txt")).join().isPresent());
+        after.deleteSecretLink(several.label, b.resolve("two.txt"), false).join();
+    }
+
+    private static LinkProperties link(UserContext owner, Path... items) {
+        return owner.createSecretLink(Stream.of(items).map(Path::toString).collect(Collectors.toList()), List.of(),
+                Optional.empty(), Optional.empty(), "", false).join();
+    }
+
     @Test
     public void aFolderOfManyChunksIsNotTakenForALoop() {
         int originalMaxLinks = CryptreeNode.getMaxChildLinksPerBlob();
