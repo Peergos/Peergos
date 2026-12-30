@@ -227,6 +227,7 @@ public class DirTree {
     // far more than a tree of any size has, as levels come from a hash
     private static final int MAX_LEVEL = 64;
     private static final int MAX_NODES = 1 << 24;
+    private static final int COUNT_BATCH = 4;
 
     private static final class MissingNode extends RuntimeException {
         final int id;
@@ -923,10 +924,15 @@ public class DirTree {
     private CompletableFuture<Walk> walkLevel(Map<Integer, Integer> frontier, Walk w, int limit) {
         if (frontier.isEmpty() || w.entries >= limit)
             return Futures.of(w);
-        return fetch(frontier.keySet(), false).thenCompose(x -> {
-            Map<Integer, Integer> next = new HashMap<>();
+        // a count needs only a few nodes of a level, which can be most of the tree
+        Map<Integer, Integer> level = new TreeMap<>(frontier);
+        if (limit < Integer.MAX_VALUE)
+            level.keySet().retainAll(level.keySet().stream().limit(COUNT_BATCH).collect(Collectors.toSet()));
+        return fetch(level.keySet(), false).thenCompose(x -> {
+            Map<Integer, Integer> next = new HashMap<>(frontier);
+            next.keySet().removeAll(level.keySet());
             synchronized (nodes) {
-                for (Map.Entry<Integer, Integer> e : new TreeMap<>(frontier).entrySet()) {
+                for (Map.Entry<Integer, Integer> e : level.entrySet()) {
                     GTree.Node<NamedRelativeCapability> n = nodes.get(e.getKey());
                     if (n == null || n.level < 0 || n.level >= nodes.get(e.getValue()).level) {
                         w.sound = false;
