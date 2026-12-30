@@ -1,6 +1,7 @@
 package peergos.shared.hamt;
 
 import peergos.shared.MaybeMultihash;
+import peergos.shared.cbor.CborObject;
 import peergos.shared.cbor.Cborable;
 import peergos.shared.crypto.SigningPrivateKeyAndPublicHash;
 import peergos.shared.crypto.hash.Hasher;
@@ -72,6 +73,15 @@ public class ChampUtil {
                 });
     }
 
+    /** A node a champ links to. One the server doesn't have isn't an empty one: a merge would remove all it holds. */
+    private static CompletableFuture<Optional<CborObject>> node(PublicKeyHash owner, Multihash hash, ContentAddressedStorage storage) {
+        return storage.get(owner, (Cid) hash, Optional.empty()).thenApply(node -> {
+            if (node.isEmpty())
+                throw new IllegalStateException("Couldn't merge a concurrent change, as the server doesn't have block " + hash);
+            return node;
+        });
+    }
+
     public static <V extends Cborable> CompletableFuture<Boolean> applyToDiff(
             PublicKeyHash owner,
             MaybeMultihash original,
@@ -87,9 +97,9 @@ public class ChampUtil {
 
         if (updated.equals(original))
             return CompletableFuture.completedFuture(true);
-        return original.map(h -> storage.get(owner, (Cid)h, Optional.empty())).orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()))
+        return original.map(h -> node(owner, h, storage)).orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()))
                 .thenApply(rawOpt -> rawOpt.map(y -> Champ.fromCbor(y, fromCbor)))
-                .thenCompose(left -> updated.map(h -> storage.get(owner, (Cid)h, Optional.empty())).orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()))
+                .thenCompose(left -> updated.map(h -> node(owner, h, storage)).orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()))
                         .thenApply(rawOpt -> rawOpt.map(y -> Champ.fromCbor(y, fromCbor)))
                         .thenCompose(right -> Champ.hashAndMaskKeys(higherLeftMappings, depth, bitWidth, hasher)
                                 .thenCompose(leftHigherMappingsByBit -> Champ.hashAndMaskKeys(higherRightMappings, depth, bitWidth, hasher)
