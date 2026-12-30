@@ -59,7 +59,7 @@ public class DirTreeTests {
 
     private static void check(UserContext user, String dirName, Set<String> expected, Random r) {
         FileWrapper dir = dir(user, dirName);
-        Assert.assertTrue(dir.getPointer().fileAccess.isDirTree(dir.getPointer().capability.rBaseKey));
+        Assert.assertTrue(dir.getPointer().fileAccess.isDirTree(dir.getPointer().capability, user.network).join());
         int size = DirTree.load(dir.getPointer().fileAccess, dir.getPointer().capability, dir.version, network)
                 .thenCompose(DirTree::verify).join();
         Assert.assertEquals(expected.size(), size);
@@ -210,7 +210,7 @@ public class DirTreeTests {
         List<String> names = IntStream.range(0, 30).mapToObj(i -> "c" + i).collect(Collectors.toList());
         upload(user, "u", names);
         upload(user, "v", names);
-        Assert.assertFalse(dir(user, "u").getPointer().fileAccess.isDirTree(dir(user, "u").getPointer().capability.rBaseKey));
+        Assert.assertFalse(dir(user, "u").getPointer().fileAccess.isDirTree(dir(user, "u").getPointer().capability, user.network).join());
         List<AbsoluteCapability> oldU = laterChunks(dir(user, "u"));
         List<AbsoluteCapability> oldV = laterChunks(dir(user, "v"));
         Assert.assertTrue(oldU.size() > 3);
@@ -675,10 +675,28 @@ public class DirTreeTests {
         check(signIn(user.username), "m", expected, new Random(16));
     }
 
+    /** The server can't tell a file from a directory, or a tree's root from a chunked directory, by stored size. */
+    @Test
+    public void nodesLookAlikeAtRest() {
+        UserContext user = newUser();
+        user.getUserRoot().join().uploadOrReplaceFile("small.txt", AsyncReader.build(new byte[10]), 0, 10,
+                network, crypto, x -> {}).join();
+        DirTree.setNewDirsAreTrees(false);
+        user.getUserRoot().join().mkdir("chunked", network, false, user.mirrorBatId(), crypto).join();
+        DirTree.setNewDirsAreTrees(true);
+        user.getUserRoot().join().mkdir("tree", network, false, user.mirrorBatId(), crypto).join();
+        for (int i = 0; i < 3; i++)
+            dir(user, "tree").uploadOrReplaceFile("f" + i, AsyncReader.build(new byte[1]), 0, 1, network, crypto, x -> {}).join();
+        Assert.assertTrue(dir(user, "tree").getPointer().fileAccess.isDirTree(dir(user, "tree").getPointer().capability, network).join());
+        int file = dir(user, "small.txt").getPointer().fileAccess.serialize().length;
+        Assert.assertEquals(file, dir(user, "chunked").getPointer().fileAccess.serialize().length);
+        Assert.assertEquals(file, dir(user, "tree").getPointer().fileAccess.serialize().length);
+    }
+
     /** A field this version doesn't know survives a read and a rewrite of the node. */
     @Test
     public void unknownNodeFieldsAreKept() {
-        DirTree.NodeData plain = DirTree.NodeData.emptyRoot(256, new byte[32], Optional.empty());
+        DirTree.NodeData plain = DirTree.NodeData.emptyRoot(256, new byte[32], new byte[32], Optional.empty());
         CborObject.CborMap plainCbor = (CborObject.CborMap) plain.toCbor();
         SortedMap<String, Cborable> state = new TreeMap<>();
         for (String key : plainCbor.keySet())
@@ -687,7 +705,7 @@ public class DirTreeTests {
         DirTree.NodeData read = DirTree.NodeData.fromCbor(CborObject.CborMap.build(state));
         Assert.assertEquals(Set.of("zz"), read.unknown.keySet());
         DirTree.NodeData rewritten = DirTree.NodeData.fromNode(read.toNode(DirTree.ROOT), read.allocated, read.free, read.base,
-                read.levelKey, read.blocker, read.unknown);
+                read.levelKey, read.secret, read.blocker, read.unknown);
         Assert.assertEquals(new CborObject.CborString("from a later version"),
                 ((CborObject.CborMap) rewritten.toCbor()).get("zz"));
         Assert.assertEquals(read.toCbor(), DirTree.NodeData.fromCbor(rewritten.toCbor()).toCbor());
@@ -708,7 +726,7 @@ public class DirTreeTests {
     private static DirTree.NodeData withRoot(DirTree.NodeData r, int level, List<NamedRelativeCapability> entries,
                                              List<Integer> children, Optional<Integer> allocated, List<Integer> free,
                                              Optional<Integer> base, Optional<byte[]> levelKey) {
-        return new DirTree.NodeData(level, entries, children, allocated, free, base, levelKey, r.blocker);
+        return new DirTree.NodeData(level, entries, children, allocated, free, base, levelKey, r.secret, r.blocker);
     }
 
     private static <T> T within(int seconds, Supplier<T> action) {

@@ -311,11 +311,11 @@ public class FileWrapper {
         ensureUnmodified();
         if (!this.isDirectory())
             return CompletableFuture.completedFuture(0);
-        if (pointer.fileAccess.isDirTree(pointer.capability.rBaseKey))
-            return DirTree.load(pointer.fileAccess, pointer.capability, version, network)
-                    .thenCompose(t -> t.countUpTo(CryptreeNode.getMaxChildLinksPerBlob()));
-        return pointer.fileAccess.getDirectChildrenCapabilities(pointer.capability, version, network)
-                .thenApply(Set::size);
+        return pointer.fileAccess.isDirTree(pointer.capability, network).thenCompose(isTree -> isTree ?
+                DirTree.load(pointer.fileAccess, pointer.capability, version, network)
+                        .thenCompose(t -> t.countUpTo(CryptreeNode.getMaxChildLinksPerBlob())) :
+                pointer.fileAccess.getDirectChildrenCapabilities(pointer.capability, version, network)
+                        .thenApply(Set::size));
     }
 
     @JsMethod
@@ -4069,11 +4069,11 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                                                     }))
                                                             // 3. Own chunk chain last
                                                             .thenCompose(v -> deleteChunkChain(currentCap, ourSigner, chunk, streamSecret, tid, hasher, network, v, committer))
-                                                            .thenCompose(v -> ! chunk.isDirTree(currentCap.rBaseKey) ? Futures.of(v) :
+                                                            .thenCompose(v -> chunk.isDirTree(currentCap, network).thenCompose(isTree -> ! isTree ? Futures.of(v) :
                                                                     DirTree.blocker(chunk, currentCap, network)
                                                                             .thenCompose(b -> b.isEmpty() ? Futures.of(v) :
                                                                                     network.deleteAllChunksIfPresent(v, committer, currentCap.owner, ourSigner,
-                                                                                            Collections.singletonList(b.get()), tid)));
+                                                                                            Collections.singletonList(b.get()), tid))));
                                                 });
                                     })
                                     .thenCompose(s -> removeSigningKeys ?

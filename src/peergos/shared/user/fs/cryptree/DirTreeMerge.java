@@ -142,11 +142,11 @@ public class DirTreeMerge {
 
     private static CompletableFuture<DirTree> load(WritableAbsoluteCapability dir, Snapshot version, NetworkAccess network) {
         return DirTree.current(dir, version, network)
-                .thenCompose(root -> {
-                    if (! root.isDirTree(dir.rBaseKey))
+                .thenCompose(root -> root.isDirTree(dir, network).thenCompose(isTree -> {
+                    if (! isTree)
                         throw new ChampUtil.ConcurrentModification();
                     return DirTree.load(root, dir, version, network);
-                });
+                }));
     }
 
     private static boolean same(Cborable a, Cborable b) {

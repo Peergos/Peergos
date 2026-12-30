@@ -24,7 +24,7 @@ import java.util.stream.*;
  *  shape depends only on its names, and nothing ever needs rebalancing or compacting.
  *
  *  Node 0 is the directory's first chunk, and always the root. Node i is stored at a map key and BAT derived from the
- *  tree secret, in the first chunk's base block, and i. Each node's next chunk is node i + 1, and a node's entries are
+ *  tree secret, in the root's own data, and i. Each node's next chunk is node i + 1, and a node's entries are
  *  its chunk's children, so code that walks a directory's chunks sees every child. A freed node is left as an empty
  *  node, to keep that chain whole, and reused by the next allocation.
  *
@@ -71,6 +71,9 @@ public class DirTree {
         public final Optional<Integer> base;
         // hashed with a name to give its level, which a rotation keeps, as the tree's shape depends on it
         public final Optional<byte[]> levelKey;
+        // only in the root: locates the other nodes. Here rather than in the base block, so a tree's first chunk
+        // can't be told from any other directory's by its size
+        public final Optional<byte[]> secret;
         // the chunk a conversion left at the old chain's end, which a delete of the directory removes
         public final Optional<Pair<byte[], Optional<Bat>>> blocker;
         // fields a later version added, kept when this one rewrites the node
@@ -83,8 +86,9 @@ public class DirTree {
                         List<Integer> free,
                         Optional<Integer> base,
                         Optional<byte[]> levelKey,
+                        Optional<byte[]> secret,
                         Optional<Pair<byte[], Optional<Bat>>> blocker) {
-            this(level, entries, children, allocated, free, base, levelKey, blocker, new TreeMap<>());
+            this(level, entries, children, allocated, free, base, levelKey, secret, blocker, new TreeMap<>());
         }
 
         public NodeData(int level,
@@ -94,6 +98,7 @@ public class DirTree {
                         List<Integer> free,
                         Optional<Integer> base,
                         Optional<byte[]> levelKey,
+                        Optional<byte[]> secret,
                         Optional<Pair<byte[], Optional<Bat>>> blocker,
                         SortedMap<String, Cborable> unknown) {
             if (children.size() != entries.size() + 1)
@@ -105,18 +110,27 @@ public class DirTree {
             this.free = free;
             this.base = base;
             this.levelKey = levelKey;
+            this.secret = secret;
             this.blocker = blocker;
             this.unknown = unknown;
         }
 
         public static NodeData empty() {
             return new NodeData(0, Collections.emptyList(), Collections.singletonList(GTree.NONE), Optional.empty(),
-                    Collections.emptyList(), Optional.empty(), Optional.empty(), Optional.empty());
+                    Collections.emptyList(), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         }
 
-        public static NodeData emptyRoot(int base, byte[] levelKey, Optional<Pair<byte[], Optional<Bat>>> blocker) {
+        public static NodeData emptyRoot(int base, byte[] secret, byte[] levelKey, Optional<Pair<byte[], Optional<Bat>>> blocker) {
             return new NodeData(0, Collections.emptyList(), Collections.singletonList(GTree.NONE), Optional.of(1),
-                    Collections.emptyList(), Optional.of(base), Optional.of(levelKey), blocker);
+                    Collections.emptyList(), Optional.of(base), Optional.of(levelKey), Optional.of(secret), blocker);
+        }
+
+        public boolean isRoot() {
+            return secret.isPresent();
+        }
+
+        public NodeData withSecret(byte[] newSecret) {
+            return new NodeData(level, entries, children, allocated, free, base, levelKey, Optional.of(newSecret), blocker, unknown);
         }
 
         /** This node with each entry pointed at the new link for its old location, keeping the entry's own name, which
@@ -128,7 +142,7 @@ public class DirTree {
                             .map(r -> new NamedRelativeCapability(e.name, r.cap, r.isDir, r.mimetype, r.created))
                             .orElseGet(() -> relative(newUs, e.toAbsolute(us))))
                     .collect(Collectors.toList());
-            return new NodeData(level, updated, children, allocated, free, base, levelKey, Optional.empty(), unknown);
+            return new NodeData(level, updated, children, allocated, free, base, levelKey, secret, Optional.empty(), unknown);
         }
 
         public GTree.Node<NamedRelativeCapability> toNode(int id) {
@@ -144,10 +158,11 @@ public class DirTree {
                                         List<Integer> free,
                                         Optional<Integer> base,
                                         Optional<byte[]> levelKey,
+                                        Optional<byte[]> secret,
                                         Optional<Pair<byte[], Optional<Bat>>> blocker,
                                         SortedMap<String, Cborable> unknown) {
             return new NodeData(n.level, new ArrayList<>(n.values), new ArrayList<>(n.children), allocated, free, base,
-                    levelKey, blocker, unknown);
+                    levelKey, secret, blocker, unknown);
         }
 
         @Override
@@ -161,6 +176,7 @@ public class DirTree {
             allocated.ifPresent(a -> state.put("a", new CborObject.CborLong(a)));
             base.ifPresent(b -> state.put("B", new CborObject.CborLong(b)));
             levelKey.ifPresent(k -> state.put("k", new CborObject.CborByteArray(k)));
+            secret.ifPresent(t -> state.put("s", new CborObject.CborByteArray(t)));
             if (! free.isEmpty())
                 state.put("f", new CborObject.CborList(free.stream()
                         .map(i -> new CborObject.CborLong(i))
@@ -172,7 +188,7 @@ public class DirTree {
             return CborObject.CborMap.build(state);
         }
 
-        private static final Set<String> KNOWN = Set.of("v", "c", "i", "a", "B", "k", "f", "b", "bb");
+        private static final Set<String> KNOWN = Set.of("v", "c", "i", "a", "B", "k", "s", "f", "b", "bb");
 
         public static NodeData fromCbor(Cborable cbor) {
             if (! (cbor instanceof CborObject.CborMap))
@@ -184,6 +200,7 @@ public class DirTree {
                     Collections.emptyList();
             Optional<Integer> base = m.getOptionalLong("B").map(Long::intValue);
             Optional<byte[]> levelKey = m.getOptionalByteArray("k");
+            Optional<byte[]> secret = m.getOptionalByteArray("s");
             Optional<Pair<byte[], Optional<Bat>>> blocker = m.containsKey("b") ?
                     Optional.of(new Pair<>(m.getByteArray("b"), m.containsKey("bb") ? Optional.of(m.get("bb", Bat::fromCbor)) : Optional.empty())) :
                     Optional.empty();
@@ -192,7 +209,7 @@ public class DirTree {
                 if (! KNOWN.contains(key))
                     unknown.put(key, m.get(key));
             return new NodeData((int) m.getLong("v"), m.getList("c", NamedRelativeCapability::fromCbor),
-                    m.getList("i", c -> (int) ((CborObject.CborLong) c).value), allocated, free, base, levelKey, blocker, unknown);
+                    m.getList("i", c -> (int) ((CborObject.CborLong) c).value), allocated, free, base, levelKey, secret, blocker, unknown);
         }
     }
 
@@ -242,10 +259,10 @@ public class DirTree {
     private final boolean empty;
     private final Optional<Pair<byte[], Optional<Bat>>> blocker;
 
-    private DirTree(CryptreeNode root, AbsoluteCapability cap, byte[] secret, NodeData rootData, Snapshot version, NetworkAccess network) {
+    private DirTree(CryptreeNode root, AbsoluteCapability cap, NodeData rootData, Snapshot version, NetworkAccess network) {
         this.root = root;
         this.cap = cap;
-        this.secret = secret;
+        this.secret = rootData.secret.orElseThrow(() -> new IllegalStateException("Not a directory tree"));
         this.version = version;
         this.network = network;
         this.allocated = rootData.allocated.orElse(0);
@@ -298,14 +315,12 @@ public class DirTree {
     }
 
     public static CompletableFuture<DirTree> load(CryptreeNode root, AbsoluteCapability cap, Snapshot version, NetworkAccess network) {
-        byte[] secret = root.getBaseBlock(cap.rBaseKey).treeSecret
-                .orElseThrow(() -> new IllegalStateException("Not a directory tree"));
         return nodeData(root, cap, network)
-                .thenApply(data -> new DirTree(root, cap, secret, data, version, network));
+                .thenApply(data -> new DirTree(root, cap, data, version, network));
     }
 
     // a node's children are a block of their own, fetched again on every read without this
-    private static final Map<Pair<Multihash, ByteArrayWrapper>, NodeData> decoded = new LRUCache<>(128);
+    private static final Map<Pair<Multihash, ByteArrayWrapper>, CryptreeNode.ChildrenLinks> decoded = new LRUCache<>(128);
 
     public static void clearNodeCache() {
         synchronized (decoded) {
@@ -313,26 +328,37 @@ public class DirTree {
         }
     }
 
-    private static CompletableFuture<NodeData> nodeData(CryptreeNode node, AbsoluteCapability cap, NetworkAccess network) {
+    /** The decoded children of a directory chunk, which say whether it is a tree. */
+    static CompletableFuture<CryptreeNode.ChildrenLinks> links(CryptreeNode node, AbsoluteCapability cap, NetworkAccess network) {
         Optional<Pair<Multihash, ByteArrayWrapper>> key = node.committedHash().toOptional()
                 .map(h -> new Pair<>(h, new ByteArrayWrapper(cap.rBaseKey.serialize())));
         if (key.isPresent()) {
             synchronized (decoded) {
-                NodeData cached = decoded.get(key.get());
+                CryptreeNode.ChildrenLinks cached = decoded.get(key.get());
                 if (cached != null)
                     return Futures.of(cached);
             }
         }
         return node.getLinkedData(cap.owner, cap.rBaseKey, CryptreeNode.ChildrenLinks::fromCbor, network.hasher, network, x -> {})
                 .thenApply(links -> {
-                    NodeData data = links.tree.orElseThrow(() -> new IllegalStateException("Not a directory tree node"));
                     key.ifPresent(k -> {
                         synchronized (decoded) {
-                            decoded.put(k, data);
+                            decoded.put(k, links);
                         }
                     });
-                    return data;
+                    return links;
                 });
+    }
+
+    private static CompletableFuture<NodeData> nodeData(CryptreeNode node, AbsoluteCapability cap, NetworkAccess network) {
+        return links(node, cap, network)
+                .thenApply(links -> links.tree.orElseThrow(() -> new IllegalStateException("Not a directory tree node")));
+    }
+
+    static CompletableFuture<Boolean> isTreeRoot(CryptreeNode node, AbsoluteCapability cap, NetworkAccess network) {
+        if (! node.isDirectory())
+            return Futures.of(false);
+        return links(node, cap, network).thenApply(l -> l.tree.map(NodeData::isRoot).orElse(false));
     }
 
     public static CompletableFuture<CryptreeNode.DirAndChildren> createEmptyRoot(SymmetricKey rBaseKey,
@@ -349,9 +375,8 @@ public class DirTree {
         return locationOf(secret, 1, inlineBat.isPresent(), hasher)
                 .thenCompose(next -> CryptreeNode.createDir(MaybeMultihash.empty(), rBaseKey, wBaseKey, signingPair, props,
                         parentCap, parentKey, RelativeCapability.buildSubsequentChunk(next.left, next.right, rBaseKey),
-                        new CryptreeNode.ChildrenLinks(NodeData.emptyRoot(defaultBase(), random.randomBytes(SECRET_BYTES), Optional.empty())),
-                        inlineBat, mirrorBat,
-                        Optional.of(secret), random, hasher));
+                        new CryptreeNode.ChildrenLinks(NodeData.emptyRoot(defaultBase(), secret, random.randomBytes(SECRET_BYTES), Optional.empty())),
+                        inlineBat, mirrorBat, random, hasher));
     }
 
     static CompletableFuture<Pair<byte[], Optional<Bat>>> locationOf(byte[] secret, int id, boolean withBat, Hasher hasher) {
@@ -374,8 +399,8 @@ public class DirTree {
                                                                          NetworkAccess network,
                                                                          SafeRandom random,
                                                                          Hasher hasher) {
-        return current(us, base, network).thenCompose(dir -> {
-            if (dir.isDirTree(us.rBaseKey))
+        return current(us, base, network).thenCompose(dir -> isTreeRoot(dir, us, network).thenCompose(isTree -> {
+            if (isTree)
                 return load(dir, us, base, network).thenApply(t -> Optional.of(new Pair<>(base, t)));
             return convert(dir, base, committer, us, signer, network, random, hasher)
                     .thenCompose(converted -> converted.isEmpty() ?
@@ -383,7 +408,7 @@ public class DirTree {
                             current(us, converted.get(), network)
                                     .thenCompose(root -> load(root, us, converted.get(), network))
                                     .thenApply(t -> Optional.of(new Pair<>(converted.get(), t))));
-        });
+        }));
     }
 
     static CompletableFuture<CryptreeNode> current(AbsoluteCapability us, Snapshot version, NetworkAccess network) {
@@ -414,9 +439,9 @@ public class DirTree {
                 if (! names.add(c.name.name))
                     return Futures.of(Optional.<Snapshot>empty());
             return locationOf(secret, 1, us.bat.isPresent(), hasher).thenCompose(next -> {
-                CryptreeNode root = dir.withTreeRoot(us.rBaseKey, secret,
+                CryptreeNode root = dir.withNextChunk(us.rBaseKey,
                         RelativeCapability.buildSubsequentChunk(next.left, next.right, us.rBaseKey));
-                DirTree t = new DirTree(root, us, secret, NodeData.emptyRoot(defaultBase(), random.randomBytes(SECRET_BYTES),
+                DirTree t = new DirTree(root, us, NodeData.emptyRoot(defaultBase(), secret, random.randomBytes(SECRET_BYTES),
                         Optional.of(end)), base, network);
                 List<NamedRelativeCapability> links = children.stream()
                         .map(c -> relative(us, c))
@@ -740,7 +765,8 @@ public class DirTree {
         NodeData data = o.freed.contains(id) ?
                 NodeData.empty() :
                 NodeData.fromNode(o.working.get(id), allocated, free, id == ROOT ? Optional.of(base) : Optional.empty(),
-                        id == ROOT ? Optional.of(levelKey) : Optional.empty(), id == ROOT ? blocker : Optional.empty(),
+                        id == ROOT ? Optional.of(levelKey) : Optional.empty(), id == ROOT ? Optional.of(secret) : Optional.empty(),
+                        id == ROOT ? blocker : Optional.empty(),
                         unknownFields.getOrDefault(id, new TreeMap<>()));
         CryptreeNode.ChildrenLinks links = new CryptreeNode.ChildrenLinks(data);
         CryptreeNode existing = raw.get(id);
@@ -810,9 +836,9 @@ public class DirTree {
         int newBase = this.base >= 2 && Integer.bitCount(this.base) == 1 ? this.base : defaultBase();
         byte[] newLevelKey = levelKey.length > 0 ? levelKey : random.randomBytes(SECRET_BYTES);
         NodeData emptyRoot = new NodeData(0, Collections.emptyList(), Collections.singletonList(GTree.NONE), Optional.of(1),
-                Collections.emptyList(), Optional.of(newBase), Optional.of(newLevelKey), blocker,
+                Collections.emptyList(), Optional.of(newBase), Optional.of(newLevelKey), Optional.of(secret), blocker,
                 unknownFields.getOrDefault(ROOT, new TreeMap<>()));
-        DirTree fresh = new DirTree(root, cap, secret, emptyRoot, base, network);
+        DirTree fresh = new DirTree(root, cap, emptyRoot, base, network);
         return walk(Integer.MAX_VALUE).thenCompose(w -> {
             List<NamedRelativeCapability> children = inOrder(w);
             Set<Integer> reached = new TreeSet<>(w.parentOf.keySet());
