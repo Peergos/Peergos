@@ -40,7 +40,10 @@ public class RetryStorage implements ContentAddressedStorage {
     /** The server could not be reached at all, as the exception says it in a java client, or as
      *  the message of one relayed through a local server says it in a browser, url encoded. */
     public static boolean isOffline(Throwable e) {
-        String text = e.toString();
+        return isOffline(e.toString());
+    }
+
+    public static boolean isOffline(String text) {
         return text.contains("ConnectException") || text.contains("UnknownHostException")
                 || text.contains("Failed to connect") || text.contains("Failed+to+connect")
                 || text.contains("Unable to resolve host") || text.contains("Unable+to+resolve+host");

@@ -12,6 +12,7 @@ import peergos.server.mount.WebdavBackend;
 import peergos.server.webdav.MountConfig;
 import peergos.server.util.HttpUtil;
 import peergos.server.util.Logging;
+import peergos.server.util.secrets.JsonFileSecretStore;
 import peergos.server.util.secrets.SecretStore;
 import peergos.shared.Crypto;
 import peergos.shared.NetworkAccess;
@@ -476,7 +477,9 @@ public class MountConfigHandler implements HttpHandler {
             String action = path.substring(Constants.MOUNT.length());
 
             if (action.equals("get-config")) {
-                MountConfig config = readConfig();
+                // as saved, without the secrets the keyring keeps: nothing below reads them, and
+                // the desktop tray asks this every few seconds
+                MountConfig config = readConfig(peergosDir, new JsonFileSecretStore());
                 Optional<String> activeMountPoint = backend.activeMountPoint();
                 // a calendar only login is live with no drive, so the session is what says we are
                 // on, and the mount point only says whether a drive came with it
@@ -610,7 +613,8 @@ public class MountConfigHandler implements HttpHandler {
             HttpUtil.replyError(exchange, e);
         } finally {
             exchange.close();
-            LOG.info("Mount Config Handler returned in: " + (System.currentTimeMillis() - t1) + " mS");
+            if (! path.endsWith("get-config"))
+                LOG.info("Mount Config Handler returned in: " + (System.currentTimeMillis() - t1) + " mS");
         }
     }
 }

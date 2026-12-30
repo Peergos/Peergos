@@ -1,19 +1,29 @@
 package peergos.server.tests;
 
+import com.sun.net.httpserver.HttpServer;
 import org.junit.*;
 import org.junit.rules.TemporaryFolder;
+import peergos.server.MountProperties;
+import peergos.server.mount.MountBackend;
 import peergos.server.net.MountConfigHandler;
 import peergos.server.util.secrets.*;
 import peergos.server.webdav.MountConfig;
 import peergos.server.webdav.WebdavMount;
 import peergos.shared.io.ipfs.api.JSONParser;
+import peergos.shared.user.UserContext;
+import peergos.shared.util.Constants;
 
 import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
 import static org.junit.Assume.assumeTrue;
@@ -211,6 +221,44 @@ public class SecretStoreTests {
         assertEquals("", onDisk.peergosPassword);
         MountConfig read = MountConfigHandler.readConfig(writeConfig(onDisk), store);
         assertEquals("the-password", read.peergosPassword);
+    }
+
+    /** The desktop tray asks for the mount's state every few seconds, and nothing it is told
+     *  is kept in the keyring: a lookup each time is a helper process on linux, and a locked
+     *  keyring asking to be opened. */
+    @Test
+    public void getConfig_leavesTheKeyringAlone() throws Exception {
+        AtomicInteger lookups = new AtomicInteger();
+        SecretStore keyring = new SecretStore() {
+            public void put(String service, String account, String value) {}
+            public Optional<String> get(String service, String account) {
+                lookups.incrementAndGet();
+                return Optional.of("the-password");
+            }
+            public void delete(String service, String account) {}
+            public boolean isAvailable() { return true; }
+        };
+        MountBackend unmounted = new MountBackend() {
+            public void enable(MountConfig config, UserContext context, Path peergosDir) {}
+            public void disable() {}
+            public Optional<String> activeMountPoint() { return Optional.empty(); }
+        };
+        MountConfig onDisk = new MountConfig(true, "alice", "pw", "dav-user", "dav-pass",
+                8090, "digest", "", "").withoutSecrets();
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/" + Constants.MOUNT, new MountConfigHandler(
+                new MountProperties(onDisk, writeConfig(onDisk), "http://localhost:1"), keyring, unmounted));
+        server.start();
+        try {
+            HttpURLConnection get = (HttpURLConnection) new URL("http://localhost:" + server.getAddress().getPort()
+                    + "/" + Constants.MOUNT + "get-config").openConnection();
+            get.setRequestMethod("POST");
+            String reply = new String(get.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertTrue(reply, reply.contains("\"peergosUsername\":\"alice\""));
+            assertEquals(0, lookups.get());
+        } finally {
+            server.stop(0);
+        }
     }
 
     /* ------------------------------------------------------------------ */
