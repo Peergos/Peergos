@@ -1165,7 +1165,7 @@ public class CryptreeNode implements Cborable {
                                                     getLinkedData(us.cap.owner, us.cap.rBaseKey, ChildrenLinks::fromCbor, crypto.hasher, network, x -> {})
                                                             .thenApply(old -> new ChildrenLinks(old.tree
                                                                     .orElseThrow(() -> new IllegalStateException("Directory tree node has no tree node"))
-                                                                    .withEntries(byOldLocation)));
+                                                                    .withEntries(byOldLocation, us.cap, newUs.cap)));
                                             Optional<byte[]> treeSecret = tree.filter(t -> isFirstChunk).map(t -> t.left);
                                             return newLinks.thenCompose(links -> createDir(MaybeMultihash.empty(), newUs.cap.rBaseKey,
                                                     newUs.cap.wBaseKey.get(), signer, props, newParentCap, newParentKey,
