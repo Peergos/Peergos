@@ -2900,7 +2900,9 @@ public class UserContext {
                 getByPath(path.toString(), s).thenCompose(fileOpt -> fileOpt.isEmpty() ?
                         Futures.of(s) :
                         getByPath(path.getParent().toString(), s)
-                                .thenCompose(parent -> rotateAllKeys(fileOpt.get(), parent.get(), writable, rotatedSigners, s, c))
+                                // the parent can be in a writing space that s hasn't got to yet
+                                .thenCompose(parent -> s.withWriter(parent.get().owner(), parent.get().writer(), network)
+                                        .thenCompose(v -> rotateAllKeys(fileOpt.get(), parent.get(), writable, rotatedSigners, v, c)))
                                 .thenCompose(s2 -> reSendAllSharesAndLinksRecursive(path, s2, c))
                                 .thenCompose(s3 -> updatePublishedCaps(path, s3, c))));
     }
