@@ -1,6 +1,7 @@
 package peergos.server.tests;
 
 import org.junit.*;
+import peergos.shared.btree.*;
 import peergos.shared.cbor.*;
 import peergos.server.*;
 import peergos.server.util.*;
@@ -920,6 +921,24 @@ public class DirTreeTests {
         Set<String> expected = new TreeSet<>(names);
         expected.addAll(more);
         check(signIn(user.username), "u", expected, new Random(17));
+    }
+
+    /** A root at a level below its children's still leads to them, and a revoke keeps them. */
+    @Test
+    public void rootBelowItsChildren() {
+        DirTree.setBase(2);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("low", network, false, user.mirrorBatId(), crypto).join();
+        List<String> names = IntStream.range(0, 30).mapToObj(i -> String.format("l%02d", i)).collect(Collectors.toList());
+        upload(user, "low", names);
+        rewriteRoot(user, dir(user, "low"), r -> {
+            Assert.assertTrue(r.children.stream().anyMatch(c -> c != GTree.NONE));
+            return withRoot(r, 0, r.entries, r.children, r.allocated, r.free, r.base, r.levelKey);
+        });
+        Assert.assertEquals(new TreeSet<>(names), new TreeSet<>(names(signIn(user.username), "low")));
+        signIn(user.username).unShareReadAccessWith(PathUtil.get(user.username, "low"), Collections.emptySet()).join();
+        check(signIn(user.username), "low", new TreeSet<>(names), new Random(19));
     }
 
     /** With another level key in the root, names are at other levels than theirs: the tree is made anew. */

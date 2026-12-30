@@ -956,7 +956,7 @@ public class CryptreeNode implements Cborable {
             Crypto crypto,
             Snapshot version,
             Committer committer) {
-        Listings listings = new Listings(version, network, parent.cap);
+        Listings listings = new Listings(new HashSet<>(), version, network, parent.cap);
         listings.firstVisit(us.cap);
         return rotateAllKeys(isFirstChunk, us, newUs, parent, newParent, firstChunkOrParentCap, fileStreamSecret, mirrorBat,
                 rotateSigner, rotatedSigners, Optional.empty(), listings, network, crypto, version, committer);
@@ -971,12 +971,13 @@ public class CryptreeNode implements Cborable {
         private final Map<ByteArrayWrapper, CompletableFuture<Set<RetrievedCapability>>> byMapKey = new ConcurrentHashMap<>();
         private final Map<ByteArrayWrapper, CompletableFuture<Optional<RetrievedCapability>>> nextChunks = new ConcurrentHashMap<>();
         // a chunk can be reached again through a next chunk or child link that leads back up the tree
-        private final Set<Location> visited = new HashSet<>();
+        private final Set<Location> visited;
         private final Snapshot version;
         private final NetworkAccess network;
         private final AbsoluteCapability parent;
 
-        Listings(Snapshot version, NetworkAccess network, AbsoluteCapability parent) {
+        Listings(Set<Location> visited, Snapshot version, NetworkAccess network, AbsoluteCapability parent) {
+            this.visited = visited;
             this.version = version;
             this.network = network;
             this.parent = parent;
@@ -1057,14 +1058,19 @@ public class CryptreeNode implements Cborable {
             Crypto crypto,
             Snapshot version,
             Committer committer) {
-        // a DirTree keeps its form, under a new secret, with each node rewritten at the same index
-        CompletableFuture<Optional<Pair<byte[], Integer>>> treeFuture = treeNode.isPresent() || ! isFirstChunk ?
-                Futures.of(treeNode) :
-                isDirTree(us.cap, network).thenApply(isTree -> isTree ?
-                        Optional.of(new Pair<>(crypto.random.randomBytes(32), 0)) :
-                        Optional.empty());
-        return treeFuture.thenCompose(tree -> rotateAllKeys(isFirstChunk, us, newUs, parent, newParent, firstChunkOrParentCap,
-                fileStreamSecret, mirrorBat, rotateSigner, rotatedSigners, tree, listings, network, crypto, version, committer, true));
+        if (treeNode.isPresent() || ! isFirstChunk)
+            return rotateAllKeys(isFirstChunk, us, newUs, parent, newParent, firstChunkOrParentCap, fileStreamSecret, mirrorBat,
+                    rotateSigner, rotatedSigners, treeNode, listings, network, crypto, version, committer, true);
+        return isDirTree(us.cap, network).thenCompose(isTree -> ! isTree ?
+                rotateAllKeys(isFirstChunk, us, newUs, parent, newParent, firstChunkOrParentCap, fileStreamSecret, mirrorBat,
+                        rotateSigner, rotatedSigners, Optional.empty(), listings, network, crypto, version, committer, true) :
+                DirTree.forRotation(us.cap, version, committer, us.signer, network, crypto.random, crypto.hasher)
+                        // a DirTree keeps its form, under a new secret, with each node rewritten at the same index
+                        .thenCompose(p -> p.right.rotateAllKeys(isFirstChunk, us, newUs, parent, newParent, firstChunkOrParentCap,
+                                fileStreamSecret, mirrorBat, rotateSigner, rotatedSigners,
+                                Optional.of(new Pair<>(crypto.random.randomBytes(32), 0)),
+                                p.right.committedHash().equals(committedHash()) ? listings : new Listings(listings.visited, p.left, network, listings.parent),
+                                network, crypto, p.left, committer, true)));
     }
 
     private CompletableFuture<Pair<Snapshot, WritableAbsoluteCapability>> rotateAllKeys(

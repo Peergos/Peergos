@@ -339,7 +339,7 @@ public class DirTree {
                     return Futures.of(cached);
             }
         }
-        return node.getLinkedData(cap.owner, cap.rBaseKey, CryptreeNode.ChildrenLinks::fromCbor, network.hasher, network, x -> {})
+        return node.getLinkedData(cap.owner, cap.rBaseKey, DirTree::parse, network.hasher, network, x -> {})
                 .thenApply(links -> {
                     key.ifPresent(k -> {
                         synchronized (decoded) {
@@ -350,9 +350,17 @@ public class DirTree {
                 });
     }
 
+    private static CryptreeNode.ChildrenLinks parse(CborObject cbor) {
+        try {
+            return CryptreeNode.ChildrenLinks.fromCbor(cbor);
+        } catch (RuntimeException e) {
+            throw new MalformedTree("Unreadable list of children: " + e.getMessage());
+        }
+    }
+
     private static CompletableFuture<NodeData> nodeData(CryptreeNode node, AbsoluteCapability cap, NetworkAccess network) {
         return links(node, cap, network)
-                .thenApply(links -> links.tree.orElseThrow(() -> new IllegalStateException("Not a directory tree node")));
+                .thenApply(links -> links.tree.orElseThrow(() -> new MalformedTree("Not a directory tree node")));
     }
 
     static CompletableFuture<Boolean> isTreeRoot(CryptreeNode node, AbsoluteCapability cap, NetworkAccess network) {
@@ -543,26 +551,27 @@ public class DirTree {
                     return network.retrieveAllMetadata(caps, version)
                             .thenCompose(res -> ! readAgain ? Futures.of(res.left) : network.readAgain(res.right, version)
                                     .thenApply(more -> Stream.concat(res.left.stream(), more.stream()).collect(Collectors.toList())))
-                            .thenCompose(found -> {
-                                if (required && found.size() != missing.size())
-                                    throw new MalformedTree("Missing directory tree nodes, found " +
-                                            found.size() + " of " + missing.size());
-                                return Futures.combineAll(found.stream()
-                                        .map(rc -> nodeData(rc.fileAccess, rc.capability, network)
-                                                .thenApply(data -> {
-                                                    int id = idByMapKey.get(new ByteArrayWrapper(rc.capability.getMapKey()));
-                                                    synchronized (nodes) {
-                                                        raw.put(id, rc.fileAccess);
-                                                        GTree.Node<NamedRelativeCapability> node = data.toNode(id);
-                                                        nodes.put(id, node);
-                                                        unknownFields.put(id, data.unknown);
-                                                        loaded(id, node);
-                                                    }
-                                                    return true;
-                                                }))
-                                        .collect(Collectors.toList()));
-                            })
-                            .thenApply(x -> true);
+                            .thenCompose(found -> Futures.combineAll(found.stream()
+                                    .map(rc -> Futures.asyncExceptionally(() -> nodeData(rc.fileAccess, rc.capability, network)
+                                                    .thenApply(data -> {
+                                                        int id = idByMapKey.get(new ByteArrayWrapper(rc.capability.getMapKey()));
+                                                        synchronized (nodes) {
+                                                            raw.put(id, rc.fileAccess);
+                                                            GTree.Node<NamedRelativeCapability> node = data.toNode(id);
+                                                            nodes.put(id, node);
+                                                            unknownFields.put(id, data.unknown);
+                                                            loaded(id, node);
+                                                        }
+                                                        return true;
+                                                    }),
+                                            // its writer put something else there, which holds no children of the tree
+                                            t -> isMalformed(t) ? Futures.of(true) : Futures.errored(t)))
+                                    .collect(Collectors.toList())))
+                            .thenApply(x -> {
+                                if (required && ! nodes.keySet().containsAll(missing))
+                                    throw new MalformedTree("Missing directory tree nodes " + missing);
+                                return true;
+                            });
                 });
     }
 
@@ -850,8 +859,10 @@ public class DirTree {
         NodeData emptyRoot = new NodeData(0, Collections.emptyList(), Collections.singletonList(GTree.NONE), Optional.of(1),
                 Collections.emptyList(), Optional.of(newBase), Optional.of(newLevelKey), Optional.of(secret), blocker,
                 unknownFields.getOrDefault(ROOT, new TreeMap<>()));
-        DirTree fresh = new DirTree(root, cap, emptyRoot, base, network);
-        return walk(Integer.MAX_VALUE).thenCompose(w -> {
+        return walk(Integer.MAX_VALUE).thenCompose(w -> location(1).thenCompose(second -> {
+            // the chain of chunks starts with the second node again, wherever a writer led it
+            DirTree fresh = new DirTree(root.withNextChunk(us.rBaseKey,
+                    RelativeCapability.buildSubsequentChunk(second.left, second.right, us.rBaseKey)), cap, emptyRoot, base, network);
             List<NamedRelativeCapability> children = inOrder(w);
             Set<Integer> reached = new TreeSet<>(w.parentOf.keySet());
             return fresh.run(t -> {
@@ -872,7 +883,52 @@ public class DirTree {
                                     locs.stream().map(l -> l.left).collect(Collectors.toList()), random, hasher));
                 });
             });
-        });
+        }));
+    }
+
+    /** The root of the tree at us, for a rotation, which copies its nodes along the chain of chunks. A malformed tree is made
+     *  anew first, as in any other write: the rotation would fail on it, or drop every child after a gap in the chain. */
+    static CompletableFuture<Pair<Snapshot, CryptreeNode>> forRotation(WritableAbsoluteCapability us,
+                                                                       Snapshot base,
+                                                                       Committer committer,
+                                                                       SigningPrivateKeyAndPublicHash signer,
+                                                                       NetworkAccess network,
+                                                                       SafeRandom random,
+                                                                       Hasher hasher) {
+        return base.withWriter(us.owner, us.writer, network).thenCompose(version -> current(us, version, network)
+                .thenCompose(root -> load(root, us, version, network))
+                .thenCompose(t -> t.walk(Integer.MAX_VALUE).thenCompose(w -> {
+                    t.inOrder(w);
+                    return t.metaSound && ! t.malformed && w.sound ?
+                            t.chainReaches(w.parentOf.keySet()) :
+                            Futures.of(false);
+                }).thenCompose(sound -> sound ?
+                        Futures.of(new Pair<>(version, t.root)) :
+                        t.rebuild(version, committer, us, signer, random, hasher)
+                                .thenCompose(rebuilt -> current(us, rebuilt, network)
+                                        .thenApply(root -> new Pair<>(rebuilt, root))))));
+    }
+
+    /** Whether the chain of chunks, which a rotation follows, gets to every node in use. */
+    private CompletableFuture<Boolean> chainReaches(Set<Integer> inUse) {
+        int last = inUse.stream().mapToInt(id -> id).max().orElse(ROOT);
+        // each id up to the last one in use is in use or free
+        Set<Integer> ids = Stream.concat(inUse.stream(), free.stream())
+                .filter(id -> id > ROOT && id <= last)
+                .collect(Collectors.toSet());
+        if (ids.size() != last)
+            return Futures.of(false);
+        // a root that claims more nodes than there are can be too large to copy
+        if (allocated > 1)
+            ids.add(allocated - 1);
+        return fetch(ids, false).thenCompose(x -> ! nodes.keySet().containsAll(ids) ?
+                Futures.of(false) :
+                Futures.combineAllInOrder(IntStream.range(ROOT, last)
+                                .mapToObj(id -> location(id)
+                                        .thenCompose(at -> raw.get(id).getNextChunkLocation(cap.rBaseKey, Optional.empty(), at.left, at.right, network.hasher))
+                                        .thenCompose(next -> location(id + 1).thenApply(l -> Arrays.equals(l.left, next.left))))
+                                .collect(Collectors.toList()))
+                        .thenApply(links -> ! links.contains(false)));
     }
 
     /** The stored node ids from start on, up to the first that isn't: those the chain of chunks reaches. */
@@ -888,7 +944,7 @@ public class DirTree {
         });
     }
 
-    /** The nodes reached from the root, each from one parent at a higher level, so a walk ends whatever the nodes say. */
+    /** The nodes reached from the root, each from one parent, so a walk ends whatever the nodes say. */
     private static final class Walk {
         final Map<Integer, Integer> parentOf = new HashMap<>();
         boolean sound = true;
@@ -903,7 +959,7 @@ public class DirTree {
         w.entries += r.keys.size();
         Map<Integer, Integer> frontier = new HashMap<>();
         followChildren(ROOT, r, w, frontier);
-        return walkLevel(frontier, w, limit);
+        return walkLevel(frontier, w, limit, 0);
     }
 
     private static void followChildren(int id, GTree.Node<NamedRelativeCapability> n, Walk w, Map<Integer, Integer> next) {
@@ -918,9 +974,13 @@ public class DirTree {
         }
     }
 
-    private CompletableFuture<Walk> walkLevel(Map<Integer, Integer> frontier, Walk w, int limit) {
+    private CompletableFuture<Walk> walkLevel(Map<Integer, Integer> frontier, Walk w, int limit, int depth) {
         if (frontier.isEmpty() || w.entries >= limit)
             return Futures.of(w);
+        if (depth > MAX_LEVEL) {
+            w.sound = false;
+            return Futures.of(w);
+        }
         // a count needs only a few nodes of a level, which can be most of the tree
         Map<Integer, Integer> level = new TreeMap<>(frontier);
         if (limit < Integer.MAX_VALUE)
@@ -931,16 +991,19 @@ public class DirTree {
             synchronized (nodes) {
                 for (Map.Entry<Integer, Integer> e : level.entrySet()) {
                     GTree.Node<NamedRelativeCapability> n = nodes.get(e.getKey());
-                    if (n == null || n.level < 0 || n.level >= nodes.get(e.getValue()).level) {
+                    if (n == null) {
                         w.sound = false;
                         continue;
                     }
+                    // a wrong level doesn't hide the children below it, as a node is only visited once
+                    if (n.level < 0 || n.level >= nodes.get(e.getValue()).level)
+                        w.sound = false;
                     w.parentOf.put(e.getKey(), e.getValue());
                     w.entries += n.keys.size();
                     followChildren(e.getKey(), n, w, next);
                 }
             }
-            return walkLevel(next, w, limit);
+            return walkLevel(next, w, limit, level.size() == frontier.size() ? depth + 1 : depth);
         });
     }
 
