@@ -863,6 +863,8 @@ public class DirTreeTests {
         cases.put("base 3", r -> withRoot(r, r.level, r.entries, r.children, r.allocated, r.free, Optional.of(3), r.levelKey));
         cases.put("the root free", r -> withRoot(r, r.level, r.entries, r.children, r.allocated, List.of(0), r.base, r.levelKey));
         cases.put("free ids that don't exist", r -> withRoot(r, r.level, r.entries, r.children, r.allocated, List.of(-7, 9, 9), r.base, r.levelKey));
+        // both names in the root, which the cases change
+        DirTree.setBase(1 << 30);
         DirTree.setNewDirsAreTrees(true);
         UserContext owner = newUser();
         Path parent = PathUtil.get(owner.username);
