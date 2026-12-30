@@ -3192,9 +3192,10 @@ public abstract class UserTests {
         String username = generateUsername();
         String password = "password";
         UserContext context = PeergosNetworkUtils.ensureSignedUp(username, password, network, crypto);
+        // usage is updated asynchronously, so read it once sign-up's writes are all counted
+        checkRawUsageEventually(context);
         long initialUsage = context.getSpaceUsage(false).join();
 
-        checkRawUsageEventually(context);
         String filename = "test.bin";
         context.getUserRoot().join().uploadFileJS(filename, AsyncReader.build(new byte[10*1024*1024]),
                 0, 10*1024*1024, true, context.mirrorBatId(), network, crypto, x-> {},
