@@ -67,10 +67,11 @@ public class CachingBlockMetadataStore implements BlockMetadataStore {
 
     /** The rows go first, so a lookup that starts after the eviction finds nothing to cache again */
     @Override
-    public void remove(PublicKeyHash owner, List<Cid> blocks) {
-        target.remove(owner, blocks);
+    public long remove(PublicKeyHash owner, List<Cid> blocks) {
+        long removed = target.remove(owner, blocks);
         for (Cid block : blocks)
             cache.remove(new Pair<>(owner, block));
+        return removed;
     }
 
     @Override

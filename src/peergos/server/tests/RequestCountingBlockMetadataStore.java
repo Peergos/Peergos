@@ -54,8 +54,8 @@ class RequestCountingBlockMetadataStore implements BlockMetadataStore {
     }
 
     @Override
-    public void remove(PublicKeyHash owner, List<Cid> blocks) {
-        target.remove(owner, blocks);
+    public long remove(PublicKeyHash owner, List<Cid> blocks) {
+        return target.remove(owner, blocks);
     }
 
     @Override

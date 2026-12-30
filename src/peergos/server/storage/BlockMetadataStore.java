@@ -45,8 +45,10 @@ public interface BlockMetadataStore {
     /** Rows are keyed by owner and cid, so each owner holding a block has its own row. A null owner is not stored. */
     void put(PublicKeyHash owner, Cid block, String version, BlockMetadata meta);
 
-    /** Remove only this owner's rows */
-    void remove(PublicKeyHash owner, List<Cid> blocks);
+    /** Remove only this owner's rows
+     * @return the number of rows removed
+     */
+    long remove(PublicKeyHash owner, List<Cid> blocks);
 
     /** Whether gc must list this owner's blocks from the blockstore once, to find blocks without a row */
     default boolean needsBlockstoreListing(PublicKeyHash owner) {
