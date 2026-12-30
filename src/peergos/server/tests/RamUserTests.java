@@ -493,6 +493,18 @@ public class RamUserTests extends UserTests {
     }
 
     @Test
+    public void appForSecretLinkToFileInHomeDir() throws Exception {
+        String username = generateUsername();
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(username, "test01", network.clear(), crypto);
+        byte[] data = "# Packing list".getBytes(StandardCharsets.UTF_8);
+        context.getUserRoot().join().uploadOrReplaceFile("list.md", AsyncReader.build(data), data.length, network, crypto, () -> false, x -> {}).join();
+        LinkProperties link = context.createSecretLink(username + "/list.md", false, Optional.empty(), Optional.empty(), "", false).join();
+
+        UserContext fromLink = UserContext.fromSecretLinkV2(link.toLinkString(context.signer.publicKeyHash), () -> Futures.of(""), network, crypto).join();
+        App.init(fromLink, "launcher").join();
+    }
+
+    @Test
     public void copybug() throws Exception {
         String username = generateUsername();
         String password = "test01";
