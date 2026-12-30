@@ -644,7 +644,11 @@ public class DirTree {
 
         @Override
         public int allocate(GTree.Node<NamedRelativeCapability> node) {
-            int id = free.isEmpty() ? allocated++ : free.remove(free.size() - 1);
+            boolean fresh = free.isEmpty();
+            int id = fresh ? allocated++ : free.remove(free.size() - 1);
+            // a root that undercounts its nodes hands out one in use, which can make a loop before the ids are checked
+            if (fresh && (nodes.containsKey(id) || parentsOf.containsKey(id)))
+                throw new MalformedTree("New directory tree node " + id + " is in use");
             if (startFree.contains(id))
                 reused.add(id);
             freed.remove(id);
