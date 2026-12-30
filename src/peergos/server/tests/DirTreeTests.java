@@ -560,9 +560,16 @@ public class DirTreeTests {
         int before = tree(a.left, "d").nodesInUse();
         UserContext b = signIn(a.left.username);
         Set<String> expected = new TreeSet<>(initial);
-        for (int i = 0; i < 40; i += 2) {
-            delete(b, "d", initial.get(i));
-            expected.remove(initial.get(i));
+        DirTree t = tree(b, "d");
+        // deleting a name above level 0 joins the nodes either side of it
+        List<String> toDelete = IntStream.range(0, 40)
+                .filter(i -> i % 2 == 0 || t.level(initial.get(i)) > 0)
+                .mapToObj(initial::get)
+                .collect(Collectors.toList());
+        Assert.assertTrue(toDelete.stream().anyMatch(n -> t.level(n) > 0));
+        for (String name : toDelete) {
+            delete(b, "d", name);
+            expected.remove(name);
         }
         Assert.assertTrue(tree(b, "d").nodesInUse() < before);
         uploadVia(a.right, a.left, "g");
