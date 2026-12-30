@@ -46,4 +46,10 @@ public class Exceptions {
                 // the trailing ! is percent encoded, so match up to it
                 || decoded.contains("Unimplemented call");
     }
+
+    /** Whether a call failed because the server doesn't hold the writer it names, in either spelling, as above */
+    public static boolean isUnknownWriter(Throwable t) {
+        String msg = getRootCause(t).getMessage();
+        return msg != null && msg.replace('+', ' ').contains("Writer not present on this server");
+    }
 }

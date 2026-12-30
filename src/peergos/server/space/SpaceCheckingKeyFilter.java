@@ -581,6 +581,9 @@ public class SpaceCheckingKeyFilter implements SpaceUsage {
                 if (ownedOtherwise(state, identity.get(), ownedKey, parent))
                     continue;
                 MaybeMultihash currentTarget = mutable.getPointerTarget(owner, ownedKey, dht).get().updated;
+                // it can have been emptied in the same commit, with its own event still to come
+                if (! currentTarget.isPresent())
+                    currentTarget = state.getUsage(ownedKey).target();
                 processMutablePointerEvent(state, owner, identity, ownedKey, currentTarget, MaybeMultihash.empty(), mutable, quotaAdmin, dht, hasher);
                 // Revoking write access leaves the old key with its signature intact but owned by nothing. Forgetting it
                 // means any further write with it has to prove it is owned, which it can't.

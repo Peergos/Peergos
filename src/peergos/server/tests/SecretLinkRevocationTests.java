@@ -94,6 +94,29 @@ public class SecretLinkRevocationTests {
     }
 
     @Test
+    public void aWritableLinkInsideAWriteSharedFolderCanBeDeleted() throws Exception {
+        String username = generateUsername(random);
+        UserContext context = ensureSignedUp(username, "test", network, crypto);
+        context.getUserRoot().join().mkdir("team", context.network, false, context.mirrorBatId(), crypto).join();
+        String team = username + "/team", path = team + "/linked";
+        context.getByPath(team).join().get().mkdir("linked", context.network, false, context.mirrorBatId(), crypto).join();
+        Assert.assertTrue(uploadTo(context, path, "before.txt"));
+        context.shareWriteAccessWith(PathUtil.get(team), Collections.emptySet()).join();
+        LinkProperties link = context.createSecretLink(path, true, Optional.empty(), Optional.empty(), "", false).join();
+        String linkString = link.toLinkString(context.signer.publicKeyHash);
+        UserContext guest = UserContext.fromSecretLinkV2(linkString, () -> Futures.of(""), network.clear(), crypto).join();
+        Assert.assertTrue(uploadTo(guest, path, "guest.txt"));
+
+        ensureSignedUp(username, "test", network.clear(), crypto).deleteSecretLink(link.label, PathUtil.get(path), true).join();
+
+        Assert.assertFalse("the open session can't write any more", uploadTo(guest, path, "after.txt"));
+        UserContext later = ensureSignedUp(username, "test", network.clear(), crypto);
+        Assert.assertTrue(later.getByPath(path + "/before.txt").join().isPresent());
+        Assert.assertTrue(later.getByPath(path + "/guest.txt").join().isPresent());
+        Assert.assertTrue(uploadTo(later, path, "owner.txt"));
+    }
+
+    @Test
     public void revokingAReadOnlyLinkRotatesItsKeys() throws Exception {
         String username = generateUsername(random);
         UserContext context = ensureSignedUp(username, "test", network, crypto);

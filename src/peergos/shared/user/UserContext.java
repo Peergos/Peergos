@@ -2833,7 +2833,13 @@ public class UserContext {
                 .thenCompose(links -> Futures.reduceAll(links.stream()
                                 .filter(l -> l.props.expiry.isPresent() && l.props.expiry.get().isBefore(now))
                                 .collect(Collectors.toList()), 0,
-                        (n, l) -> deleteSecretLinkFrom(l.props.label, Arrays.asList(l.paths())).thenApply(x -> n + 1),
+                        // one that can't be deleted mustn't keep the others open
+                        (n, l) -> Futures.asyncExceptionally(
+                                () -> deleteSecretLinkFrom(l.props.label, Arrays.asList(l.paths())).thenApply(x -> n + 1),
+                                t -> {
+                                    LOG.log(Level.WARNING, "Couldn't delete an expired secret link", t);
+                                    return Futures.of(n);
+                                }),
                         (a, b) -> b));
     }
 
@@ -2885,6 +2891,9 @@ public class UserContext {
         Map<String, Boolean> byPath = new LinkedHashMap<>();
         for (LinkMember m : lost)
             byPath.merge(m.path, m.writable, (a, b) -> a || b);
+        // what lies in a folder that gets new keys here gets its own with it
+        byPath.entrySet().removeIf(e -> byPath.entrySet().stream()
+                .anyMatch(o -> (o.getValue() || ! e.getValue()) && e.getKey().startsWith(o.getKey() + "/")));
         return Futures.reduceAll(byPath.entrySet(), in,
                 (s, e) -> rotateForLink(PathUtil.get(e.getKey()), e.getValue(), rotatedSigners, s, c),
                 (a, b) -> b);
@@ -2900,7 +2909,9 @@ public class UserContext {
                 getByPath(path.toString(), s).thenCompose(fileOpt -> fileOpt.isEmpty() ?
                         Futures.of(s) :
                         getByPath(path.getParent().toString(), s)
-                                .thenCompose(parent -> rotateAllKeys(fileOpt.get(), parent.get(), writable, rotatedSigners, s, c))
+                                // the parent can be in a writing space that s hasn't got to yet
+                                .thenCompose(parent -> s.withWriter(parent.get().owner(), parent.get().writer(), network)
+                                        .thenCompose(v -> rotateAllKeys(fileOpt.get(), parent.get(), writable, rotatedSigners, v, c)))
                                 .thenCompose(s2 -> reSendAllSharesAndLinksRecursive(path, s2, c))
                                 .thenCompose(s3 -> updatePublishedCaps(path, s3, c))));
     }
@@ -4142,7 +4153,7 @@ public class UserContext {
         Set<String> group = Collections.singleton(groupUid);
         return getAllPathsSharedWith(groupUid)
                 .thenCompose(paths -> Futures.reduceAll(paths, true,
-                        (b, path) -> sharedWith(path)
+                        (b, path) -> Futures.asyncExceptionally(() -> sharedWith(path)
                                 .thenCompose(state -> state.writeAccess.contains(groupUid) ?
                                         unShareWriteAccessWithExactly(path, group).thenApply(x -> true) :
                                         Futures.of(true))
@@ -4150,7 +4161,10 @@ public class UserContext {
                                 .thenCompose(state -> state.readAccess.contains(groupUid) ?
                                         getUserRoot().thenCompose(home -> network.synchronizer.applyComplexUpdate(signer.publicKeyHash, home.signingPair(),
                                                 (s, c) -> unShareReadAccessWith(path, group, s, c))).thenApply(x -> true) :
-                                        Futures.of(true))
+                                        Futures.of(true)),
+                                // a member can have deleted or renamed it, as in unlessGone
+                                t -> getUserRoot().thenCompose(home -> isGone(path, false, home.version))
+                                        .thenCompose(gone -> gone ? Futures.of(true) : Futures.errored(t)))
                                 .thenApply(x -> {
                                     progress.accept(1L);
                                     return true;
@@ -4938,12 +4952,43 @@ public class UserContext {
                 .filter(recipients::contains)
                 .collect(Collectors.toSet());
         return Futures.reduceAll(file.readShares().entrySet(), in,
-                        (s, e) -> shareReadAccessWith(start.resolve(e.getKey()), reachable.apply(e.getValue()), s, c),
+                        (s, e) -> unlessGone(start.resolve(e.getKey()), false, s,
+                                p -> shareReadAccessWith(p, reachable.apply(e.getValue()), s, c)),
                         (a, b) -> b)
                 .thenCompose(s2 -> Futures.reduceAll(file.writeShares().entrySet(),
                         s2,
-                        (s, e) -> sendWriteCapToAll(start.resolve(e.getKey()), reachable.apply(e.getValue()), s, c),
+                        (s, e) -> unlessGone(start.resolve(e.getKey()), true, s,
+                                p -> sendWriteCapToAll(p, reachable.apply(e.getValue()), s, c)),
                         (a, b) -> b));
+    }
+
+    /** Anyone who can write to a folder can delete or rename an item in it that the owner has shared, and the owner's
+     *  record of the share stays. What is gone needs no share, and what was renamed loses it. Neither may stop a revocation.
+     */
+    private CompletableFuture<Snapshot> unlessGone(Path item,
+                                                   boolean writable,
+                                                   Snapshot in,
+                                                   Function<Path, CompletableFuture<Snapshot>> send) {
+        return Futures.asyncExceptionally(() -> send.apply(item),
+                t -> isGone(item, writable, in).thenCompose(gone -> gone ? Futures.of(in) : Futures.errored(t)));
+    }
+
+    /** Whether an item's folder no longer names it, or names a new one, which isn't the writing space of its own that
+     *  was shared for writing. An item that is still named, but can't be read, isn't gone, unless the key change has
+     *  just left it out */
+    private CompletableFuture<Boolean> isGone(Path item, boolean writable, Snapshot in) {
+        Path folder = item.getParent();
+        return folder == null ?
+                Futures.of(false) :
+                getByPath(folder.toString(), in).thenCompose(opt -> opt.isEmpty() ?
+                        isGone(folder, false, in) :
+                        opt.get().getChildrenCapabilities(crypto.hasher, network)
+                                .thenCompose(children -> children.stream()
+                                        .noneMatch(c -> c.name.name.equals(item.getFileName().toString())) ?
+                                        Futures.of(true) :
+                                        ! writable ? Futures.of(false) :
+                                        getByPath(item.toString(), in).thenApply(file ->
+                                                file.filter(f -> f.writer().equals(opt.get().writer())).isPresent())));
     }
 
     /** A link is recorded under each of its members, but is sent once, from a record that knows its members */
@@ -4964,7 +5009,39 @@ public class UserContext {
         return currentLinkHash(props.label, in)
                 .thenCompose(current -> current.isEmpty() ?
                         Futures.of(in) :
-                        updateSecretLink(path, props.withExisting(current), in, c));
+                        Futures.asyncExceptionally(() -> updateSecretLink(path, props.withExisting(current), in, c),
+                                t -> updateLinkWithoutGoneItems(path, props.withExisting(current), t, in, c)));
+    }
+
+    /** As unlessGone, but a link can hold several items: whoever has it keeps those that are left */
+    private CompletableFuture<Snapshot> updateLinkWithoutGoneItems(String path, LinkProperties props, Throwable failure,
+                                                                   Snapshot in, Committer c) {
+        List<LinkMember> items = props.members.isEmpty() ?
+                Collections.singletonList(new LinkMember(path, props.isLinkWritable)) :
+                props.members;
+        return Futures.combineAllInOrder(items.stream()
+                        .map(m -> isGone(PathUtil.getUntrimmed(m.path), m.writable, in))
+                        .collect(Collectors.toList()))
+                .thenCompose(gone -> {
+                    if (! gone.contains(true))
+                        return Futures.errored(failure);
+                    List<LinkMember> left = new ArrayList<>(), lost = new ArrayList<>();
+                    for (int i = 0; i < items.size(); i++)
+                        (gone.get(i) ? lost : left).add(items.get(i));
+                    return linkMembers(props, in).thenCompose(found -> {
+                        // one renamed outside of what got new keys is still in the link, under its new path
+                        found.stream()
+                                .filter(f -> left.stream().noneMatch(m -> PathUtil.get(m.path).equals(PathUtil.get(f.path))))
+                                .forEach(left::add);
+                        // as deleting the last item of a link oneself does
+                        return left.isEmpty() ?
+                                forgetSecretLink(props.label, lost.stream().map(m -> m.path).collect(Collectors.toList()), in, c) :
+                                Futures.reduceAll(lost, in,
+                                                (s, m) -> sharedWithCache.removeSecretLink(PathUtil.get(m.path), props.label, s, c, network),
+                                                (a, b) -> b)
+                                        .thenCompose(s -> updateSecretLink(path, props.withMembers(left), s, c));
+                    });
+                });
     }
 
     private CompletableFuture<Snapshot> shareReadAccessWith(FileWrapper file,

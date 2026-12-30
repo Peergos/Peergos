@@ -3977,6 +3977,8 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
             return Futures.of(version);
         return version.withWriter(currentCap.owner, currentCap.writer, network)
                 .thenCompose(current -> reads.node(currentCap, current)
+                        .thenCompose(node -> isLetGo(node, currentCap, network)
+                                .thenApply(gone -> gone ? Optional.<CryptreeNode>empty() : node))
                         .thenCompose(mOpt -> {
                             if (! mOpt.isPresent()) {
                                 return CompletableFuture.completedFuture(current);
@@ -4062,6 +4064,21 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
                                             removeSigningKey(ourSigner, signer, currentCap.owner, network, s, committer) :
                                             Futures.of(s));
                         }));
+    }
+
+    /** Whether the server has let go of the writing space a node is the root of. Anyone who can write to a folder can
+     *  make it, by taking a space nested in it out of the keys the folder owns. It then refuses any more writes to the
+     *  space and collects its blocks, so there is nothing left to delete.
+     */
+    private static CompletableFuture<Boolean> isLetGo(Optional<CryptreeNode> root,
+                                                      WritableAbsoluteCapability cap,
+                                                      NetworkAccess network) {
+        return root.flatMap(node -> node.getWriterLink(cap.rBaseKey))
+                .map(link -> Futures.asyncExceptionally(
+                        () -> network.spaceUsage.getWriterUsage(cap.owner, cap.writer, link.target(cap.wBaseKey.get()).secret)
+                                .thenApply(usage -> false),
+                        t -> Futures.of(Exceptions.isUnknownWriter(t))))
+                .orElseGet(() -> Futures.of(false));
     }
 
     private static CompletableFuture<Snapshot> deleteChunkChain(WritableAbsoluteCapability currentCap,
