@@ -23,6 +23,20 @@ public class CidTests {
     }
 
     @Test
+    public void claimedHashLengthIsCheckedBeforeAllocating() throws Exception {
+        java.io.ByteArrayOutputStream bout = new java.io.ByteArrayOutputStream();
+        Multihash.putUvarint(bout, Multihash.Type.sha2_256.index);
+        Multihash.putUvarint(bout, 2_000_000_000);
+        bout.write(new byte[32]);
+        try {
+            Multihash.deserializeObj(new java.io.ByteArrayInputStream(bout.toByteArray()));
+            Assert.fail("A hash claiming 2 GB should be refused");
+        } catch (IllegalStateException e) {
+            Assert.assertTrue(e.getMessage().startsWith("Unsupported hash size"));
+        }
+    }
+
+    @Test
     public void longestValidTextDecodesAndLongerIsRefused() {
         // the biggest inline digest still accepted, as Peergos writes it (base58) and in hex, the widest base in use
         byte[] digest = new byte[Multihash.LEGACY_MAX_IDENTITY_HASH_SIZE];
