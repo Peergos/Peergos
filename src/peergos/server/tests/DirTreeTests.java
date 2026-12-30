@@ -673,7 +673,7 @@ public class DirTreeTests {
         CryptreeNode.setMaxChildLinkPerBlob(4);
         UserContext user = newUser();
         user.getUserRoot().join().mkdir("m", network, false, user.mirrorBatId(), crypto).join();
-        List<String> names = IntStream.range(0, 200).mapToObj(i -> String.format("m%03d", i)).collect(Collectors.toList());
+        List<String> names = IntStream.range(0, 300).mapToObj(i -> String.format("m%03d", i)).collect(Collectors.toList());
         upload(user, "m", names);
         DirTree.setNewDirsAreTrees(true);
         long start = System.currentTimeMillis();
