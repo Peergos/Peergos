@@ -2885,6 +2885,9 @@ public class UserContext {
         Map<String, Boolean> byPath = new LinkedHashMap<>();
         for (LinkMember m : lost)
             byPath.merge(m.path, m.writable, (a, b) -> a || b);
+        // what lies in a folder that gets new keys here gets its own with it
+        byPath.entrySet().removeIf(e -> byPath.entrySet().stream()
+                .anyMatch(o -> (o.getValue() || ! e.getValue()) && e.getKey().startsWith(o.getKey() + "/")));
         return Futures.reduceAll(byPath.entrySet(), in,
                 (s, e) -> rotateForLink(PathUtil.get(e.getKey()), e.getValue(), rotatedSigners, s, c),
                 (a, b) -> b);
