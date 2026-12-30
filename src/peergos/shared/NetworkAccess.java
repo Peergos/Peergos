@@ -1098,8 +1098,13 @@ public class NetworkAccess {
                             .collect(Collectors.toList());
                     if (caps.isEmpty())
                         return Futures.of(true);
+                    List<List<ChunkMirrorCap>> groups = new ArrayList<>();
+                    for (int i = 0; i < caps.size(); i += ContentAddressedStorage.MAX_CHAMP_GETS)
+                        groups.add(caps.subList(i, Math.min(i + ContentAddressedStorage.MAX_CHAMP_GETS, caps.size())));
                     return getLastCommittedRoot(writer, version)
-                            .thenCompose(committed -> dhtClient.getChampLookup(owner, root, caps, committed))
+                            .thenCompose(committed -> Futures.combineAllInOrder(groups.stream()
+                                    .map(g -> dhtClient.getChampLookup(owner, root, g, committed))
+                                    .collect(Collectors.toList())))
                             .thenApply(x -> true);
                 })
                 .exceptionally(t -> true);
