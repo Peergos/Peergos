@@ -118,7 +118,7 @@ public class RemoveUnreachableChild {
                 throw new IllegalStateException(childName + " is reachable - it is in " + parentPath
                         + "'s writing space and its metadata is present. Delete it in the app rather than with this.");
             if (pointerIsSet(context, childWriter)) {
-                if (hasNode(context, parent, target))
+                if (context.network.namesNode(parent.version, target).join())
                     throw new IllegalStateException(childName + " is reachable - its writing space " + childWriter
                             + " still has a pointer. Delete it in the app rather than with this.");
                 System.out.println("Found " + parentPath.resolve(childName) + " in writing space " + childWriter
@@ -166,12 +166,6 @@ public class RemoveUnreachableChild {
         if (targets.size() != 1)
             throw new IllegalStateException("A link node should name exactly one target, not " + targets.size());
         return targets.iterator().next().cap;
-    }
-
-    private static boolean hasNode(UserContext context, FileWrapper parent, AbsoluteCapability cap) {
-        NetworkAccess network = context.network;
-        Snapshot version = parent.version.withWriter(cap.owner, cap.writer, network).join();
-        return network.getMetadata(version.get(cap.writer), cap).join().isPresent();
     }
 
     private static boolean pointerIsSet(UserContext context, PublicKeyHash writer) {

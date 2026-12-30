@@ -175,7 +175,7 @@ public class FileUploadTransaction implements Transaction {
     private CompletableFuture<Boolean> lists(AbsoluteCapability folder, Snapshot version, NetworkAccess network, Hasher hasher) {
         return version.withWriter(folder.owner, folder.writer, network)
                 .thenCompose(v -> network.retrieveMetadata(folder, v)
-                        .thenCompose(dir -> dir.get().fileAccess.getAllChildrenCapabilitiesInSnapshot(v, folder, hasher, network))
+                        .thenCompose(dir -> dir.get().fileAccess.getAllChildrenCapabilitiesOrFail(v, folder, hasher, network))
                         .thenApply(children -> children.stream()
                                 .anyMatch(child -> Arrays.equals(child.cap.getMapKey(), firstMapKey()))));
     }

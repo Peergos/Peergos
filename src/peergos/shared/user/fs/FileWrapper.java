@@ -315,7 +315,7 @@ public class FileWrapper {
         ensureUnmodified();
         if (!this.isDirectory())
             return CompletableFuture.completedFuture(Collections.emptySet());
-        return pointer.fileAccess.getAllChildrenCapabilities(version, pointer.capability, hasher, network);
+        return pointer.fileAccess.getAllChildrenCapabilitiesOrFail(version, pointer.capability, hasher, network);
     }
 
     public CompletableFuture<Optional<FileWrapper>> retrieveParent(NetworkAccess network) {
@@ -523,6 +523,9 @@ public class FileWrapper {
                                             return NetworkAccess.getFileFromLink(owner, rc, entryWriter, ownername, network, version)
                                                     .thenApply(Either::<FileWrapper, AbsoluteCapability>a);
                                         }, t -> {
+                                            // a request that failed says nothing about the child, which hiding would make look deleted
+                                            if (! (Exceptions.getRootCause(t) instanceof IllegalStateException))
+                                                return Futures.errored(t);
                                             LOG.log(Level.INFO, "Couldn't load a child", t);
                                             return Futures.of(Either.<FileWrapper, AbsoluteCapability>b(rc.capability));
                                         }))
@@ -3345,7 +3348,7 @@ public class FileWrapper {
         CryptreeNode newRoot = renamed ?
                 root.fileAccess.withParentLinkAndProperties(root.getParentKey(), newParentLink, root.getProperties().withName(newName)) :
                 root.fileAccess.withParentLink(root.getParentKey(), newParentLink);
-        MovedSubtree moved = new MovedSubtree();
+        MovedSubtree moved = new MovedSubtree(parent.pointer.capability);
         return IpfsTransaction.call(owner, tid -> target.getPath(net).thenCompose(newPath -> v.withWriter(owner, from.publicKeyHash, net)
                 .thenCompose(v1 -> v1.withWriter(owner, to.publicKeyHash, net))
                 .thenCompose(v1 -> net.uploadChunkOverwriting(v1, c, newRoot, owner, rootCap.getMapKey(), to, tid))
@@ -3673,8 +3676,18 @@ public CompletableFuture<Boolean> copyTo(FileWrapper target, UserContext context
         public final List<AbsoluteCapability> nestedHolders = new ArrayList<>();
         // a next chunk or child link can lead back to a node already reached
         private final Set<Location> visited = new HashSet<>();
+        private final Optional<AbsoluteCapability> parent;
+
+        public MovedSubtree() {
+            this.parent = Optional.empty();
+        }
+
+        public MovedSubtree(AbsoluteCapability parent) {
+            this.parent = Optional.of(parent);
+        }
 
         private boolean firstVisit(AbsoluteCapability cap) {
+            parent.ifPresent(p -> CryptreeNode.checkBelow(p, cap));
             return CryptreeNode.firstVisit(visited, cap);
         }
 
