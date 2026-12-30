@@ -107,6 +107,13 @@ public class GTree<V> implements Iterable<GTree.Entry<V>> {
         }
     }
 
+    /** A tree no correct client writes: a writer can make one, and the owner must still be able to use it. */
+    public static final class MalformedTree extends IllegalStateException {
+        public MalformedTree(String message) {
+            super(message);
+        }
+    }
+
     public static final int NONE = -1;
 
     private final NodeStore<V> store;
@@ -235,7 +242,7 @@ public class GTree<V> implements Iterable<GTree.Entry<V>> {
         if (n.level > level) {
             int pos = search(n.keys, key);
             if (pos >= 0)
-                throw new IllegalStateException("Key at the wrong level: " + key);
+                throw new MalformedTree("Key at the wrong level: " + key);
             int i = -pos - 1;
             int child = n.children.get(i);
             int updated = insert(child, key, value, level, old);
@@ -275,7 +282,7 @@ public class GTree<V> implements Iterable<GTree.Entry<V>> {
         Node<V> n = store.read(id);
         int pos = search(n.keys, key);
         if (pos >= 0)
-            throw new IllegalStateException("Split at a key present: " + key);
+            throw new MalformedTree("Split at a key present: " + key);
         int i = -pos - 1;
         int[] below = split(n.children.get(i), key);
         Node<V> left = new Node<>(n.level, new ArrayList<>(n.keys.subList(0, i)), new ArrayList<>(n.values.subList(0, i)),

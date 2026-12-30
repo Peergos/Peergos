@@ -921,4 +921,20 @@ public class DirTreeTests {
         expected.addAll(more);
         check(signIn(user.username), "u", expected, new Random(17));
     }
+
+    /** With another level key in the root, names are at other levels than theirs: the tree is made anew. */
+    @Test
+    public void rootWithAnotherLevelKey() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("k", network, false, user.mirrorBatId(), crypto).join();
+        List<String> names = IntStream.range(0, 30).mapToObj(i -> String.format("k%02d", i)).collect(Collectors.toList());
+        upload(user, "k", names);
+        rewriteRoot(user, dir(user, "k"), r -> withRoot(r, r.level, r.entries, r.children, r.allocated, r.free, r.base, Optional.of(new byte[32])));
+        UserContext again = signIn(user.username);
+        for (String name : names)
+            again.unShareReadAccessWith(PathUtil.get(user.username, "k", name), Collections.emptySet()).join();
+        check(signIn(user.username), "k", new TreeSet<>(names), new Random(18));
+    }
 }

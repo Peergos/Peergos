@@ -2,6 +2,7 @@ package peergos.shared.user.fs.cryptree;
 
 import peergos.shared.*;
 import peergos.shared.btree.GTree;
+import peergos.shared.btree.GTree.MalformedTree;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.hash.*;
@@ -213,13 +214,6 @@ public class DirTree {
                     unknown.put(key, m.get(key));
             return new NodeData((int) m.getLong("v"), m.getList("c", NamedRelativeCapability::fromCbor),
                     m.getList("i", c -> (int) ((CborObject.CborLong) c).value), allocated, free, base, levelKey, secret, blocker, unknown);
-        }
-    }
-
-    /** A tree no correct client writes: a writer can make one, and the owner must still be able to use it. */
-    static final class MalformedTree extends IllegalStateException {
-        MalformedTree(String message) {
-            super(message);
         }
     }
 
