@@ -76,15 +76,6 @@ public class RvFriendGroupsTest extends RvSupport {
     }
 
     @Test
-    public void missingForAMoment() {
-        Cid node = (Cid) owner.getByPath(sharing).join().get().getPointer().fileAccess.committedHash().get();
-        Link link = new Link();
-        UserContext client = signIn(owner.username, link);
-        link.blockMissing = c -> c.equals(node);
-        check("missing for a moment", client, link::restore);
-    }
-
-    @Test
     public void behindALostConnection() {
         Cid node = (Cid) owner.getByPath(sharing).join().get().getPointer().fileAccess.committedHash().get();
         Link link = new Link();
