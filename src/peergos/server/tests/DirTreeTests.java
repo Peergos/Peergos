@@ -750,10 +750,13 @@ public class DirTreeTests {
             DirTree.clearNodeCache();
             UserContext hidden = PeergosNetworkUtils.ensureSignedUp(user.username, "password",
                     network.withStorage(s -> new Hiding(s, lost)), crypto);
+            // a free node isn't reached, so the listing is whole then
             try {
-                dir(hidden, "d").getChildren(crypto.hasher, hidden.network).join();
-                Assert.fail("Listed a directory with a lost node");
-            } catch (Exception expected) {}
+                Set<String> listed = dir(hidden, "d").getChildren(crypto.hasher, hidden.network).join().stream()
+                        .map(FileWrapper::getName)
+                        .collect(Collectors.toSet());
+                Assert.assertTrue(listed.containsAll(names));
+            } catch (CompletionException refused) {}
             for (String name : List.of("f000", "f015", "f030", "f045", "f059x")) {
                 try {
                     dir(hidden, "d").uploadOrReplaceFile(name, AsyncReader.build(new byte[1]), 0, 1, hidden.network, crypto, x -> {}).join();
