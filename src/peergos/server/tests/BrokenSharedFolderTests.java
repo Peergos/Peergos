@@ -119,6 +119,40 @@ public class BrokenSharedFolderTests {
     }
 
     @Test
+    public void aFolderWhoseNestedSpaceWasUnlinkedCanBeRevoked() {
+        revokeAfterUnlinking("u", false);
+    }
+
+    /** An entry for the nested space proves nothing by itself: the server lets go of the space all the same */
+    @Test
+    public void aFolderWithAFalseProofForItsNestedSpaceCanBeRevoked() {
+        revokeAfterUnlinking("f", true);
+    }
+
+    private void revokeAfterUnlinking(String prefix, boolean falseProof) {
+        Pair<UserContext, UserContext> users = sharedFolder(prefix);
+        UserContext owner = users.left, writer = users.right;
+        Path b = PathUtil.get(owner.username, "a", "b"), c = b.resolve("c");
+        mkdir(owner, b, "c");
+        upload(owner, c, "three.txt");
+        owner.shareWriteAccessWith(c, Set.of()).join();
+        SigningPrivateKeyAndPublicHash oldB = writer.getByPath(b).join().get().signingPair();
+        SigningPrivateKeyAndPublicHash oldC = writer.getByPath(c).join().get().signingPair();
+        unlink(writer, owner.signer.publicKeyHash, oldB, oldC.publicKeyHash, falseProof);
+        Threads.sleep(2_000);
+
+        signIn(owner.username).unShareWriteAccessWith(b, Set.of(writer.username)).join();
+        UserContext after = signIn(owner.username);
+        Assert.assertEquals(Set.of("one.txt", "two.txt", "c"), names(after, b));
+        upload(after, c, "four.txt");
+        Assert.assertEquals(Set.of("three.txt", "four.txt"), names(after, c));
+        Assert.assertTrue(signIn(writer.username).getByPath(b).join().isEmpty());
+        Threads.sleep(2_000);
+        for (SigningPrivateKeyAndPublicHash old : List.of(oldC, oldB))
+            Assert.assertFalse("a revoked key can still move its pointer", movePointer(owner, old));
+    }
+
+    @Test
     public void aFolderOfManyChunksIsNotTakenForALoop() {
         int originalMaxLinks = CryptreeNode.getMaxChildLinksPerBlob();
         CryptreeNode.setMaxChildLinkPerBlob(3);
@@ -224,6 +258,16 @@ public class BrokenSharedFolderTests {
         network.synchronizer.applyComplexUpdate(cap.owner, signer, (v, c) -> IpfsTransaction.call(cap.owner,
                 tid -> network.deleteChunk(v, c, dir.getPointer().fileAccess, cap.owner, cap.getMapKey(), signer, tid),
                 network.dhtClient)).join();
+    }
+
+    /** Take a nested space out of the keys a folder owns, or leave an entry there that proves nothing */
+    private static void unlink(UserContext writer, PublicKeyHash owner, SigningPrivateKeyAndPublicHash folder,
+                               PublicKeyHash nested, boolean falseProof) {
+        NetworkAccess network = writer.network;
+        network.synchronizer.applyComplexUpdate(owner, folder, (v, c) -> CryptreeNode.deAuthoriseSigner(owner, folder, nested, network, v, c)
+                .thenCompose(s -> ! falseProof ? Futures.of(s) : IpfsTransaction.call(owner,
+                        tid -> s.get(folder).props.get().addOwnedKeyAndCommit(owner, folder, new OwnerProof(nested, new byte[96]),
+                                s.get(folder).hash, s.get(folder).sequence, network, c, tid), network.dhtClient))).join();
     }
 
     private static boolean movePointer(UserContext owner, SigningPrivateKeyAndPublicHash key) {
