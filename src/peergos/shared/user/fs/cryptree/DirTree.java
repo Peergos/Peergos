@@ -107,11 +107,11 @@ public class DirTree {
         /** This node with each entry pointed at the new link for its old location, keeping the entry's own name, which
          *  orders it. An entry with none, a link to a child that no longer exists, is kept, as removing it would change
          *  other nodes. */
-        public NodeData withEntries(Map<ByteArrayWrapper, NamedRelativeCapability> byOldLocation) {
+        public NodeData withEntries(Map<ByteArrayWrapper, NamedRelativeCapability> byOldLocation, AbsoluteCapability us, WritableAbsoluteCapability newUs) {
             List<NamedRelativeCapability> updated = entries.stream()
                     .map(e -> Optional.ofNullable(byOldLocation.get(new ByteArrayWrapper(e.cap.getMapKey())))
                             .map(r -> new NamedRelativeCapability(e.name, r.cap, r.isDir, r.mimetype, r.created))
-                            .orElse(e))
+                            .orElseGet(() -> relative(newUs, e.toAbsolute(us))))
                     .collect(Collectors.toList());
             return new NodeData(level, updated, children, allocated, free, base, levelKey, Optional.empty());
         }
@@ -470,8 +470,6 @@ public class DirTree {
         final Map<Integer, GTree.Node<NamedRelativeCapability>> working = new HashMap<>();
         final SortedSet<Integer> dirty = new TreeSet<>();
         final Set<Integer> freed = new HashSet<>();
-        // allocated in this run, so not stored yet
-        final Set<Integer> fresh = new HashSet<>();
         int allocated = DirTree.this.allocated;
         final List<Integer> free = new ArrayList<>(DirTree.this.free);
         boolean metaChanged = false;
@@ -504,7 +502,6 @@ public class DirTree {
         public int allocate(GTree.Node<NamedRelativeCapability> node) {
             int id = free.isEmpty() ? allocated++ : free.remove(free.size() - 1);
             freed.remove(id);
-            fresh.add(id);
             node.id = id;
             working.put(id, node);
             dirty.add(id);
@@ -516,13 +513,10 @@ public class DirTree {
         public void free(int id) {
             working.remove(id);
             metaChanged = true;
-            if (fresh.remove(id)) {
-                // nothing to write: a new id goes back, and a reused one still holds the empty node it was freed as
+            if (id == allocated - 1 && id >= DirTree.this.allocated) {
+                // never stored, so the id goes back. Any other is written as an empty node, to keep the chain whole
                 dirty.remove(id);
-                if (id == allocated - 1)
-                    allocated--;
-                else
-                    free.add(id);
+                allocated--;
                 return;
             }
             freed.add(id);
@@ -541,7 +535,7 @@ public class DirTree {
         }).thenApply(p -> p.left);
     }
 
-    private int level(String name) {
+    public int level(String name) {
         byte[] nameBytes = new CborObject.CborString(name).serialize();
         return GTree.levelFromHash(Hash.sha256(ArrayOps.concat(levelKey, nameBytes)), base);
     }

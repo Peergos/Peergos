@@ -590,4 +590,85 @@ public class DirTreeTests {
         expected.add("g");
         check(signIn(user.username), "big", expected, new Random(13));
     }
+
+    /** The one of two changed names that a merge replays first */
+    private static String firstInMerge(String a, String b) {
+        Map<String, Integer> changes = new HashMap<>();
+        changes.put(a, 1);
+        changes.put(b, 1);
+        return changes.keySet().iterator().next();
+    }
+
+    /** A merged rename whose new name splits a node, replayed before the old name's remove frees it, keeps the chain whole. */
+    @Test
+    public void mergedRenameThatSplitsAndFrees() {
+        String old = "photo9 (draft).jpg";
+        List<String> initial = new ArrayList<>(IntStream.range(0, 9).mapToObj(i -> "photo" + i + ".jpg").collect(Collectors.toList()));
+        initial.add(old);
+        Pair<UserContext, FileWrapper> a = staleDevice(initial, 500);
+        DirTree t = tree(a.left, "d");
+        String renamed = null;
+        for (int i = 0; renamed == null; i++) {
+            String name = "photo9 (" + i + ").jpg";
+            if (t.level(name) >= 1 && firstInMerge(name, old).equals(name) && firstInMerge(old, name).equals(name))
+                renamed = name;
+        }
+        FileWrapper staleChild = a.right.getChild(old, crypto.hasher, network).join().get();
+        upload(signIn(a.left.username), "d", List.of("photo5 copy.jpg"));
+        staleChild.rename(renamed, a.right, PathUtil.get(a.left.username, "d", old), a.left).join();
+
+        Set<String> expected = new TreeSet<>(initial);
+        expected.remove(old);
+        expected.addAll(List.of(renamed, "photo5 copy.jpg"));
+        UserContext fresh = signIn(a.left.username);
+        check(fresh, "d", expected, new Random(14));
+        fresh.unShareReadAccessWith(PathUtil.get(a.left.username, "d"), Collections.emptySet()).join();
+        check(signIn(a.left.username), "d", expected, new Random(15));
+    }
+
+    /** A rotation points a link to a child that no longer exists at the new parent too, so the node can still be read. */
+    @Test
+    public void rotationWithADanglingLink() {
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("p", network, false, user.mirrorBatId(), crypto).join();
+        List<String> names = List.of("gone", "one", "two", "three");
+        upload(user, "p", names);
+        Path path = PathUtil.get(user.username, "p");
+        FileWrapper gone = user.getByPath(path.resolve("gone")).join().get();
+        FileWrapper parent = dir(user, "p");
+        user.network.synchronizer.applyComplexUpdate(gone.owner(), parent.signingPair(),
+                (v, c) -> IpfsTransaction.call(gone.owner(),
+                        tid -> FileWrapper.deleteAllChunks(gone.writableFilePointer(), parent.signingPair(), tid,
+                                crypto.hasher, user.network, v, c), user.network.dhtClient)).join();
+
+        user.unShareReadAccessWith(path, Collections.emptySet()).join();
+        Set<String> expected = new TreeSet<>(List.of("one", "two", "three"));
+        Assert.assertEquals(expected, names(signIn(user.username), "p"));
+        UserContext again = signIn(user.username);
+        again.unShareReadAccessWith(path, Collections.emptySet()).join();
+        Assert.assertEquals(expected, names(signIn(user.username), "p"));
+        UserContext last = signIn(user.username);
+        last.getByPath(path).join().get().remove(last.getUserRoot().join(), path, last).join();
+        Assert.assertTrue(signIn(user.username).getByPath(path).join().isEmpty());
+    }
+
+    /** Converting a folder writes more new nodes than one champ lookup may ask for. */
+    @Test
+    public void conversionOfManyNodesDoesNotStall() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("m", network, false, user.mirrorBatId(), crypto).join();
+        List<String> names = IntStream.range(0, 200).mapToObj(i -> String.format("m%03d", i)).collect(Collectors.toList());
+        upload(user, "m", names);
+        DirTree.setNewDirsAreTrees(true);
+        long start = System.currentTimeMillis();
+        uploadVia(dir(user, "m"), user, "converts");
+        long took = System.currentTimeMillis() - start;
+        Assert.assertTrue(tree(user, "m").nodesInUse() > 2 * ContentAddressedStorage.MAX_CHAMP_GETS);
+        Assert.assertTrue("conversion took " + took + " ms", took < 30_000);
+        Set<String> expected = new TreeSet<>(names);
+        expected.add("converts");
+        check(signIn(user.username), "m", expected, new Random(16));
+    }
 }
