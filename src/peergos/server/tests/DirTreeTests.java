@@ -8,6 +8,7 @@ import peergos.shared.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.hash.*;
 import peergos.shared.io.ipfs.*;
+import peergos.shared.crypto.symmetric.*;
 import peergos.shared.storage.*;
 import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
@@ -803,6 +804,16 @@ public class DirTreeTests {
         public CompletableFuture<Optional<CborObject>> get(PublicKeyHash owner, Cid hash, Optional<BatWithId> bat) {
             return hash.equals(lost) ? Futures.of(Optional.empty()) : target.get(owner, hash, bat);
         }
+    }
+
+    /** The same for a field of an entry, as every entry of a node is written again when one of them changes. */
+    @Test
+    public void unknownEntryFieldsAreKept() {
+        RelativeCapability cap = new RelativeCapability(Optional.empty(), new byte[32], Optional.empty(), SymmetricKey.random(), Optional.empty());
+        NamedRelativeCapability plain = new NamedRelativeCapability("a", cap, Optional.of(false), Optional.empty(), Optional.empty());
+        CborObject.CborMap cbor = (CborObject.CborMap) plain.toCbor();
+        cbor.put("zz", new CborObject.CborString("from a later version"));
+        Assert.assertEquals(cbor, NamedRelativeCapability.fromCbor(cbor).toCbor());
     }
 
     private static void rewriteRoot(UserContext user, FileWrapper dir, UnaryOperator<DirTree.NodeData> change) {

@@ -30,6 +30,9 @@ import java.util.stream.*;
  *
  *  The tree is synchronous, so each operation runs against the nodes loaded so far, and on reaching one that isn't,
  *  loads it and runs again.
+ *
+ *  A later format must leave the secret out of its root, which this version then reads as chunks and loses nothing,
+ *  or raise its nodes' cryptree version, which this version refuses to read or change.
  */
 public class DirTree {
     public static final int ROOT = 0;
