@@ -320,7 +320,7 @@ public class DirTree {
     }
 
     // a node's children are a block of their own, fetched again on every read without this
-    private static final Map<Pair<Multihash, ByteArrayWrapper>, CryptreeNode.ChildrenLinks> decoded = new LRUCache<>(128);
+    private static final Map<Pair<Multihash, ByteArrayWrapper>, CryptreeNode.ChildrenLinks> decoded = new LRUCache<>(32);
 
     public static void clearNodeCache() {
         synchronized (decoded) {
@@ -832,7 +832,7 @@ public class DirTree {
                         }));
     }
 
-    /** Run a change, first making the tree anew from the children it holds if it is malformed. */
+    /** Run a change, first making the tree anew from the children it can reach if it is malformed. */
     private CompletableFuture<Snapshot> repairing(Snapshot base,
                                                   Committer committer,
                                                   WritableAbsoluteCapability us,
@@ -1298,7 +1298,7 @@ public class DirTree {
         return secret;
     }
 
-    /** The number of node ids in use or free: a listing reads this many nodes. */
+    /** The number of node ids in use or free. */
     public int allocated() {
         return allocated;
     }

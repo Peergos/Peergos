@@ -13,8 +13,9 @@ import java.util.function.*;
  *
  * An insert changes only the nodes on its search path, splitting those below its level, plus the node it creates.
  * A delete of a level 0 key changes only its search path. Of those, a node changes only if a key in it does, or one
- * of its children moves to another id, so most inserts and deletes change only the node the key is in. A delete of a higher key joins the two subtrees either side
- * of it, which changes the nodes down the right edge of the one and the left edge of the other.
+ * of its children moves to another id, so most inserts and deletes change only the node the key is in. A delete of a
+ * higher key joins the two subtrees either side of it, which changes the nodes down the right edge of the one and the
+ * left edge of the other.
  *
  * The level function must be keyed with a secret where others choose keys, or they could choose keys which build a
  * deep or unbalanced tree.

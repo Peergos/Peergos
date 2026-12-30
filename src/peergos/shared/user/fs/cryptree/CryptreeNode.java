@@ -493,43 +493,6 @@ public class CryptreeNode implements Cborable {
                 });
     }
 
-    public CompletableFuture<Set<RetrievedCapability>> getChildren(Snapshot version,
-                                                                   Hasher hasher,
-                                                                   NetworkAccess network,
-                                                                   AbsoluteCapability us) {
-        return isDirTree(us, network).thenCompose(isTree -> isTree ?
-                getAllChildrenCapabilitiesInSnapshot(version, us, hasher, network)
-                        .thenCompose(caps -> network.retrieveAllMetadata(caps.stream()
-                                        .map(n -> n.cap)
-                                        .collect(Collectors.toList()), version))
-                        .thenApply(p -> new HashSet<>(p.left)) :
-            getChildren(version, hasher, network, us, startWalk(us)));
-    }
-
-    private CompletableFuture<Set<RetrievedCapability>> getChildren(Snapshot version,
-                                                                    Hasher hasher,
-                                                                    NetworkAccess network,
-                                                                    AbsoluteCapability us,
-                                                                    Set<Location> seen) {
-        CompletableFuture<Set<RetrievedCapability>> childrenFuture = getDirectChildren(network, us, version);
-
-        CompletableFuture<Optional<RetrievedCapability>> moreChildrenFuture = nextDirChunk(version, us, network, hasher, seen);
-
-        return childrenFuture.thenCompose(children -> moreChildrenFuture.thenCompose(moreChildrenSource -> {
-                    CompletableFuture<Set<RetrievedCapability>> moreChildren = moreChildrenSource
-                            .map(d -> d.fileAccess.getChildren(version, hasher, network, d.capability, seen))
-                            .orElse(CompletableFuture.completedFuture(Collections.emptySet()));
-                    return moreChildren.thenApply(moreRetrievedChildren -> {
-                        Set<RetrievedCapability> results = Stream.concat(
-                                children.stream(),
-                                moreRetrievedChildren.stream())
-                                .collect(Collectors.toSet());
-                        return results;
-                    });
-                })
-        );
-    }
-
     public CompletableFuture<Optional<RetrievedCapability>> getChild(String name,
                                                                      AbsoluteCapability us,
                                                                      Snapshot version,
@@ -1059,21 +1022,21 @@ public class CryptreeNode implements Cborable {
             Snapshot version,
             Committer committer) {
         if (treeNode.isPresent() || ! isFirstChunk)
-            return rotateAllKeys(isFirstChunk, us, newUs, parent, newParent, firstChunkOrParentCap, fileStreamSecret, mirrorBat,
-                    rotateSigner, rotatedSigners, treeNode, listings, network, crypto, version, committer, true);
+            return rotateKeysWithTree(isFirstChunk, us, newUs, parent, newParent, firstChunkOrParentCap, fileStreamSecret, mirrorBat,
+                    rotateSigner, rotatedSigners, treeNode, listings, network, crypto, version, committer);
         return isDirTree(us.cap, network).thenCompose(isTree -> ! isTree ?
-                rotateAllKeys(isFirstChunk, us, newUs, parent, newParent, firstChunkOrParentCap, fileStreamSecret, mirrorBat,
-                        rotateSigner, rotatedSigners, Optional.empty(), listings, network, crypto, version, committer, true) :
+                rotateKeysWithTree(isFirstChunk, us, newUs, parent, newParent, firstChunkOrParentCap, fileStreamSecret, mirrorBat,
+                        rotateSigner, rotatedSigners, Optional.empty(), listings, network, crypto, version, committer) :
                 DirTree.forRotation(us.cap, version, committer, us.signer, network, crypto.random, crypto.hasher)
                         // a DirTree keeps its form, under a new secret, with each node rewritten at the same index
-                        .thenCompose(p -> p.right.rotateAllKeys(isFirstChunk, us, newUs, parent, newParent, firstChunkOrParentCap,
+                        .thenCompose(p -> p.right.rotateKeysWithTree(isFirstChunk, us, newUs, parent, newParent, firstChunkOrParentCap,
                                 fileStreamSecret, mirrorBat, rotateSigner, rotatedSigners,
                                 Optional.of(new Pair<>(crypto.random.randomBytes(32), 0)),
                                 p.right.committedHash().equals(committedHash()) ? listings : new Listings(listings.visited, p.left, network, listings.parent),
-                                network, crypto, p.left, committer, true)));
+                                network, crypto, p.left, committer)));
     }
 
-    private CompletableFuture<Pair<Snapshot, WritableAbsoluteCapability>> rotateAllKeys(
+    private CompletableFuture<Pair<Snapshot, WritableAbsoluteCapability>> rotateKeysWithTree(
             boolean isFirstChunk,
             CapAndSigner us,
             CapAndSigner newUs,
@@ -1089,8 +1052,7 @@ public class CryptreeNode implements Cborable {
             NetworkAccess network,
             Crypto crypto,
             Snapshot version,
-            Committer committer,
-            boolean treeKnown) {
+            Committer committer) {
         // If our new signer is different from the parent signer then we first need to add the new signer as an owned
         // key to authorise it to write to our storage. We also need to keep track of old signing keys to remove
         // at the end
@@ -1611,11 +1573,11 @@ public class CryptreeNode implements Cborable {
         return changesAsTree(ourPointer, network).thenCompose(asTree -> {
             if (! asTree)
                 return removeFromChunks(current, committer, namedChildrenToRemove, ourPointer, entryWriter, network, random, hasher, startWalk(ourPointer));
-                SigningPrivateKeyAndPublicHash signer = getSigner(ourPointer.rBaseKey, ourPointer.wBaseKey.get(), entryWriter);
+            SigningPrivateKeyAndPublicHash signer = getSigner(ourPointer.rBaseKey, ourPointer.wBaseKey.get(), entryWriter);
             return DirTree.forWrite(ourPointer, current, committer, signer, network, random, hasher)
-                        .thenCompose(t -> t.isPresent() ?
-                                t.get().right.remove(t.get().left, committer, namedChildrenToRemove, ourPointer, signer, random, hasher) :
-                                removeFromChunks(current, committer, namedChildrenToRemove, ourPointer, entryWriter, network, random, hasher, startWalk(ourPointer)));
+                    .thenCompose(t -> t.isPresent() ?
+                            t.get().right.remove(t.get().left, committer, namedChildrenToRemove, ourPointer, signer, random, hasher) :
+                            removeFromChunks(current, committer, namedChildrenToRemove, ourPointer, entryWriter, network, random, hasher, startWalk(ourPointer)));
         });
     }
 
