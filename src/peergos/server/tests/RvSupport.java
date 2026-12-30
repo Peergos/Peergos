@@ -172,16 +172,6 @@ public class RvSupport {
                 0, service.social, service.controller, service.usage, service.serverMessages, crypto.hasher, Arrays.asList("peergos"), false);
     }
 
-    /** A client that talks to the server over HTTP, which gives the server's failures back in its own way */
-    static NetworkAccess httpNetwork() {
-        try {
-            return Builder.buildJavaNetworkAccess(new java.net.URI("http://localhost:" + args.getArg("port")).toURL(), false,
-                    Optional.empty(), Optional.empty()).join();
-        } catch (Exception e) {
-            throw new RuntimeException(e);
-        }
-    }
-
     static UserContext signIn(String username, NetworkAccess network) {
         return PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
     }

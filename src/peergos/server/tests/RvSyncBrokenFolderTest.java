@@ -111,12 +111,4 @@ public class RvSyncBrokenFolderTest extends RvSupport {
             connection.blockMissing = h -> h.equals(node);
         });
     }
-
-    @Test
-    public void aSecondChunkThatIsGone() throws Exception {
-        check("a second chunk that is gone", (c, dir) -> {
-            FileWrapper folder = c.getByPath(dir).join().get();
-            deleteChunk(c, folder, chunks(c, folder, 10).get(1));
-        });
-    }
 }

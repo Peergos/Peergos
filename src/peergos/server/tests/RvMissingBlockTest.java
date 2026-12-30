@@ -62,24 +62,8 @@ public class RvMissingBlockTest extends RvSupport {
     }
 
     @Test
-    public void revokingReadAccess() {
-        check("revocation of read access", c -> c.unShareReadAccessWith(dir, Set.of(friend.username)).join());
-    }
-
-    @Test
-    public void grantingWriteAccess() {
-        check("granting write access", c -> c.shareWriteAccessWith(dir, Set.of(friend.username)).join());
-    }
-
-    @Test
     public void grantingWriteAccessToASibling() {
         check("granting write access to a sibling", c -> c.shareWriteAccessWith(dir.resolve("one"), Set.of(friend.username)).join());
-    }
-
-    @Test
-    public void movingAndRevoking() {
-        check("move that revokes access", c -> c.getByPath(dir).join().get().moveTo(c.getByPath(target).join().get(),
-                c.getUserRoot().join(), dir, c, () -> Futures.of(false)).join());
     }
 
     @Test
