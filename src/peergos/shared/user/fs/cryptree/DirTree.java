@@ -196,6 +196,21 @@ public class DirTree {
         }
     }
 
+    /** A tree no correct client writes: a writer can make one, and the owner must still be able to use it. */
+    static final class MalformedTree extends IllegalStateException {
+        MalformedTree(String message) {
+            super(message);
+        }
+    }
+
+    private static boolean isMalformed(Throwable t) {
+        return Exceptions.getRootCause(t) instanceof MalformedTree;
+    }
+
+    // far more than a tree of any size has, as levels come from a hash
+    private static final int MAX_LEVEL = 64;
+    private static final int MAX_NODES = 1 << 24;
+
     private static final class MissingNode extends RuntimeException {
         final int id;
 
@@ -213,6 +228,12 @@ public class DirTree {
     private final Map<Integer, CryptreeNode> raw = new HashMap<>();
     private final Map<Integer, GTree.Node<NamedRelativeCapability>> nodes = new HashMap<>();
     private final Map<Integer, SortedMap<String, Cborable>> unknownFields = new HashMap<>();
+    // the loaded nodes that point to each node, to check each edge whichever end is loaded last
+    private final Map<Integer, List<Integer>> parentsOf = new HashMap<>();
+    // a loaded node or edge breaks the tree's rules, so its structure can't be followed
+    private volatile boolean malformed = false;
+    // the root's node count, free ids, base and level key can be trusted, which a write needs
+    private final boolean metaSound;
     private final Map<Integer, Pair<byte[], Optional<Bat>>> locations = new ConcurrentHashMap<>();
     private final int allocated;
     private final List<Integer> free;
@@ -227,15 +248,48 @@ public class DirTree {
         this.secret = secret;
         this.version = version;
         this.network = network;
-        this.allocated = rootData.allocated.orElseThrow(() -> new IllegalStateException("Directory tree root has no size"));
+        this.allocated = rootData.allocated.orElse(0);
         this.free = rootData.free;
-        this.base = rootData.base.orElseThrow(() -> new IllegalStateException("Directory tree root has no base"));
-        this.levelKey = rootData.levelKey.orElseThrow(() -> new IllegalStateException("Directory tree root has no level key"));
+        this.base = rootData.base.orElse(0);
+        this.levelKey = rootData.levelKey.orElse(new byte[0]);
         this.empty = rootData.entries.isEmpty();
         this.blocker = rootData.blocker;
+        this.metaSound = allocated >= 1 && allocated <= MAX_NODES
+                && base >= 2 && Integer.bitCount(base) == 1
+                && levelKey.length > 0
+                && new HashSet<>(free).size() == free.size()
+                && free.stream().allMatch(id -> id >= 1 && id < allocated)
+                && (! empty || rootData.children.equals(List.of(GTree.NONE)));
         raw.put(ROOT, root);
-        nodes.put(ROOT, rootData.toNode(ROOT));
+        GTree.Node<NamedRelativeCapability> rootNode = rootData.toNode(ROOT);
+        nodes.put(ROOT, rootNode);
         unknownFields.put(ROOT, rootData.unknown);
+        loaded(ROOT, rootNode);
+    }
+
+    /** Check a node just loaded, and each edge between it and the nodes loaded before it. */
+    private void loaded(int id, GTree.Node<NamedRelativeCapability> n) {
+        boolean ok = n.level >= 0 && n.level <= MAX_LEVEL;
+        for (int i = 1; i < n.keys.size(); i++)
+            ok &= n.keys.get(i - 1).compareTo(n.keys.get(i)) < 0;
+        for (int c : n.children) {
+            if (c == GTree.NONE)
+                continue;
+            ok &= c >= 1 && c != id;
+            parentsOf.computeIfAbsent(c, k -> new ArrayList<>()).add(id);
+            GTree.Node<NamedRelativeCapability> child = nodes.get(c);
+            if (child != null)
+                ok &= child.level < n.level;
+        }
+        for (int p : parentsOf.getOrDefault(id, Collections.emptyList()))
+            ok &= nodes.get(p) == null || n.level < nodes.get(p).level;
+        if (! ok)
+            malformed = true;
+    }
+
+    private void checkSound() {
+        if (malformed)
+            throw new MalformedTree("Malformed directory tree");
     }
 
     /** The chunk a conversion left at the end of the directory's old chain, if any. */
@@ -348,7 +402,13 @@ public class DirTree {
         List<NamedAbsoluteCapability> children = new ArrayList<>();
         List<byte[]> oldChunks = new ArrayList<>();
         byte[] secret = random.randomBytes(SECRET_BYTES);
-        return walkChunks(dir, us, base, network, children, oldChunks).thenCompose(end -> {
+        Set<ByteArrayWrapper> seen = new HashSet<>();
+        seen.add(new ByteArrayWrapper(us.getMapKey()));
+        return walkChunks(dir, us, base, network, children, oldChunks, seen).thenCompose(endOpt -> {
+            // a chain that loops has no end to block, so the directory stays in chunks
+            if (endOpt.isEmpty())
+                return Futures.of(Optional.<Snapshot>empty());
+            Pair<byte[], Optional<Bat>> end = endOpt.get();
             Set<String> names = new HashSet<>();
             for (NamedAbsoluteCapability c : children)
                 if (! names.add(c.name.name))
@@ -368,6 +428,7 @@ public class DirTree {
                 }).thenCompose(p -> {
                     p.right.read(ROOT);
                     p.right.dirty.add(ROOT);
+                    p.right.idsChecked = true;
                     // A client without trees adds a chunk at end when the last one is full, which nothing else here
                     // writes. Writing there too makes the two commits conflict, rather than the chunk being lost.
                     SymmetricKey parentKey = dir.getParentKey(us.rBaseKey);
@@ -386,14 +447,15 @@ public class DirTree {
 
     /** Collect the children and later chunks of a chunked directory.
      *
-     * @return the location after the last chunk
+     * @return the location after the last chunk, or nothing if the chain loops
      */
-    private static CompletableFuture<Pair<byte[], Optional<Bat>>> walkChunks(CryptreeNode chunk,
-                                                                            AbsoluteCapability cap,
-                                                                            Snapshot version,
-                                                                            NetworkAccess network,
-                                                                            List<NamedAbsoluteCapability> children,
-                                                                            List<byte[]> chunks) {
+    private static CompletableFuture<Optional<Pair<byte[], Optional<Bat>>>> walkChunks(CryptreeNode chunk,
+                                                                                      AbsoluteCapability cap,
+                                                                                      Snapshot version,
+                                                                                      NetworkAccess network,
+                                                                                      List<NamedAbsoluteCapability> children,
+                                                                                      List<byte[]> chunks,
+                                                                                      Set<ByteArrayWrapper> seen) {
         return chunk.getDirectChildrenCapabilities(cap, version, network)
                 .thenCompose(direct -> {
                     children.addAll(direct);
@@ -402,9 +464,11 @@ public class DirTree {
                     AbsoluteCapability nextCap = cap.withMapKey(loc.left, loc.right);
                     return chunk.getNextChunk(version, nextCap, network).thenCompose(next -> {
                         if (next.isEmpty())
-                            return Futures.of(loc);
+                            return Futures.of(Optional.of(loc));
+                        if (! seen.add(new ByteArrayWrapper(loc.left)))
+                            return Futures.of(Optional.empty());
                         chunks.add(loc.left);
-                        return walkChunks(next.get().fileAccess, nextCap, version, network, children, chunks);
+                        return walkChunks(next.get().fileAccess, nextCap, version, network, children, chunks, seen);
                     });
                 });
     }
@@ -444,7 +508,7 @@ public class DirTree {
                     return network.retrieveAllMetadata(caps, version)
                             .thenCompose(found -> {
                                 if (required && found.left.size() != missing.size())
-                                    throw new IllegalStateException("Missing directory tree nodes, found " +
+                                    throw new MalformedTree("Missing directory tree nodes, found " +
                                             found.left.size() + " of " + missing.size());
                                 return Futures.combineAll(found.left.stream()
                                         .map(rc -> nodeData(rc.fileAccess, rc.capability, network)
@@ -452,8 +516,10 @@ public class DirTree {
                                                     int id = idByMapKey.get(new ByteArrayWrapper(rc.capability.getMapKey()));
                                                     synchronized (nodes) {
                                                         raw.put(id, rc.fileAccess);
-                                                        nodes.put(id, data.toNode(id));
+                                                        GTree.Node<NamedRelativeCapability> node = data.toNode(id);
+                                                        nodes.put(id, node);
                                                         unknownFields.put(id, data.unknown);
+                                                        loaded(id, node);
                                                     }
                                                     return true;
                                                 }))
@@ -471,9 +537,11 @@ public class DirTree {
     }
 
     private CompletableFuture<Boolean> prefetchLevel(Map<Integer, List<String>> keysByNode) {
+        checkSound();
         if (keysByNode.isEmpty())
             return Futures.of(true);
         return fetch(keysByNode.keySet()).thenCompose(x -> {
+            checkSound();
             Map<Integer, List<String>> next = new HashMap<>();
             for (Map.Entry<Integer, List<String>> e : keysByNode.entrySet()) {
                 GTree.Node<NamedRelativeCapability> n = nodes.get(e.getKey());
@@ -497,6 +565,11 @@ public class DirTree {
         final Set<Integer> freed = new HashSet<>();
         int allocated = DirTree.this.allocated;
         final List<Integer> free = new ArrayList<>(DirTree.this.free);
+        final Set<Integer> startFree = new HashSet<>(DirTree.this.free);
+        // ids that were free before this run and are taken again, which must hold empty nodes
+        final Set<Integer> reused = new HashSet<>();
+        // the node ids are new, as in a tree made anew, so there is nothing to check before writing them
+        boolean idsChecked = false;
         boolean metaChanged = false;
 
         @Override
@@ -526,6 +599,8 @@ public class DirTree {
         @Override
         public int allocate(GTree.Node<NamedRelativeCapability> node) {
             int id = free.isEmpty() ? allocated++ : free.remove(free.size() - 1);
+            if (startFree.contains(id))
+                reused.add(id);
             freed.remove(id);
             node.id = id;
             working.put(id, node);
@@ -552,12 +627,7 @@ public class DirTree {
 
     /** The number of children, counted only up to limit, as a chunked directory's first chunk holds at most that many. */
     public CompletableFuture<Integer> countUpTo(int limit) {
-        return run(t -> {
-            int n = 0;
-            for (Iterator<GTree.Entry<NamedRelativeCapability>> it = t.iterator(); n < limit && it.hasNext(); it.next())
-                n++;
-            return n;
-        }).thenApply(p -> p.left);
+        return walk(limit).thenApply(w -> Math.min(limit, w.entries));
     }
 
     public int level(String name) {
@@ -570,6 +640,7 @@ public class DirTree {
     }
 
     private <T> CompletableFuture<Pair<T, Overlay>> run(Function<GTree<NamedRelativeCapability>, T> op) {
+        checkSound();
         Overlay o = new Overlay();
         T res;
         try {
@@ -606,7 +677,7 @@ public class DirTree {
             o.read(ROOT);
             o.dirty.add(ROOT);
         }
-        return Futures.combineAllInOrder(o.dirty.stream()
+        return checkNewIds(o).thenCompose(checked -> Futures.combineAllInOrder(o.dirty.stream()
                         .map(id -> buildNode(id, o, us, random, hasher))
                         .collect(Collectors.toList()))
                 .thenCompose(nodes -> {
@@ -622,7 +693,41 @@ public class DirTree {
                                                     .collect(Collectors.toList()),
                                             toRemove, tid)),
                             network.dhtClient);
-                });
+                }));
+    }
+
+    /** That a node id the root says is free holds an empty node, and one past the end holds nothing, while the last
+     *  one before it does, as otherwise a write would overwrite a node in use or leave a hole in the chain. */
+    private CompletableFuture<Boolean> checkNewIds(Overlay o) {
+        if (o.idsChecked)
+            return Futures.of(true);
+        List<Integer> toCheck = new ArrayList<>(o.reused);
+        int grownFrom = allocated;
+        if (o.allocated > grownFrom) {
+            if (grownFrom > 1)
+                toCheck.add(grownFrom - 1);
+            for (int id = grownFrom; id < o.allocated; id++)
+                toCheck.add(id);
+        }
+        if (toCheck.isEmpty())
+            return Futures.of(true);
+        return fetch(toCheck, false).thenApply(x -> {
+            synchronized (nodes) {
+                for (int id : o.reused) {
+                    GTree.Node<NamedRelativeCapability> n = nodes.get(id);
+                    if (n == null || ! n.keys.isEmpty())
+                        throw new MalformedTree("Free directory tree node " + id + " isn't empty");
+                }
+                if (o.allocated > grownFrom) {
+                    if (grownFrom > 1 && ! nodes.containsKey(grownFrom - 1))
+                        throw new MalformedTree("Directory tree node " + (grownFrom - 1) + " is missing");
+                    for (int id = grownFrom; id < o.allocated; id++)
+                        if (nodes.containsKey(id))
+                            throw new MalformedTree("Directory tree node " + id + " is past the end");
+                }
+            }
+            return true;
+        });
     }
 
     private CompletableFuture<Pair<byte[], CryptreeNode.DirAndChildren>> buildNode(int id,
@@ -656,33 +761,175 @@ public class DirTree {
     }
 
     public CompletableFuture<Optional<NamedRelativeCapability>> get(String name) {
-        return prefetch(Collections.singletonList(name))
-                .thenCompose(x -> run(t -> t.get(name)))
-                .thenApply(p -> Optional.ofNullable(p.left));
+        return getByNames(Collections.singletonList(name))
+                .thenApply(found -> found.stream().findFirst());
     }
 
     public CompletableFuture<List<NamedRelativeCapability>> getByNames(Collection<String> names) {
-        return prefetch(names)
-                .thenCompose(x -> run(t -> names.stream()
-                        .map(t::get)
-                        .filter(Objects::nonNull)
-                        .collect(Collectors.toList())))
-                .thenApply(p -> p.left);
+        return Futures.asyncExceptionally(() -> prefetch(names)
+                        .thenCompose(x -> run(t -> names.stream()
+                                .map(t::get)
+                                .filter(Objects::nonNull)
+                                .collect(Collectors.toList())))
+                        .thenApply(p -> p.left),
+                t -> ! isMalformed(t) ? Futures.errored(t) :
+                        getAll().thenApply(all -> {
+                            Set<String> wanted = new HashSet<>(names);
+                            return all.stream()
+                                    .filter(e -> wanted.contains(e.name.name))
+                                    .collect(Collectors.toList());
+                        }));
     }
 
-    /** Every child, from all the nodes at once. */
-    public CompletableFuture<List<NamedRelativeCapability>> getAll() {
-        List<Integer> ids = IntStream.range(0, allocated).boxed().collect(Collectors.toList());
-        return fetch(ids).thenApply(x -> {
-            Set<Integer> freeIds = new HashSet<>(free);
-            List<NamedRelativeCapability> res = new ArrayList<>();
-            for (int id : ids) {
-                if (freeIds.contains(id))
-                    continue;
-                res.addAll(nodes.get(id).values);
-            }
-            return res;
+    /** Run a change, first making the tree anew from the children it holds if it is malformed. */
+    private CompletableFuture<Snapshot> repairing(Snapshot base,
+                                                  Committer committer,
+                                                  WritableAbsoluteCapability us,
+                                                  SigningPrivateKeyAndPublicHash signer,
+                                                  SafeRandom random,
+                                                  Hasher hasher,
+                                                  BiFunction<DirTree, Snapshot, CompletableFuture<Snapshot>> change) {
+        Function<Snapshot, CompletableFuture<Snapshot>> rebuildThenChange = b -> rebuild(b, committer, us, signer, random, hasher)
+                .thenCompose(rebuilt -> current(us, rebuilt, network)
+                        .thenCompose(r -> load(r, us, rebuilt, network))
+                        .thenCompose(t -> change.apply(t, rebuilt)));
+        if (! metaSound || malformed)
+            return rebuildThenChange.apply(base);
+        return Futures.asyncExceptionally(() -> change.apply(this, base),
+                t -> isMalformed(t) ? rebuildThenChange.apply(base) : Futures.errored(t));
+    }
+
+    /** Write the tree anew from the children a walk from the root reaches, each name once, and remove the old nodes
+     *  past the new ones that the chain of chunks would still reach. */
+    private CompletableFuture<Snapshot> rebuild(Snapshot base,
+                                                Committer committer,
+                                                WritableAbsoluteCapability us,
+                                                SigningPrivateKeyAndPublicHash signer,
+                                                SafeRandom random,
+                                                Hasher hasher) {
+        int newBase = this.base >= 2 && Integer.bitCount(this.base) == 1 ? this.base : defaultBase();
+        byte[] newLevelKey = levelKey.length > 0 ? levelKey : random.randomBytes(SECRET_BYTES);
+        NodeData emptyRoot = new NodeData(0, Collections.emptyList(), Collections.singletonList(GTree.NONE), Optional.of(1),
+                Collections.emptyList(), Optional.of(newBase), Optional.of(newLevelKey), blocker,
+                unknownFields.getOrDefault(ROOT, new TreeMap<>()));
+        DirTree fresh = new DirTree(root, cap, secret, emptyRoot, base, network);
+        return walk(Integer.MAX_VALUE).thenCompose(w -> {
+            List<NamedRelativeCapability> children = inOrder(w);
+            Set<Integer> reached = new TreeSet<>(w.parentOf.keySet());
+            return fresh.run(t -> {
+                for (NamedRelativeCapability c : children)
+                    t.put(c.name.name, c);
+                return true;
+            }).thenCompose(p -> {
+                p.right.read(ROOT);
+                p.right.dirty.add(ROOT);
+                p.right.metaChanged = true;
+                p.right.idsChecked = true;
+                int used = p.right.allocated;
+                return chainPast(used, new ArrayList<>()).thenCompose(chained -> {
+                    Set<Integer> stale = new TreeSet<>(chained);
+                    reached.stream().filter(id -> id >= used).forEach(stale::add);
+                    return Futures.combineAllInOrder(stale.stream().map(this::location).collect(Collectors.toList()))
+                            .thenCompose(locs -> fresh.commit(p.right, base, committer, us, signer, Collections.emptyList(),
+                                    locs.stream().map(l -> l.left).collect(Collectors.toList()), random, hasher));
+                });
+            });
         });
+    }
+
+    /** The stored node ids from start on, up to the first that isn't: those the chain of chunks reaches. */
+    private CompletableFuture<List<Integer>> chainPast(int start, List<Integer> found) {
+        List<Integer> batch = IntStream.range(start, start + 32).boxed().collect(Collectors.toList());
+        return fetch(batch, false).thenCompose(x -> {
+            for (int id : batch) {
+                if (! nodes.containsKey(id))
+                    return Futures.of(found);
+                found.add(id);
+            }
+            return found.size() >= MAX_NODES ? Futures.of(found) : chainPast(start + 32, found);
+        });
+    }
+
+    /** The nodes reached from the root, each from one parent at a higher level, so a walk ends whatever the nodes say. */
+    private static final class Walk {
+        final Map<Integer, Integer> parentOf = new HashMap<>();
+        boolean sound = true;
+        int entries = 0;
+    }
+
+    /** Walk down from the root a level at a time, fetching each level's nodes together, until at least limit entries
+     *  are found. Nothing the root says about the node ids is trusted. */
+    private CompletableFuture<Walk> walk(int limit) {
+        Walk w = new Walk();
+        GTree.Node<NamedRelativeCapability> r = nodes.get(ROOT);
+        w.entries += r.keys.size();
+        Map<Integer, Integer> frontier = new HashMap<>();
+        followChildren(ROOT, r, w, frontier);
+        return walkLevel(frontier, w, limit);
+    }
+
+    private static void followChildren(int id, GTree.Node<NamedRelativeCapability> n, Walk w, Map<Integer, Integer> next) {
+        for (int c : n.children) {
+            if (c == GTree.NONE)
+                continue;
+            if (c < 1 || c == ROOT || w.parentOf.containsKey(c) || next.containsKey(c)) {
+                w.sound = false;
+                continue;
+            }
+            next.put(c, id);
+        }
+    }
+
+    private CompletableFuture<Walk> walkLevel(Map<Integer, Integer> frontier, Walk w, int limit) {
+        if (frontier.isEmpty() || w.entries >= limit)
+            return Futures.of(w);
+        return fetch(frontier.keySet(), false).thenCompose(x -> {
+            Map<Integer, Integer> next = new HashMap<>();
+            synchronized (nodes) {
+                for (Map.Entry<Integer, Integer> e : new TreeMap<>(frontier).entrySet()) {
+                    GTree.Node<NamedRelativeCapability> n = nodes.get(e.getKey());
+                    if (n == null || n.level < 0 || n.level >= nodes.get(e.getValue()).level) {
+                        w.sound = false;
+                        continue;
+                    }
+                    w.parentOf.put(e.getKey(), e.getValue());
+                    w.entries += n.keys.size();
+                    followChildren(e.getKey(), n, w, next);
+                }
+            }
+            return walkLevel(next, w, limit);
+        });
+    }
+
+    /** The entries a walk reached, in order, each name once. */
+    private List<NamedRelativeCapability> inOrder(Walk w) {
+        List<NamedRelativeCapability> res = new ArrayList<>();
+        inOrder(ROOT, w, res, new HashSet<>(), new String[1]);
+        return res;
+    }
+
+    private void inOrder(int id, Walk w, List<NamedRelativeCapability> res, Set<String> names, String[] last) {
+        GTree.Node<NamedRelativeCapability> n = nodes.get(id);
+        for (int i = 0; i <= n.keys.size(); i++) {
+            int c = n.children.get(i);
+            if (c != GTree.NONE && w.parentOf.getOrDefault(c, GTree.NONE) == id)
+                inOrder(c, w, res, names, last);
+            if (i == n.keys.size())
+                break;
+            String key = n.keys.get(i);
+            if (last[0] != null && key.compareTo(last[0]) <= 0)
+                w.sound = false;
+            last[0] = key;
+            if (names.add(key))
+                res.add(n.values.get(i));
+            else
+                w.sound = false;
+        }
+    }
+
+    /** Every child, a level of nodes at a time. */
+    public CompletableFuture<List<NamedRelativeCapability>> getAll() {
+        return walk(Integer.MAX_VALUE).thenApply(this::inOrder);
     }
 
     /** Check the tree's structure, throwing if it is broken.
@@ -690,11 +937,25 @@ public class DirTree {
      * @return the number of children
      */
     public CompletableFuture<Integer> verify() {
-        return getAll().thenApply(all -> {
-            GTree<NamedRelativeCapability> t = new GTree<>(new Overlay(), this::level, empty ? GTree.NONE : ROOT, ROOT, all.size());
-            t.checkInvariants();
-            return all.size();
-        });
+        if (! metaSound)
+            throw new MalformedTree("Directory tree root is malformed");
+        return fetch(IntStream.range(0, allocated).boxed().collect(Collectors.toList()))
+                .thenCompose(x -> walk(Integer.MAX_VALUE))
+                .thenApply(w -> {
+                    List<NamedRelativeCapability> all = inOrder(w);
+                    Set<Integer> inUse = new HashSet<>(w.parentOf.keySet());
+                    inUse.add(ROOT);
+                    Set<Integer> expected = IntStream.range(0, allocated).boxed().collect(Collectors.toSet());
+                    expected.removeAll(free);
+                    if (! w.sound || malformed || ! inUse.equals(expected))
+                        throw new MalformedTree("Malformed directory tree");
+                    for (int id : free)
+                        if (! nodes.get(id).keys.isEmpty())
+                            throw new MalformedTree("Free directory tree node " + id + " holds entries");
+                    GTree<NamedRelativeCapability> t = new GTree<>(new Overlay(), this::level, empty ? GTree.NONE : ROOT, ROOT, all.size());
+                    t.checkInvariants();
+                    return all.size();
+                });
     }
 
     /** An unpaired surrogate is written as '?', so the name would be stored where it doesn't sort. */
@@ -714,7 +975,18 @@ public class DirTree {
                                            WritableAbsoluteCapability us,
                                            SigningPrivateKeyAndPublicHash signer,
                                            SafeRandom random,
-                                               Hasher hasher) {
+                                           Hasher hasher) {
+        return repairing(base, committer, us, signer, random, hasher,
+                (t, b) -> t.addTo(b, committer, children, us, signer, random, hasher));
+    }
+
+    private CompletableFuture<Snapshot> addTo(Snapshot base,
+                                              Committer committer,
+                                              List<NamedRelativeCapability> children,
+                                              WritableAbsoluteCapability us,
+                                              SigningPrivateKeyAndPublicHash signer,
+                                              SafeRandom random,
+                                              Hasher hasher) {
         List<String> names = children.stream().map(c -> c.name.name).collect(Collectors.toList());
         names.forEach(DirTree::checkEncodable);
         return prefetch(names)
@@ -740,6 +1012,17 @@ public class DirTree {
                                               SigningPrivateKeyAndPublicHash signer,
                                               SafeRandom random,
                                               Hasher hasher) {
+        return repairing(base, committer, us, signer, random, hasher,
+                (t, b) -> t.removeFrom(b, committer, children, us, signer, random, hasher));
+    }
+
+    private CompletableFuture<Snapshot> removeFrom(Snapshot base,
+                                                   Committer committer,
+                                                   List<NamedAbsoluteCapability> children,
+                                                   WritableAbsoluteCapability us,
+                                                   SigningPrivateKeyAndPublicHash signer,
+                                                   SafeRandom random,
+                                                   Hasher hasher) {
         List<String> names = children.stream().map(c -> c.name.name).collect(Collectors.toList());
         return prefetch(names)
                 .thenCompose(x -> run(t -> children.stream()
@@ -787,6 +1070,17 @@ public class DirTree {
                                               SigningPrivateKeyAndPublicHash signer,
                                               SafeRandom random,
                                               Hasher hasher) {
+        return repairing(base, committer, us, signer, random, hasher,
+                (t, b) -> t.updateIn(b, committer, changes, us, signer, random, hasher));
+    }
+
+    private CompletableFuture<Snapshot> updateIn(Snapshot base,
+                                                 Committer committer,
+                                                 Collection<Pair<AbsoluteCapability, NamedAbsoluteCapability>> changes,
+                                                 WritableAbsoluteCapability us,
+                                                 SigningPrivateKeyAndPublicHash signer,
+                                                 SafeRandom random,
+                                                 Hasher hasher) {
         List<String> names = changes.stream().map(c -> c.right.name.name).collect(Collectors.toList());
         return prefetch(names)
                 .thenCompose(x -> run(t -> changes.stream()
@@ -834,7 +1128,20 @@ public class DirTree {
                                               WritableAbsoluteCapability us,
                                               SigningPrivateKeyAndPublicHash signer,
                                               SafeRandom random,
-                                               Hasher hasher) {
+                                              Hasher hasher) {
+        return repairing(base, committer, us, signer, random, hasher,
+                (t, b) -> t.renameIn(b, committer, oldName, oldCap, renamed, us, signer, random, hasher));
+    }
+
+    private CompletableFuture<Snapshot> renameIn(Snapshot base,
+                                                 Committer committer,
+                                                 String oldName,
+                                                 AbsoluteCapability oldCap,
+                                                 NamedAbsoluteCapability renamed,
+                                                 WritableAbsoluteCapability us,
+                                                 SigningPrivateKeyAndPublicHash signer,
+                                                 SafeRandom random,
+                                                 Hasher hasher) {
         String newName = renamed.name.name;
         checkEncodable(newName);
         return prefetch(Arrays.asList(oldName, newName))
@@ -858,6 +1165,10 @@ public class DirTree {
                     return true;
                 }))
                 .thenCompose(p -> commit(p.right, base, committer, us, signer, random, hasher));
+    }
+
+    boolean metaSound() {
+        return metaSound;
     }
 
     CryptreeNode rootNode() {
@@ -915,6 +1226,17 @@ public class DirTree {
                                       SigningPrivateKeyAndPublicHash signer,
                                       SafeRandom random,
                                       Hasher hasher) {
+        return repairing(base, committer, us, signer, random, hasher,
+                (t, b) -> t.applyTo(b, committer, changes, us, signer, random, hasher));
+    }
+
+    private CompletableFuture<Snapshot> applyTo(Snapshot base,
+                                                Committer committer,
+                                                Map<String, Optional<NamedRelativeCapability>> changes,
+                                                WritableAbsoluteCapability us,
+                                                SigningPrivateKeyAndPublicHash signer,
+                                                SafeRandom random,
+                                                Hasher hasher) {
         return prefetch(changes.keySet())
                 .thenCompose(x -> run(t -> {
                     for (Map.Entry<String, Optional<NamedRelativeCapability>> e : changes.entrySet()) {

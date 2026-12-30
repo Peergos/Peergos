@@ -197,6 +197,9 @@ public class DirTreeMerge {
                                     if (! same(oRoot.getParentBlock(parentKey), uRoot.getParentBlock(parentKey))
                                             && ! same(uRoot.getParentBlock(parentKey), rRoot.getParentBlock(parentKey)))
                                         throw new ChampUtil.ConcurrentModification();
+                                    // node ids come from each root, so a malformed one isn't merged
+                                    if (! o.metaSound() || ! u.metaSound() || ! r.metaSound())
+                                        throw new ChampUtil.ConcurrentModification();
                                     int upTo = Math.max(o.allocated(), Math.max(u.allocated(), r.allocated()));
                                     return DirTree.nodeKeys(dir, o.secret(), upTo, network.hasher)
                                             .thenCompose(nodeKeys -> {

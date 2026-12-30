@@ -5,6 +5,7 @@ import peergos.shared.cbor.*;
 import peergos.server.*;
 import peergos.server.util.*;
 import peergos.shared.*;
+import peergos.shared.crypto.*;
 import peergos.shared.storage.*;
 import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
@@ -14,6 +15,8 @@ import peergos.shared.util.*;
 
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.*;
 import java.util.stream.*;
 
 public class DirTreeTests {
@@ -688,5 +691,111 @@ public class DirTreeTests {
         Assert.assertEquals(new CborObject.CborString("from a later version"),
                 ((CborObject.CborMap) rewritten.toCbor()).get("zz"));
         Assert.assertEquals(read.toCbor(), DirTree.NodeData.fromCbor(rewritten.toCbor()).toCbor());
+    }
+
+    private static void rewriteRoot(UserContext user, FileWrapper dir, UnaryOperator<DirTree.NodeData> change) {
+        WritableAbsoluteCapability cap = dir.writableFilePointer();
+        CryptreeNode node = dir.getPointer().fileAccess;
+        DirTree.NodeData root = node.getLinkedData(cap.owner, cap.rBaseKey, CryptreeNode.ChildrenLinks::fromCbor,
+                crypto.hasher, user.network, x -> {}).join().tree.get();
+        SigningPrivateKeyAndPublicHash signer = dir.signingPair();
+        CryptreeNode.DirAndChildren changed = node.withChildren(cap.rBaseKey, new CryptreeNode.ChildrenLinks(change.apply(root)),
+                crypto.random, crypto.hasher).join();
+        user.network.synchronizer.applyComplexUpdate(cap.owner, signer, (v, c) -> IpfsTransaction.call(cap.owner,
+                tid -> changed.commit(v, c, cap, signer, user.network, tid), user.network.dhtClient)).join();
+    }
+
+    private static DirTree.NodeData withRoot(DirTree.NodeData r, int level, List<NamedRelativeCapability> entries,
+                                             List<Integer> children, Optional<Integer> allocated, List<Integer> free,
+                                             Optional<Integer> base, Optional<byte[]> levelKey) {
+        return new DirTree.NodeData(level, entries, children, allocated, free, base, levelKey, r.blocker);
+    }
+
+    private static <T> T within(int seconds, Supplier<T> action) {
+        try {
+            return CompletableFuture.supplyAsync(action).get(seconds, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /** A writer can store a tree no correct client makes. Its owner can still list it, find its children, revoke access
+     *  to it, add to it, which makes it anew, and delete it. */
+    @Test
+    public void malformedRoots() {
+        Map<String, UnaryOperator<DirTree.NodeData>> cases = new LinkedHashMap<>();
+        cases.put("own child", r -> withRoot(r, r.level, r.entries, r.children.stream().map(c -> 0).collect(Collectors.toList()), r.allocated, r.free, r.base, r.levelKey));
+        cases.put("size 5 with 1 node", r -> withRoot(r, r.level, r.entries, r.children, Optional.of(5), r.free, r.base, r.levelKey));
+        cases.put("size 300,000", r -> withRoot(r, r.level, r.entries, r.children, Optional.of(300_000), r.free, r.base, r.levelKey));
+        cases.put("negative size", r -> withRoot(r, r.level, r.entries, r.children, Optional.of(-5), r.free, r.base, r.levelKey));
+        cases.put("no level key", r -> withRoot(r, r.level, r.entries, r.children, r.allocated, r.free, r.base, Optional.empty()));
+        cases.put("two entries with one name", r -> withRoot(r, r.level, List.of(r.entries.get(0),
+                new NamedRelativeCapability(r.entries.get(0).name, r.entries.get(1).cap, r.entries.get(1).isDir, r.entries.get(1).mimetype, r.entries.get(1).created)),
+                r.children, r.allocated, r.free, r.base, r.levelKey));
+        cases.put("entries out of order", r -> withRoot(r, r.level, List.of(r.entries.get(1), r.entries.get(0)), r.children, r.allocated, r.free, r.base, r.levelKey));
+        cases.put("level 1000", r -> withRoot(r, 1000, r.entries, r.children, r.allocated, r.free, r.base, r.levelKey));
+        cases.put("level -1", r -> withRoot(r, -1, r.entries, r.children, r.allocated, r.free, r.base, r.levelKey));
+        cases.put("a child that doesn't exist", r -> withRoot(r, r.level, r.entries, r.children.stream().map(c -> 7).collect(Collectors.toList()), r.allocated, r.free, r.base, r.levelKey));
+        cases.put("base 3", r -> withRoot(r, r.level, r.entries, r.children, r.allocated, r.free, Optional.of(3), r.levelKey));
+        cases.put("the root free", r -> withRoot(r, r.level, r.entries, r.children, r.allocated, List.of(0), r.base, r.levelKey));
+        cases.put("free ids that don't exist", r -> withRoot(r, r.level, r.entries, r.children, r.allocated, List.of(-7, 9, 9), r.base, r.levelKey));
+        DirTree.setNewDirsAreTrees(true);
+        UserContext owner = newUser();
+        Path parent = PathUtil.get(owner.username);
+        int i = 0;
+        for (Map.Entry<String, UnaryOperator<DirTree.NodeData>> c : cases.entrySet()) {
+            String name = "bad" + i++;
+            Path path = parent.resolve(name);
+            owner.getUserRoot().join().mkdir(name, network, false, owner.mirrorBatId(), crypto).join();
+            upload(owner, name, List.of("one", "two"));
+            rewriteRoot(owner, dir(owner, name), c.getValue());
+            Set<String> before = c.getKey().equals("two entries with one name") ? Set.of("one") : Set.of("one", "two");
+
+            UserContext u = signIn(owner.username);
+            Assert.assertEquals(c.getKey(), before, within(30, () -> names(u, name)));
+            Assert.assertTrue(c.getKey(), within(30, () -> u.getByPath(path.resolve("one")).join()).isPresent());
+            Assert.assertTrue(c.getKey(), within(30, () -> u.getByPath(path.resolve("absent")).join()).isEmpty());
+            Assert.assertNotNull(c.getKey(), within(30, () -> u.getUserRoot().join().getChildren(crypto.hasher, u.network).join()));
+
+            within(60, () -> signIn(owner.username).unShareReadAccessWith(path, Collections.emptySet()).join());
+            Assert.assertEquals(c.getKey(), before, within(30, () -> names(signIn(owner.username), name)));
+
+            within(60, () -> {
+                UserContext w = signIn(owner.username);
+                upload(w, name, List.of("a", "z"));
+                return true;
+            });
+            Set<String> after = new TreeSet<>(before);
+            after.addAll(List.of("a", "z"));
+            UserContext v = signIn(owner.username);
+            Assert.assertEquals(c.getKey(), after, names(v, name));
+            for (String n : after)
+                Assert.assertTrue(c.getKey() + " " + n, v.getByPath(path.resolve(n)).join().isPresent());
+
+            within(60, () -> {
+                UserContext d = signIn(owner.username);
+                d.getByPath(path).join().get().remove(d.getUserRoot().join(), path, d).join();
+                return true;
+            });
+            Assert.assertTrue(c.getKey(), signIn(owner.username).getByPath(path).join().isEmpty());
+        }
+    }
+
+    /** A root that counts fewer nodes than the tree has would have a write overwrite a node in use: it is made anew. */
+    @Test
+    public void rootThatUndercountsItsNodes() {
+        CryptreeNode.setMaxChildLinkPerBlob(4);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("u", network, false, user.mirrorBatId(), crypto).join();
+        List<String> names = IntStream.range(0, 60).mapToObj(i -> String.format("u%02d", i)).collect(Collectors.toList());
+        upload(user, "u", names);
+        Assert.assertTrue(tree(user, "u").nodesInUse() > 3);
+        rewriteRoot(user, dir(user, "u"), r -> withRoot(r, r.level, r.entries, r.children, Optional.of(2), List.of(), r.base, r.levelKey));
+        List<String> more = IntStream.range(0, 60).mapToObj(i -> String.format("v%02d", i)).collect(Collectors.toList());
+        upload(signIn(user.username), "u", more);
+        Set<String> expected = new TreeSet<>(names);
+        expected.addAll(more);
+        check(signIn(user.username), "u", expected, new Random(17));
     }
 }
