@@ -4147,7 +4147,7 @@ public class UserContext {
         Set<String> group = Collections.singleton(groupUid);
         return getAllPathsSharedWith(groupUid)
                 .thenCompose(paths -> Futures.reduceAll(paths, true,
-                        (b, path) -> sharedWith(path)
+                        (b, path) -> Futures.asyncExceptionally(() -> sharedWith(path)
                                 .thenCompose(state -> state.writeAccess.contains(groupUid) ?
                                         unShareWriteAccessWithExactly(path, group).thenApply(x -> true) :
                                         Futures.of(true))
@@ -4155,7 +4155,10 @@ public class UserContext {
                                 .thenCompose(state -> state.readAccess.contains(groupUid) ?
                                         getUserRoot().thenCompose(home -> network.synchronizer.applyComplexUpdate(signer.publicKeyHash, home.signingPair(),
                                                 (s, c) -> unShareReadAccessWith(path, group, s, c))).thenApply(x -> true) :
-                                        Futures.of(true))
+                                        Futures.of(true)),
+                                // a member can have deleted or renamed it, as in unlessGone
+                                t -> getUserRoot().thenCompose(home -> isGone(path, false, home.version))
+                                        .thenCompose(gone -> gone ? Futures.of(true) : Futures.errored(t)))
                                 .thenApply(x -> {
                                     progress.accept(1L);
                                     return true;
