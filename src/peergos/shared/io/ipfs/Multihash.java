@@ -119,10 +119,13 @@ public class Multihash implements Comparable<Multihash> {
         int type = (int)readVarint(din);
         int len = (int)readVarint(din);
         Type t = Type.lookup(type);
+        int maxLen = t == Type.id ? LEGACY_MAX_IDENTITY_HASH_SIZE : t.length;
+        if (len < 0 || len > maxLen)
+            throw new IllegalStateException("Unsupported hash size: " + len);
         byte[] hash = new byte[len];
         int total = 0;
         while (total < len) {
-            int read = din.read(hash);
+            int read = din.read(hash, total, len - total);
             if (read < 0)
                 throw new EOFException();
             else

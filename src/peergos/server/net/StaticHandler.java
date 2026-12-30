@@ -9,6 +9,7 @@ import peergos.shared.user.*;
 import peergos.shared.util.ArrayOps;
 
 import java.io.*;
+import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.stream.*;
@@ -275,9 +276,15 @@ public abstract class StaticHandler implements HttpHandler
         return new StaticHandler(host, blockstoreDomain, frameDomains, appsubdomains, includeCsp, isGzip, appDevTarget) {
             @Override
             public Asset getAsset(String resourcePath) throws IOException {
-                if (! cache.containsKey(resourcePath))
-                    cache.put(resourcePath, that.getAsset(resourcePath));
-                return cache.get(resourcePath);
+                String key = Paths.get("/" + resourcePath).normalize().toString()
+                        .replaceAll("\\\\", "/")
+                        .substring(1);
+                Asset cached = cache.get(key);
+                if (cached != null)
+                    return cached;
+                Asset asset = that.getAsset(key);
+                cache.put(key, asset);
+                return asset;
             }
         };
     }

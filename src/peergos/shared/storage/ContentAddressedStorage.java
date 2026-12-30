@@ -40,6 +40,7 @@ public interface ContentAddressedStorage {
      *  folder writes a lot of small champ nodes - would hold a request open far too long. */
     int MAX_BULK_COMMIT_BLOCKS = 1000;
     int MAX_CHAMP_GETS = 20;
+    long MAX_CHAMP_LOOKUP_BYTES = 32 * 1024 * 1024;
     /** The slowest upload we keep waiting for, in bytes per second, which is a 64 kbit/s link.
      *  Anything slower than this times out and is retried rather than finishing. */
     int MIN_UPLOAD_BYTES_PER_SECOND = 8_000;
@@ -291,7 +292,7 @@ public interface ContentAddressedStorage {
         // Cache must hold all path nodes for every cap: depth * caps + value blocks.
         // With BIT_WIDTH=3 (branching=8) and up to MAX_CHAMP_GETS caps, depth can reach ~10,
         // so caps.size() * 16 gives a safe upper bound with room to spare.
-        CachingStorage cache = new CachingStorage(this, Math.max(100, caps.size() * 16), 1024 * 1024);
+        CachingStorage cache = new CachingStorage(this, Math.max(100, caps.size() * 16), 1024 * 1024, MAX_CHAMP_LOOKUP_BYTES);
         return Futures.combineAll(caps.stream().map(cap -> Futures.asyncExceptionally(
                                 () -> ChampWrapper.create(owner, root, Optional.empty(), x -> Futures.of(x.data), cache, hasher, c -> (CborObject.CborMerkleLink) c),
                                 t -> getChampRoot(committedRoot, root, owner, cache)

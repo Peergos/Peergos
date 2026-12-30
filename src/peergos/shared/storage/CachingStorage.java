@@ -16,13 +16,20 @@ public class CachingStorage extends DelegatingStorage {
     private final LRUCache<Multihash, CompletableFuture<Optional<CborObject>>> pending;
     private final LRUCache<Multihash, CompletableFuture<Optional<byte[]>>> pendingRaw;
     private final int maxValueSize, cacheSize;
+    private final long maxFetchedBytes;
+    private long fetchedBytes = 0;
 
     public CachingStorage(ContentAddressedStorage target, int cacheSize, int maxValueSize) {
+        this(target, cacheSize, maxValueSize, Long.MAX_VALUE);
+    }
+
+    public CachingStorage(ContentAddressedStorage target, int cacheSize, int maxValueSize, long maxFetchedBytes) {
         super(target);
         this.target = target;
         this.cache = new LRUCache<>(cacheSize);
         this.maxValueSize = maxValueSize;
         this.cacheSize = cacheSize;
+        this.maxFetchedBytes = maxFetchedBytes;
         this.pending = new LRUCache<>(100);
         this.pendingRaw = new LRUCache<>(100);
     }
@@ -40,7 +47,7 @@ public class CachingStorage extends DelegatingStorage {
 
     @Override
     public ContentAddressedStorage directToOrigin() {
-        return new CachingStorage(target.directToOrigin(), cacheSize, maxValueSize);
+        return new CachingStorage(target.directToOrigin(), cacheSize, maxValueSize, maxFetchedBytes);
     }
 
     @Override
@@ -49,6 +56,14 @@ public class CachingStorage extends DelegatingStorage {
             cache.clear();
         }
         target.clearBlockCache();
+    }
+
+    private void countFetched(int size) {
+        synchronized (cache) {
+            fetchedBytes += size;
+            if (fetchedBytes > maxFetchedBytes)
+                throw new IllegalStateException("Fetched too much data: " + fetchedBytes);
+        }
     }
 
     @Override
@@ -92,6 +107,7 @@ public class CachingStorage extends DelegatingStorage {
         target.get(owner, key, bat).thenAccept(cborOpt -> {
             if (cborOpt.isPresent()) {
                 byte[] value = cborOpt.get().toByteArray();
+                countFetched(value.length);
                 if (value.length > 0 && value.length < maxValueSize) {
                     synchronized (cache) {
                         cache.put(key, value);
@@ -156,6 +172,7 @@ public class CachingStorage extends DelegatingStorage {
         return target.getRaw(owner, key, bat).thenApply(rawOpt -> {
             if (rawOpt.isPresent()) {
                 byte[] value = rawOpt.get();
+                countFetched(value.length);
                 if (value.length > 0 && value.length < maxValueSize) {
                     synchronized (cache) {
                         cache.put(key, value);
