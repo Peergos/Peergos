@@ -939,6 +939,7 @@ public class DirTreeTests {
             return withRoot(r, 0, r.entries, r.children, r.allocated, r.free, r.base, r.levelKey);
         });
         Assert.assertEquals(new TreeSet<>(names), new TreeSet<>(names(signIn(user.username), "low")));
+        Assert.assertEquals(30, dir(signIn(user.username), "low").getChildrenCapabilities(crypto.hasher, network).join().size());
         signIn(user.username).unShareReadAccessWith(PathUtil.get(user.username, "low"), Collections.emptySet()).join();
         check(signIn(user.username), "low", new TreeSet<>(names), new Random(19));
     }
