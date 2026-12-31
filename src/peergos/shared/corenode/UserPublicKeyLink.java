@@ -265,7 +265,8 @@ public class UserPublicKeyLink implements Cborable {
                 existing.subList(0, existing.size() - 1).stream(),
                 tail.stream())
                 .collect(Collectors.toList());
-        return validChain(result, username, ipfs)
+        // the links before the old last link were validated when the existing chain was accepted
+        return validChain(result, existing.size() - 1, username, ipfs)
                 .thenApply(valid -> {
                     if (! valid)
                         throw new IllegalStateException("Invalid key chain merge!");
@@ -274,12 +275,19 @@ public class UserPublicKeyLink implements Cborable {
     }
 
     public static CompletableFuture<Boolean> validChain(List<UserPublicKeyLink> chain, String username, ContentAddressedStorage ipfs) {
+        return validChain(chain, 0, username, ipfs);
+    }
+
+    private static CompletableFuture<Boolean> validChain(List<UserPublicKeyLink> chain,
+                                                         int from,
+                                                         String username,
+                                                         ContentAddressedStorage ipfs) {
         List<CompletableFuture<Boolean>> validities = new ArrayList<>();
-        for (int i=0; i < chain.size()-1; i++)
+        for (int i=from; i < chain.size()-1; i++)
             validities.add(validLink(chain.get(i), chain.get(i + 1).owner, username, ipfs));
 
         // last claim must have storage providers, earlier ones must be empty
-        for (int i=0; i < chain.size(); i++) {
+        for (int i=from; i < chain.size(); i++) {
             if (i == chain.size() - 1) {
                 if (chain.get(i).claim.storageProviders.size() != 1)
                     throw new IllegalStateException("More than 1 storage providers in claim for " + username);

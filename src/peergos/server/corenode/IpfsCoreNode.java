@@ -540,11 +540,18 @@ public class IpfsCoreNode implements CoreNode {
      * @return
      */
     @Override
-    public synchronized CompletableFuture<Optional<RequiredDifficulty>> updateChain(String username,
-                                                                                    List<UserPublicKeyLink> updatedChain,
-                                                                                    ProofOfWork proof,
-                                                                                    String token) {
+    public CompletableFuture<Optional<RequiredDifficulty>> updateChain(String username,
+                                                                       List<UserPublicKeyLink> updatedChain,
+                                                                       ProofOfWork proof,
+                                                                       String token) {
+        // Checked before taking the lock, so validating a long chain can't stall lookups
+        checkNewLinkCount(chains.getOrDefault(username, Collections.emptyList()), updatedChain);
         return updateChain(username, updatedChain, proof, token, true);
+    }
+
+    private static void checkNewLinkCount(List<UserPublicKeyLink> existing, List<UserPublicKeyLink> updated) {
+        if (updated.size() > existing.size() + 1)
+            throw new IllegalStateException("A claim chain update can add at most one link!");
     }
 
     synchronized CompletableFuture<Optional<RequiredDifficulty>> updateChain(String username,
@@ -576,6 +583,7 @@ public class IpfsCoreNode implements CoreNode {
                     .map(UserPublicKeyLink::fromCbor)
                     .collect(Collectors.toList()))
                     .orElse(Collections.emptyList());
+            checkNewLinkCount(existingChain, updatedChain);
 
             // Check proof of work is sufficient, unless it is an identity change
             boolean rateLimited = rateLimit && (existingChain.isEmpty() || existingChain.size() > MAX_FREE_IDENTITY_CHANGES);
@@ -631,7 +639,9 @@ public class IpfsCoreNode implements CoreNode {
 
     @Override
     public CompletableFuture<List<String>> getUsernames(String prefix) {
-        return CompletableFuture.completedFuture(usernames);
+        synchronized (this) {
+            return CompletableFuture.completedFuture(new ArrayList<>(usernames));
+        }
     }
 
     @Override

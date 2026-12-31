@@ -309,7 +309,9 @@ public class SignUpFilter implements CoreNode {
     }
 
     private boolean forUs(List<UserPublicKeyLink> chain) {
-        return chain.get(chain.size() - 1).claim.storageProviders.contains(ourNodeId);
+        Multihash us = ourNodeId.bareMultihash();
+        return chain.get(chain.size() - 1).claim.storageProviders.stream()
+                .anyMatch(h -> h.bareMultihash().equals(us));
     }
 
     @Override
