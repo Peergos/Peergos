@@ -2021,6 +2021,16 @@ public class PeergosNetworkUtils {
         Assert.assertTrue("merges carry on past it", last.payload instanceof ApplicationMessage
                 && ((ApplicationMessage) last.payload).body.stream().anyMatch(c -> c.inlineText().contains("and after it")));
 
+        // a file of a's directly in the media folder, which would take the name of a year's folder in b's copy
+        Path aMedia = realPath.subpath(0, 5);
+        a.getByPath(aMedia).join().get().uploadOrReplaceFile("1999", AsyncReader.build(media), media.length,
+                a.network, crypto, () -> false, x -> {}).join();
+        controllerA = msgA.sendMessage(controllerA, new ApplicationMessage(List.of(new Reference(
+                new FileRef("/" + aMedia.resolve("1999"), real.cap, real.contentHash))))).join();
+        controllerB = msgB.mergeMessages(controllerB, a.username).join();
+        Assert.assertTrue("a file isn't copied where a year's folder goes", b.getByPath(bMedia + "/1999").join().isEmpty());
+        Assert.assertEquals("a member nobody knows has no name", "", controllerB.getUsername(new Id(1234)));
+
         // a message naming an attachment of a's that isn't there, as one a has since deleted
         // from the parsed path: a media path is written with the platform's own separator
         String gonePath = "/" + realPath.getParent().resolve("gone.txt");
