@@ -1582,8 +1582,10 @@ public class Main extends Builder {
                         boolean isOurs = LocalApiAuth.isOurs(candidate, args.getPeergosDir());
                         // An older version can't prove it is ours, and is stopped if it is another version. That sends it
                         // the token in our file, so only while that token is from an older version too.
-                        if ((isOurs || LocalApiAuth.isFromOlderVersion(args.getPeergosDir())) &&
-                                isRunningSameVersion(args.with("port", candidate + ""), candidate, proxy) && isOurs) {
+                        if (! isOurs && ! LocalApiAuth.isFromOlderVersion(args.getPeergosDir()))
+                            continue;
+                        boolean isSameVersion = isRunningSameVersion(args.with("port", candidate + ""), candidate, proxy);
+                        if (isOurs && isSameVersion) {
                             running = Optional.of(candidate);
                             break;
                         }
