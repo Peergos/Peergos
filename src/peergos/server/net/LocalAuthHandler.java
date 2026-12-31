@@ -8,7 +8,8 @@ import java.io.*;
 import java.nio.charset.*;
 import java.util.*;
 
-/** redeem swaps a launch code for the local api secret, launch-url makes a new code for a caller that already has the secret */
+/** redeem swaps a launch code for the local api secret, launch-url makes a new code for a caller that already has the secret,
+ *  prove shows a caller that has it that we do too */
 public class LocalAuthHandler implements HttpHandler {
 
     private final LocalApiAuth auth;
@@ -41,6 +42,8 @@ public class LocalAuthHandler implements HttpHandler {
                     return;
                 }
                 reply(exchange, auth.launchUrl(localPort));
+            } else if (action.equals("prove")) {
+                reply(exchange, auth.proof(params.get("nonce").get(0), localPort));
             } else
                 HttpUtil.replyErrorWithCode(exchange, 404, "Unknown action");
         } catch (Exception e) {

@@ -97,6 +97,7 @@ public class UserService {
     private final Optional<peergos.server.net.MountConfigHandler> mountHandler;
     private final Optional<OfflinePinner> offlinePinner;
     private HttpServer localhostServer;
+    private Optional<HttpServer> ipv6LocalhostServer = Optional.empty();
 
     public UserService(ContentAddressedStorage storage,
                        BatCave bats,
@@ -171,6 +172,7 @@ public class UserService {
     public void stop() {
         if (localhostServer != null)
             localhostServer.stop(0);
+        ipv6LocalhostServer.ifPresent(s -> s.stop(0));
         if (gc != null)
             gc.stop();
     }
@@ -207,6 +209,17 @@ public class UserService {
         if (tlsProps.isPresent())
             LOG.info("Starting Peergos TLS server on all interfaces.");
         localhostServer = HttpServer.create(local, connectionBacklog);
+        if (! isPublicServer && publicHostname.isEmpty() && local.getAddress().equals(InetAddress.getByName("127.0.0.1"))) {
+            Optional<InetAddress> ipv6 = HttpUtil.ipv6Localhost();
+            if (ipv6.isPresent())
+                try {
+                    ipv6LocalhostServer = Optional.of(HttpServer.create(new InetSocketAddress(ipv6.get(), local.getPort()), connectionBacklog));
+                } catch (BindException e) {
+                    localhostServer.start(); // one that never started keeps its port when stopped
+                    localhostServer.stop(0);
+                    throw e;
+                }
+        }
         HttpsServer tlsServer = ! tlsProps.isPresent() ? null :
                 HttpsServer.create(new InetSocketAddress(allInterfaces, 443), connectionBacklog);
 
@@ -354,6 +367,10 @@ public class UserService {
         ExecutorService executor = Threads.newBoundedPool(handlerPoolSize, "api-handler-");
         localhostServer.setExecutor(executor);
         localhostServer.start();
+        ipv6LocalhostServer.ifPresent(s -> {
+            s.setExecutor(executor);
+            s.start();
+        });
 
         if (tlsServer != null) {
             tlsServer.setExecutor(Threads.newBoundedPool(handlerPoolSize, "api-handler-"));
@@ -365,11 +382,12 @@ public class UserService {
 
     /** Only for the user facing api: remote peers reach the p2p api over loopback */
     public void startGcApi(PartitionStatus partitionStatus, Path tokenFile) throws IOException {
-        localhostServer.createContext("/" + Constants.GC,
-                new LocalOnlyHandler(new GcHandler(gc, partitionStatus, tokenFile), localhostServer.getAddress().getPort(), Optional.empty(), false));
+        HttpHandler handler = new LocalOnlyHandler(new GcHandler(gc, partitionStatus, tokenFile), localhostServer.getAddress().getPort(), Optional.empty(), false);
+        localhostServer.createContext("/" + Constants.GC, handler);
+        ipv6LocalhostServer.ifPresent(s -> s.createContext("/" + Constants.GC, handler));
     }
 
-    private static void addHandler(HttpServer localhostServer,
+    private void addHandler(HttpServer localhostServer,
                                    HttpsServer tlsServer,
                                    String path,
                                    HttpHandler handler,
@@ -394,6 +412,7 @@ public class UserService {
 
         SubdomainHandler subdomainHandler = new SubdomainHandler(allowedHosts, withAuth, allowSubdomains);
         localhostServer.createContext(path, subdomainHandler);
+        ipv6LocalhostServer.ifPresent(s -> s.createContext(path, subdomainHandler));
         if (tlsServer != null) {
             tlsServer.createContext(path, new HSTSHandler(subdomainHandler));
         }

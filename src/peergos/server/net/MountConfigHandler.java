@@ -418,9 +418,13 @@ public class MountConfigHandler implements HttpHandler {
 
     /** Whether the webdav server could still be started on this port, probed where it binds. */
     private static boolean isFree(int port) {
+        return isFree("127.0.0.1", port) && HttpUtil.ipv6Localhost().map(a -> isFree(a.getHostAddress(), port)).orElse(true);
+    }
+
+    private static boolean isFree(String host, int port) {
         try (java.net.ServerSocket s = new java.net.ServerSocket()) {
             s.setReuseAddress(true);
-            s.bind(new java.net.InetSocketAddress("127.0.0.1", port));
+            s.bind(new java.net.InetSocketAddress(host, port));
             return true;
         } catch (IOException taken) {
             return false;

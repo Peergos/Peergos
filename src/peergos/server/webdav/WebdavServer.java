@@ -9,12 +9,14 @@ import org.eclipse.jetty.security.HashLoginService;
 import org.eclipse.jetty.security.UserStore;
 import org.eclipse.jetty.security.authentication.BasicAuthenticator;
 import org.eclipse.jetty.security.authentication.DigestAuthenticator;
+import org.eclipse.jetty.server.ConnectionFactory;
 import org.eclipse.jetty.server.Connector;
 import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.server.ServerConnector;
 import org.eclipse.jetty.util.security.Password;
 import peergos.server.Main;
 import peergos.server.net.MountConfigHandler;
+import peergos.server.util.HttpUtil;
 import peergos.server.util.JvmThumbnailer;
 import peergos.server.util.Logging;
 import peergos.server.webdav.caldav.DavServlet;
@@ -154,6 +156,14 @@ public class WebdavServer {
         ServletHolder holderDef = new ServletHolder("default", servlet);
         holderDef.setInitParameter("rootpath","");
         context.addServlet(holderDef,"/*");
+
+        HttpUtil.ipv6Localhost().ifPresent(address -> {
+            ServerConnector ipv6 = new ServerConnector(server, connector.getConnectionFactories().toArray(ConnectionFactory[]::new));
+            ipv6.setHost(address.getHostAddress());
+            ipv6.setPort(port);
+            ipv6.setIdleTimeout(connector.getIdleTimeout());
+            server.addConnector(ipv6);
+        });
 
         try {
             server.start();
