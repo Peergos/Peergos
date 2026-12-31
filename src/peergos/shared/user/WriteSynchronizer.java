@@ -78,8 +78,8 @@ public class WriteSynchronizer {
         }
     }
 
-    /** If an update fails, throw away everything it buffered. Otherwise the writer lock would recover to the
-     *  update's partial state, read back from the buffer, and the next commit would send it.
+    /** If an update fails, its final commit included, throw away everything it buffered. Otherwise the writer lock
+     *  would recover to the update's partial state, read back from the buffer, and the next commit would send it.
      */
     private <T> CompletableFuture<T> discardOnFailure(Written written, Supplier<CompletableFuture<T>> update) {
         return Futures.asyncExceptionally(update, t -> {
@@ -203,11 +203,11 @@ public class WriteSynchronizer {
                             return IpfsTransaction.call(owner, tid -> Futures.asyncExceptionally(() -> transformer.apply(current.get(writer).props.get(), tid)
                                             .thenCompose(wd -> observe(committerBuilder.buildCommitter((aOwner, signer, wdr, existing, t) -> wdr.get().commit(aOwner, signer,
                                                     existing.hash, existing.sequence, mutable, dht, hasher, t), owner, () -> written, () -> true))
-                                                    .commit(owner, writer, wd, current.get(writer), tid)),
+                                                    .commit(owner, writer, wd, current.get(writer), tid))
+                                            .thenCompose(v -> flusher.commit(owner, written, v, () -> true)),
                                     t -> {
                                         return discardBuffered.apply(written).thenCompose(x -> Futures.errored(t));
-                                    })
-                                    .thenCompose(v -> flusher.commit(owner, written, v, () -> true)), dht);
+                                    }), dht);
                         },
                         () -> getWriterData(owner, writer.publicKeyHash));
     }
@@ -230,9 +230,9 @@ public class WriteSynchronizer {
                                         written.tracking(observe(committerBuilder.buildCommitter((aOwner, signer, wd, existing, tid) -> (wd.isPresent() ?
                                                 wd.get().commit(aOwner, signer, existing.hash, existing.sequence, mutable, dht, hasher, tid) :
                                                 WriterData.commitDeletion(aOwner, signer, existing.hash, existing.sequence, mutable))
-                                                .thenCompose(s -> updateWriterState(owner, signer.publicKeyHash, s).thenApply(x -> s)), owner, written::get, commitWatcher)))))
-                                .thenApply(Snapshot::asWritable)
-                                .thenCompose(v -> flusher.commit(owner, written.get(), v, commitWatcher));
+                                                .thenCompose(s -> updateWriterState(owner, signer.publicKeyHash, s).thenApply(x -> s)), owner, written::get, commitWatcher))))
+                                    .thenApply(Snapshot::asWritable)
+                                    .thenCompose(v -> flusher.commit(owner, written.get(), v, commitWatcher)));
                         },
                         () -> getWriterData(owner, writer.publicKeyHash));
     }
@@ -280,8 +280,8 @@ public class WriteSynchronizer {
                                                         WriterData.commitDeletion(aOwner, signer, existing.hash, existing.sequence, mutable))
                                                         .thenCompose(s -> updateWriterState(owner, signer.publicKeyHash, s)
                                                                 .thenApply(x -> s)),
-                                        owner, written::get, () -> true)))))
-                                .thenCompose(p -> flusher.commit(owner, written.get(), p.left.asWritable(), () -> true).thenApply(x -> p))
+                                        owner, written::get, () -> true))))
+                                    .thenCompose(p -> flusher.commit(owner, written.get(), p.left.asWritable(), () -> true).thenApply(x -> p)))
                                 .thenApply(p -> {
                                     res.complete(p);
                                     return p.left;
