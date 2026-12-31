@@ -1,7 +1,7 @@
 package peergos.server.tests;
 
 import org.junit.*;
-import peergos.shared.btree.*;
+import peergos.shared.gtree.*;
 
 import java.nio.charset.StandardCharsets;
 import java.security.*;

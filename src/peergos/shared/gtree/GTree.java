@@ -1,4 +1,4 @@
-package peergos.shared.btree;
+package peergos.shared.gtree;
 
 import java.util.*;
 import java.util.function.*;

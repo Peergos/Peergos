@@ -1,8 +1,8 @@
 package peergos.shared.user.fs.cryptree;
 
 import peergos.shared.*;
-import peergos.shared.btree.GTree;
-import peergos.shared.btree.GTree.MalformedTree;
+import peergos.shared.gtree.GTree;
+import peergos.shared.gtree.GTree.MalformedTree;
 import peergos.shared.cbor.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.hash.*;

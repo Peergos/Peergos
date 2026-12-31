@@ -1,7 +1,7 @@
 package peergos.server.tests;
 
 import org.junit.*;
-import peergos.shared.btree.*;
+import peergos.shared.gtree.*;
 import peergos.shared.cbor.*;
 import peergos.server.*;
 import peergos.server.util.*;
