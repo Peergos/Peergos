@@ -233,7 +233,7 @@ public class NetworkAccess {
         ContentAddressedStorage localDht = buildLocalDht(relative, isPeergosServer, hasher);
         OnlineState onlineState = new OnlineState(() -> localDht.id()
                 .thenApply(x -> true)
-                .exceptionally(t -> false));
+                .exceptionally(t -> false), true);
         return buildViaPeergosInstance(relative, relative, localDht, 7_000, hasher, true, new JSDeviceTokenStore())
                 .thenApply(net -> net.withStorage(s ->
                         new UnauthedCachingStorage(s, new JSBlockCache(cacheSizeKiB/1024), hasher))
