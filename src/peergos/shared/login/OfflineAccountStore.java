@@ -39,24 +39,19 @@ public class OfflineAccountStore implements Account {
                                                          boolean cacheMfaLoginData,
                                                          boolean forceProxy,
                                                          boolean forceNoCache) {
-        return Futures.asyncExceptionally(() -> {
-                    if (online.isOnline())
-                        return target.getLoginData(username, authorisedReader, auth, mfa, deviceToken, cacheMfaLoginData, forceProxy, forceNoCache)
+        return Futures.asyncExceptionally(() -> online.orElse(
+                        () -> target.getLoginData(username, authorisedReader, auth, mfa, deviceToken, cacheMfaLoginData, forceProxy, forceNoCache)
                                 .thenApply(login -> {
                                     if (login.resp.isA() && (mfa.isEmpty() || cacheMfaLoginData))
                                         local.setLoginData(new LoginData(username, login.resp.a(), authorisedReader, Optional.empty()));
                                     else // disable offline login if MFA is enabled
                                         local.removeLoginData(username);
                                     return login;
-                                });
-                    online.updateAsync();
-                    return local.getEntryData(username, authorisedReader).thenApply(e -> new LoginResponse(Either.a(e)));
-                },
+                                }),
+                        () -> local.getEntryData(username, authorisedReader).thenApply(e -> new LoginResponse(Either.a(e)))),
                 t -> {
                     if (t.getMessage().contains("Incorrect+password"))
                         return Futures.errored(new IllegalStateException("Incorrect password!"));
-                    if (online.isOfflineException(t))
-                        return local.getEntryData(username, authorisedReader).thenApply(e -> new LoginResponse(Either.a(e)));
                     return Futures.errored(t);
                 });
     }
@@ -119,7 +114,11 @@ public class OfflineAccountStore implements Account {
 
     @Override
     public CompletableFuture<Boolean> registerAuthKey(String username, byte[] signedRegistration) {
-        return target.registerAuthKey(username, signedRegistration);
+        // Signing in does without a key, so the answer is no once the server is certainly gone: after the whole
+        // check, not the short wait of other calls. If it is there after all, this device has no answer, and a
+        // call that is still out goes on waiting for the server's.
+        return online.orElse(() -> target.registerAuthKey(username, signedRegistration),
+                () -> online.check().thenCompose(there -> there ? OnlineState.notHere() : Futures.of(false)));
     }
 
     @Override

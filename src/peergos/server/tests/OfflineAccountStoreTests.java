@@ -17,12 +17,14 @@ import peergos.shared.login.mfa.MultiFactorAuthMethod;
 import peergos.shared.login.mfa.MultiFactorAuthRequest;
 import peergos.shared.login.mfa.MultiFactorAuthResponse;
 import peergos.shared.login.mfa.TotpKey;
+import peergos.shared.storage.RateLimitException;
 import peergos.shared.user.Account;
 import peergos.shared.user.LoginData;
 import peergos.shared.user.UserStaticData;
 import peergos.shared.util.Either;
 import peergos.shared.util.Futures;
 
+import java.net.SocketTimeoutException;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -31,6 +33,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 
 /** A device that has logged in before holds the login data locally, and that data plus the password
  *  is a whole login: the second factor only guards the copy on the server. So the cache must never
@@ -51,7 +55,7 @@ public class OfflineAccountStoreTests {
     public void setup() {
         server = new FakeServer(entryData());
         cache = new MemoryLoginCache();
-        store = new OfflineAccountStore(server, cache, new OnlineState(() -> Futures.of(true)));
+        store = new OfflineAccountStore(server, cache, new OnlineState(() -> Futures.of(! server.offline)));
     }
 
     private static UserStaticData entryData() {
@@ -100,6 +104,41 @@ public class OfflineAccountStoreTests {
 
         Assert.assertTrue(login().isA());
         Assert.assertTrue("a failed call is not a reason to forget the login", cache.has(USERNAME));
+    }
+
+    /** A server that takes the call and never answers it, or is down behind a proxy that says so. */
+    @Test
+    public void aServerThatDoesNotAnswerFallsBackToTheCacheOnlyIfItIsGone() {
+        for (Exception failure : List.of(new SocketTimeoutException("Socket timeout on: login/getLogin"), new RateLimitException())) {
+            setup();
+            cacheAPreviousLogin();
+            server.failure = failure;
+            try {
+                login();
+                Assert.fail("one unanswered call is not a reason to skip a server that is there");
+            } catch (CompletionException e) {}
+
+            server.offline = true;
+            Assert.assertTrue(login().isA());
+        }
+    }
+
+    /** Signing in without the server does without a key, but one that is only slow gets its time. */
+    @Test
+    public void anAuthKeyIsWaitedForUntilTheServerIsGone() throws Exception {
+        for (boolean there : new boolean[] {true, false}) {
+            setup();
+            server.holdReplies = true;
+            CompletableFuture<Boolean> up = new CompletableFuture<>();
+            CompletableFuture<Boolean> registered = new OfflineAccountStore(server, cache, new OnlineState(() -> up))
+                    .registerAuthKey(USERNAME, new byte[0]);
+            Thread.sleep(6_000); // longer than a slow call and the short wait for the server's word
+            Assert.assertFalse(registered.isDone());
+            up.complete(there);
+            Assert.assertEquals(! there, registered.isDone());
+            server.answer();
+            Assert.assertEquals(there, registered.get(1, TimeUnit.SECONDS));
+        }
     }
 
     @Test
@@ -162,6 +201,7 @@ public class OfflineAccountStoreTests {
         public boolean mfaEnabled = false;
         public boolean acceptFactors = true;
         public boolean offline = false;
+        public Exception failure = null;
         public boolean holdReplies = false;
         private final List<Runnable> held = new ArrayList<>();
 
@@ -170,6 +210,8 @@ public class OfflineAccountStoreTests {
         }
 
         private <T> CompletableFuture<T> whenReachable(T result) {
+            if (failure != null)
+                return Futures.errored(failure);
             if (offline)
                 return Futures.errored(new RuntimeException("java.net.ConnectException: Connection refused"));
             if (! holdReplies)
@@ -218,6 +260,11 @@ public class OfflineAccountStoreTests {
 
         @Override
         public CompletableFuture<Boolean> setLoginData(LoginData login, byte[] auth, boolean forceLocal) {
+            return whenReachable(true);
+        }
+
+        @Override
+        public CompletableFuture<Boolean> registerAuthKey(String username, byte[] signedRegistration) {
             return whenReachable(true);
         }
 

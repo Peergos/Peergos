@@ -57,8 +57,7 @@ public class OfflinePointerCache implements MutablePointers {
 
     @Override
     public CompletableFuture<Optional<byte[]>> getPointer(PublicKeyHash owner, PublicKeyHash writer) {
-        return Futures.asyncExceptionally(() -> {
-                    if (online.isOnline()) {
+        return online.orElse(() -> {
                         CompletableFuture<Optional<byte[]>> res = new CompletableFuture<>();
                         // race the cache with the server after 1s
                         target.getPointer(owner, writer)
@@ -87,15 +86,8 @@ public class OfflinePointerCache implements MutablePointers {
                             return true;
                         }, 1_000, TimeUnit.MILLISECONDS);
                         return res;
-                    }
-                    online.updateAsync();
-                    return cache.get(owner, writer);
                 },
-                t -> {
-                    if (online.isOfflineException(t))
-                        return cache.get(owner, writer);
-                    return Futures.errored(t);
-                });
+                () -> cache.get(owner, writer).thenCompose(p -> p.isPresent() ? Futures.of(p) : OnlineState.notHere()));
     }
 
     @Override

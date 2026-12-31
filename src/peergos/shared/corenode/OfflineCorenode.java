@@ -73,22 +73,13 @@ public class OfflineCorenode implements CoreNode {
 
     @Override
     public CompletableFuture<List<UserPublicKeyLink>> getChain(String username) {
-        return Futures.asyncExceptionally(
-                () -> {
-                    if (online.isOnline())
-                        return target.getChain(username).thenApply(chain -> {
-                            if (!chain.isEmpty())
-                                pkiCache.setChain(username, chain);
-                            return chain;
-                        });
-                    online.updateAsync();
-                    return pkiCache.getChain(username);
-                },
-                t -> {
-                    if (online.isOfflineException(t))
-                        return pkiCache.getChain(username);
-                    return Futures.errored(t);
-                });
+        return online.orElse(
+                () -> target.getChain(username).thenApply(chain -> {
+                    if (!chain.isEmpty())
+                        pkiCache.setChain(username, chain);
+                    return chain;
+                }),
+                () -> pkiCache.getChain(username));
     }
 
     @Override
@@ -114,7 +105,8 @@ public class OfflineCorenode implements CoreNode {
 
     @Override
     public CompletableFuture<List<String>> getUsernames(String prefix) {
-        return target.getUsernames(prefix)
+        // only suggestions, which signing in shouldn't wait for
+        return online.orElse(() -> target.getUsernames(prefix), () -> Futures.of(Collections.emptyList()))
                 .exceptionally(t -> Collections.emptyList());
     }
 

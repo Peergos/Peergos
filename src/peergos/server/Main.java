@@ -12,6 +12,7 @@ import peergos.server.login.*;
 import peergos.server.messages.*;
 import peergos.server.net.LocalApiAuth;
 import peergos.server.net.MountConfigHandler;
+import peergos.server.net.OnlinePoster;
 import peergos.server.net.ProxyChooser;
 import peergos.server.net.SyncConfigHandler;
 import peergos.server.webdav.MountConfig;
@@ -744,13 +745,18 @@ public class Main extends Builder {
                     CoreNode core = NetworkAccess.buildDirectCorenode(poster);
                     ContentAddressedStorage s3 = NetworkAccess.buildDirectS3Blockstore(localDht, core, poster, true, hasher).join();
                     MutablePointersProxy httpMutable = new HttpMutablePointers(poster, poster);
-                    Account account = new HttpAccount(poster, poster);
+                    // Asked of the server itself, not the remembered answer, so the offline caches
+                    // stay in use until it really answers again.
+                    OnlineState online = new OnlineState(() -> remote.ids().thenApply(x -> true).exceptionally(t -> false));
+                    online.check(); // so that it is known by the time somebody signs in
+                    OnlinePoster onlinePoster = new OnlinePoster(poster, online);
+                    Account account = new HttpAccount(onlinePoster, onlinePoster);
 
-                    SocialNetworkProxy httpSocial = new HttpSocialNetwork(poster, poster);
-                    SpaceUsageProxy httpUsage = new HttpSpaceUsage(poster, poster);
-                    ServerMessager serverMessager = new ServerMessager.HTTP(poster);
-                    BatCave batCave = new HttpBatCave(poster, poster);
-                    HttpInstanceAdmin admin = new LocalVersionInstanceAdmin(poster);
+                    SocialNetworkProxy httpSocial = new HttpSocialNetwork(onlinePoster, onlinePoster);
+                    SpaceUsageProxy httpUsage = new HttpSpaceUsage(onlinePoster, onlinePoster);
+                    ServerMessager serverMessager = new ServerMessager.HTTP(onlinePoster);
+                    BatCave batCave = new HttpBatCave(onlinePoster, onlinePoster);
+                    HttpInstanceAdmin admin = new LocalVersionInstanceAdmin(onlinePoster);
 
                     FileBlockCache lruCache = new FileBlockCache(a.getPeergosDir().resolve(Paths.get("blocks", "cache")),
                             10*1024*1024*1024L);
@@ -762,9 +768,6 @@ public class Main extends Builder {
 
                     Supplier<Connection> dbConnector = Builder.getDBConnector(a, "mutable-pointers-cache");
                     JdbcIpnsAndSocial rawPointers = Builder.buildRawPointers(a, dbConnector);
-                    // Asked of the server itself, not the remembered answer, so the offline caches
-                    // stay in use until it really answers again.
-                    OnlineState online = new OnlineState(() -> remote.ids().thenApply(x -> true).exceptionally(t -> false));
                     OfflinePointerCache pointerCache = new OfflinePointerCache(httpMutable, new JdbcPointerCache(rawPointers, locallyCachedStorage), online);
                     OfflinePinner offlinePinner = new OfflinePinner(blockCache, offlineDir, locallyCachedStorage, pointerCache, crypto.hasher);
                     offlinePinner.start(5 * 60_000L);

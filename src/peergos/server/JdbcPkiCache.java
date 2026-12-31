@@ -2,6 +2,7 @@ package peergos.server;
 
 import peergos.server.sql.*;
 import peergos.server.util.Logging;
+import peergos.shared.*;
 import peergos.shared.cbor.*;
 import peergos.shared.corenode.*;
 import peergos.shared.crypto.hash.*;
@@ -78,7 +79,7 @@ public class JdbcPkiCache implements PkiCache {
             if (rs.next()) {
                 return Futures.of(((CborObject.CborList)CborObject.fromByteArray(rs.getBytes("chain"))).map(UserPublicKeyLink::fromCbor));
             }
-            throw new IllegalStateException("Unknown user " + username);
+            return OnlineState.notHere(); // only the server can say that there is no such user
         } catch (SQLException sqe) {
             LOG.log(Level.WARNING, sqe.getMessage(), sqe);
             throw new RuntimeException(sqe);
