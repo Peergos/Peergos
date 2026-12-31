@@ -1042,6 +1042,15 @@ public class DirTree {
         return walk(Integer.MAX_VALUE).thenApply(this::inOrder);
     }
 
+    /** Like getAll, but fails where a node can't be read, for a caller that takes what isn't listed as gone. */
+    public CompletableFuture<List<NamedRelativeCapability>> getAllOrFail() {
+        return walk(Integer.MAX_VALUE).thenApply(w -> {
+            if (! w.sound)
+                throw new IllegalStateException("Couldn't read a node of this folder, so there may be more in it");
+            return inOrder(w);
+        });
+    }
+
     /** The children that can be found, for a directory being deleted, which a lost block mustn't prevent. */
     public CompletableFuture<List<NamedRelativeCapability>> getReadable() {
         onlyReadable = true;
