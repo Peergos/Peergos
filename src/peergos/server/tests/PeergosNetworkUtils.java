@@ -2667,6 +2667,26 @@ public class PeergosNetworkUtils {
         Assert.assertTrue(dir2.isEmpty());
     }
 
+    /** Something published stays reachable when somebody loses access to it, or to a folder above it */
+    public static void publishedAfterUnsharing(NetworkAccess network, Random random) {
+        String password = "notagoodone";
+        UserContext owner = ensureSignedUp(generateUsername(random), password, network.clear(), crypto);
+        UserContext friend = ensureSignedUp(generateUsername(random), password, network.clear(), crypto);
+        friendBetweenGroups(Arrays.asList(owner), Arrays.asList(friend));
+        Path above = PathUtil.get(owner.username, "above"), site = above.resolve("site");
+        owner.getUserRoot().join().getOrMkdirs(PathUtil.get("above", "site"), owner.network, false, owner.mirrorBatId(), crypto).join();
+        owner.makePublic(owner.getByPath(site).join().get()).join();
+        Set<String> friends = Collections.singleton(friend.username);
+        for (Path shared : Arrays.asList(site, above)) {
+            owner.shareReadAccessWith(shared, friends).join();
+            owner.unShareReadAccessWith(shared, friends).join();
+            Assert.assertTrue("read " + shared, UserContext.getPublicFile(site, network.clear(), crypto).join().isPresent());
+            owner.shareWriteAccessWith(shared, friends).join();
+            owner.unShareWriteAccessWith(shared, friends).join();
+            Assert.assertTrue("write " + shared, UserContext.getPublicFile(site, network.clear(), crypto).join().isPresent());
+        }
+    }
+
     public static void groupReadIndividualWrite(NetworkAccess network, Random random) {
         CryptreeNode.setMaxChildLinkPerBlob(10);
 

@@ -4668,7 +4668,8 @@ public class UserContext {
                     .thenCompose(parent -> rotateAllKeys(toUnshare, parent.get(), false, toUnshare.version, c)
                             .thenCompose(markedDirty -> {
                                 return sharedWithCache.removeSharedWith(SharedWithCache.Access.READ, path, readersToRemove, markedDirty, c, network)
-                                        .thenCompose(s2 -> reSendAllSharesAndLinksRecursive(path, s2, c));
+                                        .thenCompose(s2 -> reSendAllSharesAndLinksRecursive(path, s2, c))
+                                        .thenCompose(s3 -> updatePublishedCaps(path, s3, c));
                             }));
         });
     }
@@ -4718,7 +4719,8 @@ public class UserContext {
                                 .thenCompose(s2 ->
                                         sharedWithCache.removeSharedWith(SharedWithCache.Access.WRITE,
                                                 path, writersToRemove, s2, c, network))
-                                        .thenCompose(s3 -> reSendAllSharesAndLinksRecursive(path, s3, c)))
+                                        .thenCompose(s3 -> reSendAllSharesAndLinksRecursive(path, s3, c))
+                                        .thenCompose(s4 -> updatePublishedCaps(path, s4, c)))
                                 .thenCompose(res -> carryOverWriterQuotas(quotas, rotatedSigners)
                                         .thenApply(x -> res)));
                     });

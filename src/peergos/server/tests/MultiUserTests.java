@@ -286,6 +286,11 @@ public class MultiUserTests {
     }
 
     @Test
+    public void publishedAfterUnsharing() {
+        PeergosNetworkUtils.publishedAfterUnsharing(network, random);
+    }
+
+    @Test
     public void groupReadIndividualWrite() {
         PeergosNetworkUtils.groupReadIndividualWrite(network, random);
     }
