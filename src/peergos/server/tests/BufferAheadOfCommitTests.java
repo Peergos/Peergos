@@ -78,15 +78,18 @@ public class BufferAheadOfCommitTests {
     }
 
     private static BufferedNetworkAccess network(ContentAddressedStorage storage, boolean toLocalApp) {
-        return network(storage, service.mutable, toLocalApp);
+        return network(storage, service.mutable, BUFFER, toLocalApp);
     }
 
-    private static BufferedNetworkAccess network(ContentAddressedStorage storage, MutablePointers unbufferedMutable, boolean toLocalApp) {
+    private static BufferedNetworkAccess network(ContentAddressedStorage storage,
+                                                 MutablePointers unbufferedMutable,
+                                                 int bufferSize,
+                                                 boolean toLocalApp) {
         BufferedStorage blockBuffer = new BufferedStorage(storage, crypto.hasher);
         BufferedPointers mutableBuffer = new BufferedPointers(unbufferedMutable);
         WriteSynchronizer synchronizer = new WriteSynchronizer(mutableBuffer, blockBuffer, crypto.hasher);
         MutableTree tree = new MutableTreeImpl(mutableBuffer, blockBuffer, crypto.hasher, synchronizer);
-        return new BufferedNetworkAccess(blockBuffer, mutableBuffer, BUFFER, toLocalApp, service.coreNode, service.account,
+        return new BufferedNetworkAccess(blockBuffer, mutableBuffer, bufferSize, toLocalApp, service.coreNode, service.account,
                 service.social, unbufferedMutable, service.bats, Optional.empty(), tree, synchronizer, service.controller,
                 service.usage, service.serverMessages, crypto.hasher, Arrays.asList("peergos"), false);
     }
@@ -108,7 +111,7 @@ public class BufferAheadOfCommitTests {
     }
 
     /** An upload whose first commit is held, once it has stopped making progress */
-    private HeldUpload heldUpload(boolean toLocalApp) throws Exception {
+    private HeldUpload heldUpload(boolean toLocalApp, boolean cancelOnceHeld) throws Exception {
         HeldCommits storage = new HeldCommits(service.storage);
         BufferedNetworkAccess network = network(storage, toLocalApp);
         UserContext context = PeergosNetworkUtils.ensureSignedUp(PeergosNetworkUtils.generateUsername(random), "notagoodone", network, crypto);
@@ -119,7 +122,8 @@ public class BufferAheadOfCommitTests {
         int commitsBefore = storage.commits.get();
         storage.written.set(0);
         CompletableFuture<FileWrapper> upload = context.getUserRoot().join()
-                .uploadOrReplaceFile("file", AsyncReader.build(data), data.length, network, crypto, () -> false, x -> {});
+                .uploadOrReplaceFile("file", AsyncReader.build(data), data.length, network, crypto,
+                        () -> cancelOnceHeld && storage.commits.get() > commitsBefore, x -> {});
         long written = -1;
         for (int stable = 0; stable < 20; stable++) {
             Thread.sleep(100);
@@ -140,29 +144,102 @@ public class BufferAheadOfCommitTests {
         PeergosNetworkUtils.checkFileContents(held.data, file, held.context);
     }
 
+    private static void uploadSmallFile(UserContext context) {
+        context.getUserRoot().join()
+                .uploadOrReplaceFile("small", AsyncReader.build(new byte[1000]), 1000, context.network, crypto, () -> false, x -> {})
+                .join();
+    }
+
     @Test
     public void elsewhereTheUploadWaitsForTheCommit() throws Exception {
-        HeldUpload held = heldUpload(false);
+        HeldUpload held = heldUpload(false, false);
         Assert.assertTrue("wrote " + held.storage.written.get(), held.storage.written.get() < held.data.length);
         finish(held);
     }
 
     @Test
     public void toTheLocalAppTheUploadCarriesOnBehindAHeldCommit() throws Exception {
-        HeldUpload held = heldUpload(true);
+        HeldUpload held = heldUpload(true, false);
         Assert.assertTrue(held.storage.written.get() >= held.data.length);
         finish(held);
     }
 
     @Test
     public void aFailedCommitFailsTheOnesQueuedBehindIt() throws Exception {
-        HeldUpload held = heldUpload(true);
+        HeldUpload held = heldUpload(true, false);
         held.storage.gate.completeExceptionally(new IllegalStateException("Refused"));
         try {
             held.upload.join();
             Assert.fail("The upload should fail with its commit");
         } catch (CompletionException expected) {}
         Assert.assertEquals("none queued behind it was sent", held.commitsBefore + 1, held.storage.commits.get());
+
+        // nothing is left failing the next write
+        held.storage.gate = Futures.of(true);
+        uploadSmallFile(held.context);
+    }
+
+    @Test
+    public void aCommitThatFailsOnceItsUploadIsCancelledFailsNothingElse() throws Exception {
+        HeldUpload held = heldUpload(true, true);
+        held.storage.gate.completeExceptionally(new IllegalStateException("Refused"));
+        try {
+            held.upload.join();
+            Assert.fail("The upload was cancelled");
+        } catch (CompletionException expected) {}
+
+        held.storage.gate = Futures.of(true);
+        uploadSmallFile(held.context);
+    }
+
+    @Test
+    public void aFailedCommitFailsOnlyItsOwnUpdate() throws Exception {
+        for (boolean toLocalApp : new boolean[]{false, true}) {
+            HeldCommits storage = new HeldCommits(service.storage);
+            // a full buffer commits every write in the background
+            BufferedNetworkAccess network = network(storage, service.mutable, 1, toLocalApp);
+            UserContext context = PeergosNetworkUtils.ensureSignedUp(PeergosNetworkUtils.generateUsername(random), "notagoodone", network, crypto);
+            SigningPrivateKeyAndPublicHash identity = context.signer;
+            SigningPrivateKeyAndPublicHash home = context.getUserRoot().join().signingPair();
+            PublicKeyHash owner = identity.publicKeyHash;
+
+            CompletableFuture<Boolean> refusal = new CompletableFuture<>();
+            storage.gate = refusal;
+            int commitsBefore = storage.commits.get();
+            CompletableFuture<Boolean> otherUpdatesDone = new CompletableFuture<>();
+            CompletableFuture<Snapshot> refused = network.synchronizer.applyComplexUpdate(owner, home, (s, c) ->
+                    changeRoot(owner, home, s, c).thenCompose(v -> otherUpdatesDone.thenApply(x -> v)));
+            while (storage.commits.get() == commitsBefore)
+                Thread.sleep(10);
+            storage.gate = Futures.of(true);
+            refusal.completeExceptionally(new IllegalStateException("Refused"));
+
+            // one that fails by itself, throwing away what it wrote, and one that commits
+            assertFailsWith("Its own failure", network.synchronizer.applyComplexUpdate(owner, identity, (s, c) ->
+                    Futures.errored(new IllegalStateException("Its own failure"))));
+            network.synchronizer.applyComplexUpdate(owner, identity, (s, c) -> changeRoot(owner, identity, s, c)).join();
+
+            otherUpdatesDone.complete(true);
+            assertFailsWith("Refused", refused);
+        }
+    }
+
+    private static CompletableFuture<Snapshot> changeRoot(PublicKeyHash owner,
+                                                          SigningPrivateKeyAndPublicHash writer,
+                                                          Snapshot s,
+                                                          Committer c) {
+        WriterData changed = s.get(writer).props.get().withBoxer(Optional.of(writer.publicKeyHash));
+        return c.commit(owner, writer, changed, s.get(writer), new TransactionId("1"));
+    }
+
+    private static void assertFailsWith(String message, CompletableFuture<?> update) {
+        try {
+            update.join();
+        } catch (CompletionException e) {
+            Assert.assertEquals(message, peergos.shared.util.Exceptions.getRootCause(e).getMessage());
+            return;
+        }
+        Assert.fail("Reported as done");
     }
 
     /** A server without the bulk commit endpoint, one of whose block writes fails once armed */
@@ -215,7 +292,7 @@ public class BufferAheadOfCommitTests {
         LegacyServer server = new LegacyServer(service.storage);
         LocalAppStorage localApp = new LocalAppStorage(server, crypto.hasher);
         BufferedNetworkAccess network = network(new Page(new RetryStorage(localApp, 3)),
-                new RetryMutablePointers(localApp.afterWrites(service.mutable)), true);
+                new RetryMutablePointers(localApp.afterWrites(service.mutable)), BUFFER, true);
         UserContext context = PeergosNetworkUtils.ensureSignedUp(PeergosNetworkUtils.generateUsername(random), "notagoodone", network, crypto);
         byte[] data = new byte[30 * 1024 * 1024];
         random.nextBytes(data);
@@ -229,14 +306,13 @@ public class BufferAheadOfCommitTests {
         } catch (CompletionException expected) {}
         Assert.assertTrue(server.failAfter.get() < 0);
 
-        // nothing is left failing the owner's later writes
+        // nothing is left failing the owner's later writes, in this session or another
         server.failAfter.set(Integer.MAX_VALUE);
+        uploadSmallFile(context);
         BufferedNetworkAccess again = network(new Page(new RetryStorage(localApp, 3)),
-                new RetryMutablePointers(localApp.afterWrites(service.mutable)), true);
+                new RetryMutablePointers(localApp.afterWrites(service.mutable)), BUFFER, true);
         UserContext fresh = PeergosNetworkUtils.ensureSignedUp(context.username, "notagoodone", again, crypto);
-        fresh.getUserRoot().join()
-                .uploadOrReplaceFile("small", AsyncReader.build(new byte[1000]), 1000, fresh.network, crypto, () -> false, x -> {})
-                .join();
+        uploadSmallFile(fresh);
         Optional<FileWrapper> file = fresh.getByPath(PathUtil.get(fresh.username, "file")).join();
         if (file.isPresent())
             PeergosNetworkUtils.checkFileContents(data, file.get(), fresh);

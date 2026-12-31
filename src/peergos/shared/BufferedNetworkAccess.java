@@ -45,9 +45,9 @@ public class BufferedNetworkAccess extends NetworkAccess {
     private final boolean toLocalApp;
     private final long maxHeldBytes;
     /** Commits are sent one at a time, in order. A full buffer commits in the background while the next one fills, and
-     *  if that fails, the next commit fails with its error, as the writes after it built on it. */
+     *  if that fails, the next commit for one of its writers fails with its error, as the writes after it built on it. */
     private CompletableFuture<Boolean> lastCommit = Futures.of(true);
-    private Throwable backgroundFailure = null;
+    private final Map<PublicKeyHash, Throwable> backgroundFailures = new HashMap<>();
     private boolean safeToCommit = true;
 
     public BufferedNetworkAccess(BufferedStorage blockBuffer,
@@ -233,13 +233,13 @@ public class BufferedNetworkAccess extends NetworkAccess {
 
     /** Takes what is buffered for a commit, to be sent after the ones before it. Completes once we hold little enough. */
     private synchronized CompletableFuture<Boolean> queueCommit(PublicKeyHash owner, Set<PublicKeyHash> writers) {
-        Throwable earlier = takeBackgroundFailure();
+        Throwable earlier = takeBackgroundFailure(writers);
         if (earlier != null)
             return Futures.errored(earlier);
         // the watcher hears from the commit that ends the operation, which links what this one wrote
         CompletableFuture<Boolean> commit = commitNow(owner, () -> true, writers, true, lastCommit);
         lastCommit = commit.exceptionally(t -> {
-            recordBackgroundFailure(t);
+            recordBackgroundFailure(writers, t);
             return true;
         });
         return blockBuffer.roomFor(maxHeldBytes);
@@ -251,7 +251,7 @@ public class BufferedNetworkAccess extends NetworkAccess {
                                                                        Set<PublicKeyHash> writers) {
         CompletableFuture<Boolean> started = new CompletableFuture<>();
         lastCommit = lastCommit.thenCompose(x -> {
-            Throwable earlier = takeBackgroundFailure();
+            Throwable earlier = takeBackgroundFailure(writers);
             if (earlier != null) {
                 started.completeExceptionally(earlier);
                 return Futures.of(true);
@@ -260,25 +260,29 @@ public class BufferedNetworkAccess extends NetworkAccess {
             CompletableFuture<Boolean> commit = commitNow(owner, () -> true, writers, true);
             started.complete(true);
             return commit.exceptionally(t -> {
-                recordBackgroundFailure(t);
+                recordBackgroundFailure(writers, t);
                 return true;
             });
         });
         return started;
     }
 
-    private synchronized Throwable backgroundFailure() {
-        return backgroundFailure;
+    private synchronized Throwable backgroundFailure(Set<PublicKeyHash> writers) {
+        return writers.stream()
+                .map(backgroundFailures::get)
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElse(null);
     }
 
-    private synchronized Throwable takeBackgroundFailure() {
-        Throwable res = backgroundFailure;
-        backgroundFailure = null;
+    private synchronized Throwable takeBackgroundFailure(Set<PublicKeyHash> writers) {
+        Throwable res = backgroundFailure(writers);
+        writers.forEach(backgroundFailures::remove);
         return res;
     }
 
-    private synchronized void recordBackgroundFailure(Throwable t) {
-        backgroundFailure = t;
+    private synchronized void recordBackgroundFailure(Set<PublicKeyHash> writers, Throwable t) {
+        writers.forEach(w -> backgroundFailures.put(w, t));
     }
 
     /** A commit too big for one call is split, and the server only takes a new writer's blocks in the same call as
@@ -299,11 +303,15 @@ public class BufferedNetworkAccess extends NetworkAccess {
     }
 
     /** Throw away what is buffered for these writers, leaving other writers' buffered updates in place. Completes once
-     *  commits in flight have landed, so the writer state recovered after it includes what they wrote. */
+     *  commits in flight have landed, so the writer state recovered after it includes what they wrote. If one for these
+     *  writers failed, that is forgotten: it belongs to the update being thrown away, and mustn't fail the next one. */
     private synchronized CompletableFuture<Boolean> discard(Set<PublicKeyHash> writers) {
         pointerBuffer.remove(writers);
         blockBuffer.gc(pointerBuffer.getRoots(), writers);
-        return lastCommit.thenApply(x -> true);
+        return lastCommit.thenApply(x -> {
+            takeBackgroundFailure(writers);
+            return true;
+        });
     }
 
     /**
@@ -357,7 +365,7 @@ public class BufferedNetworkAccess extends NetworkAccess {
     @Override
     public synchronized CompletableFuture<Boolean> commit(PublicKeyHash owner, Supplier<Boolean> commitWatcher, Set<PublicKeyHash> toCommit) {
         CompletableFuture<Boolean> res = lastCommit.thenCompose(x -> {
-            Throwable earlier = takeBackgroundFailure();
+            Throwable earlier = takeBackgroundFailure(toCommit);
             return earlier != null ?
                     Futures.errored(earlier) :
                     commitNow(owner, commitWatcher, toCommit, false);
@@ -411,7 +419,7 @@ public class BufferedNetworkAccess extends NetworkAccess {
                 .collect(Collectors.toList());
         CompletableFuture<Boolean> res = new CompletableFuture<>();
         sendAfter.thenCompose(x -> {
-                    Throwable earlier = backgroundFailure();
+                    Throwable earlier = backgroundFailure(toCommit);
                     if (earlier != null) // this builds on what failed
                         return Futures.<Boolean>errored(earlier);
                     return Futures.reduceAll(sends, true, (done, send) -> send.send().thenApply(b -> done && b), (a, b) -> a && b);
