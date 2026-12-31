@@ -47,6 +47,8 @@ public class LocalAppStorage extends DelegatingStorage {
     private final long slowWriteMillis;
     /** One slow write among many quick ones is usually a single slow request, not a slow link */
     private boolean lastWriteSlow = false;
+    /** The app's pointers, whose cache has to hear of the updates a commit carries, as they don't go through it */
+    private volatile Optional<MutablePointers> appPointers = Optional.empty();
 
     public LocalAppStorage(ContentAddressedStorage target, Hasher hasher) {
         this(target, hasher, SLOW_WRITE_MILLIS);
@@ -279,7 +281,13 @@ public class LocalAppStorage extends DelegatingStorage {
     @Override
     public CompletableFuture<List<Cid>> bulkCommit(PublicKeyHash owner, BulkCommit commit) {
         return (commit.tid.isPresent() ? allWritten(owner, commit.tid.get().id) : Futures.of(true))
-                .thenCompose(x -> target.bulkCommit(owner, commit));
+                .thenCompose(x -> target.bulkCommit(owner, commit))
+                .thenApply(written -> {
+                    appPointers.ifPresent(p -> p.recordApplied(owner, commit.writers.stream()
+                            .flatMap(w -> w.pointer.stream())
+                            .collect(Collectors.toList())));
+                    return written;
+                });
     }
 
     @Override
@@ -290,6 +298,7 @@ public class LocalAppStorage extends DelegatingStorage {
 
     /** These pointers, with an update waiting until the owner's acknowledged blocks are written */
     public MutablePointers afterWrites(MutablePointers pointers) {
+        appPointers = Optional.of(pointers);
         return new MutablePointers() {
             @Override
             public CompletableFuture<Boolean> setPointer(PublicKeyHash owner, PublicKeyHash writer, byte[] signed) {

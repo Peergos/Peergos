@@ -175,6 +175,11 @@ public class LocalAppStorageTests {
             }
 
             @Override
+            public void recordApplied(PublicKeyHash owner, List<SignedPointerUpdate> updates) {
+                updates.forEach(u -> remote.calls.add("applied"));
+            }
+
+            @Override
             public CompletableFuture<Optional<byte[]>> getPointer(PublicKeyHash owner, PublicKeyHash writer) {
                 return Futures.of(Optional.empty());
             }
@@ -184,6 +189,17 @@ public class LocalAppStorageTests {
                 return this;
             }
         });
+    }
+
+    @Test
+    public void theAppsPointersHearOfTheUpdatesInACommit() {
+        Remote remote = new Remote();
+        LocalAppStorage storage = new LocalAppStorage(remote, crypto.hasher);
+        pointers(storage, remote);
+        SignedPointerUpdate update = new SignedPointerUpdate(OWNER, new byte[64]);
+        storage.bulkCommit(OWNER, new BulkCommit(Optional.empty(), List.of(
+                new WriterCommit(OWNER, List.of(), List.of(), List.of(), Optional.of(update), Optional.empty())))).join();
+        Assert.assertEquals(List.of("commit", "applied"), remote.calls);
     }
 
     private static Throwable failure(CompletableFuture<?> f) {
