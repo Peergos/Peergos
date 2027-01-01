@@ -10,6 +10,7 @@ import peergos.server.mount.CloudFilesBackend;
 import peergos.server.mount.MountBackend;
 import peergos.server.mount.WebdavBackend;
 import peergos.server.webdav.MountConfig;
+import peergos.server.util.Disk;
 import peergos.server.util.HttpUtil;
 import peergos.server.util.Logging;
 import peergos.server.util.secrets.JsonFileSecretStore;
@@ -219,7 +220,7 @@ public class MountConfigHandler implements HttpHandler {
             // that cannot log in, and readConfig holds a different lock from this method
             Path partial = Files.createTempFile(peergosDir, MountConfig.FILENAME, ".tmp", ownerOnly(peergosDir));
             try {
-                Files.write(partial, JSONParser.toString(toWrite.toJson()).getBytes(StandardCharsets.UTF_8));
+                Disk.writeAndForce(partial, JSONParser.toString(toWrite.toJson()).getBytes(StandardCharsets.UTF_8));
                 Files.move(partial, peergosDir.resolve(MountConfig.FILENAME),
                         StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } finally {

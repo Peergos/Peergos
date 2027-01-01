@@ -12,6 +12,7 @@ import peergos.server.sync.SyncRunner;
 import peergos.server.sync.SyncStatus;
 import peergos.server.sync.SyncSummary;
 import peergos.server.util.Args;
+import peergos.server.util.Disk;
 import peergos.server.util.HttpUtil;
 import peergos.server.util.Logging;
 import peergos.server.util.Threads;
@@ -89,12 +90,13 @@ public class SyncConfigHandler implements HttpHandler {
 
     /** Every pair's secret link is a capability, so this goes through a temp file, which createTempFile
      *  creates readable only by its owner, rather than writing the target under the umask. Swapping it
-     *  in is atomic, so a crash part way through can't truncate the config that is already there.
+     *  in is atomic, so a crash part way through can't truncate the config that is already there. Nor can a
+     *  power cut leave it empty, which would stop Peergos from starting.
      */
     public static void writeConfig(Path peergosDir, byte[] bytes) throws IOException {
         Path tmp = Files.createTempFile(peergosDir, SYNC_CONFIG_FILENAME, ".tmp");
         try {
-            Files.write(tmp, bytes);
+            Disk.writeAndForce(tmp, bytes);
             Files.move(tmp, peergosDir.resolve(SYNC_CONFIG_FILENAME),
                     StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } finally {

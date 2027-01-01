@@ -37,6 +37,9 @@ jobs:
     - name: Run tests
       timeout-minutes: 120
       shell: bash
+      env:
+        # where Java puts temp files on Windows: a disk that flushes up to 8 times faster than the default one
+        TMP: ${{ runner.temp }}
       run: |
         mkdir -p test.reports
         (

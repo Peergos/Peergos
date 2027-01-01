@@ -6,6 +6,7 @@ import peergos.server.corenode.IpfsCoreNode;
 import peergos.server.corenode.JdbcIpnsAndSocial;
 import peergos.server.space.UsageStore;
 import peergos.server.storage.auth.*;
+import peergos.server.util.Disk;
 import peergos.server.util.Logging;
 import peergos.server.util.Threads;
 import peergos.shared.MaybeMultihash;
@@ -488,9 +489,11 @@ public class FileContentAddressedStorage implements DeletableContentAddressedSto
                 }
             }
             Path tmp = parent.resolve(target.getFileName() + "-" + rnd.nextInt(Integer.MAX_VALUE) + ".tmp");
-            Files.write(tmp, data, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            // the pointers to a block are kept through a power cut, so the block has to be too
+            Disk.writeAndForce(tmp, data);
             try {
                 Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                Disk.forceNames(parent);
             } catch (AccessDeniedException e) {
                 // Windows doesn't replace a file that is open: another call is reading or storing this same block
                 boolean stored = Arrays.equals(data, Files.readAllBytes(target));
