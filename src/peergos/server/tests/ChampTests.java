@@ -345,6 +345,22 @@ public class ChampTests {
         }
     }
 
+    /** A champ node the storage doesn't have isn't an empty one, which a merge would take as everything below it deleted. */
+    @Test
+    public void diffFailsOnAMissingNode() throws Exception {
+        RAMStorage storage = new RAMStorage(crypto.hasher);
+        PublicKeyHash owner = createUser(storage, crypto).publicKeyHash;
+        byte[] hash = new byte[32];
+        new Random(29).nextBytes(hash);
+        Cid missing = new Cid(1, Cid.Codec.DagCbor, Multihash.Type.sha2_256, hash);
+        try {
+            ChampUtil.<CborObject.CborMerkleLink>applyToDiff(owner, MaybeMultihash.empty(), MaybeMultihash.of(missing), 0, hasher,
+                    Collections.emptyList(), Collections.emptyList(), t -> {}, ChampWrapper.BIT_WIDTH, storage,
+                    c -> (CborObject.CborMerkleLink) c).join();
+            Assert.fail("Took a missing champ node for an empty one");
+        } catch (CompletionException expected) {}
+    }
+
     @Test
     public void merge() throws Exception {
         RAMStorage storage = new RAMStorage(crypto.hasher);

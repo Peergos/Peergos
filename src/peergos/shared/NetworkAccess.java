@@ -432,14 +432,9 @@ public class NetworkAccess {
                             return Futures.errored(t);
                         return WriterData.getWriterData(owner, (Cid) e.hash.get(), Optional.empty(), dhtClient)
                                 .thenCompose(original -> WriterData.getWriterData(owner, (Cid) actualExisting.get(), Optional.empty(), dhtClient)
-                                                .thenCompose(remote -> ChampUtil.merge(owner, w,
-                                                                MaybeMultihash.of(original.props.get().tree.get()),
-                                                                MaybeMultihash.of(updated.get().tree.get()),
-                                                                MaybeMultihash.of(remote.props.get().tree.get()),
-                                                                Optional.empty(), tid, ChampWrapper.BIT_WIDTH,
-                                                                ChampWrapper.MAX_HASH_COLLISIONS_PER_LEVEL, x -> Futures.of(x.data),
-                                                                c -> (CborObject.CborMerkleLink)c, dhtClient, hasher)
-                                                        .thenApply(p -> remote.props.get().withChamp(p.right))))
+                                                .thenCompose(remote -> mergeWriterData(owner, w, original,
+                                                        new CommittedWriterData(MaybeMultihash.empty(), updated.get(), e.sequence),
+                                                        remote, tid, dhtClient)))
                                 .thenCompose(newWD -> {
                                     // 1. write the new writer data for the merged champs
                                     // 2. commit the new pointer
@@ -452,6 +447,28 @@ public class NetworkAccess {
                     }
                     return Futures.errored(t);
                 });
+    }
+
+    /** Our changes since original, made on remote. If both changed the same chunks, they must all be directory tree
+     *  nodes, and no child name changed on both sides. */
+    protected CompletableFuture<WriterData> mergeWriterData(PublicKeyHash owner,
+                                                            SigningPrivateKeyAndPublicHash w,
+                                                            CommittedWriterData original,
+                                                            CommittedWriterData updated,
+                                                            CommittedWriterData remote,
+                                                            TransactionId tid,
+                                                            ContentAddressedStorage storage) {
+        return Futures.asyncExceptionally(() -> ChampUtil.merge(owner, w,
+                                MaybeMultihash.of(original.props.get().tree.get()),
+                                MaybeMultihash.of(updated.props.get().tree.get()),
+                                MaybeMultihash.of(remote.props.get().tree.get()),
+                                Optional.empty(), tid, ChampWrapper.BIT_WIDTH,
+                                ChampWrapper.MAX_HASH_COLLISIONS_PER_LEVEL, x -> Futures.of(x.data),
+                                c -> (CborObject.CborMerkleLink) c, storage, hasher)
+                        .thenApply(p -> remote.props.get().withChamp(p.right)),
+                t -> Exceptions.getRootCause(t) instanceof ChampUtil.ConcurrentModification ?
+                        DirTreeMerge.merge(owner, w, original, updated, remote, tid, this) :
+                        Futures.errored(t));
     }
 
     public CompletableFuture<Boolean> commit(PublicKeyHash owner) {
@@ -491,6 +508,28 @@ public class NetworkAccess {
                 .thenApply(res -> new Pair<>(
                         res.stream().flatMap(p -> p.left.stream()).collect(Collectors.toList()),
                         res.stream().flatMap(p -> p.right.stream()).collect(Collectors.toList())));
+    }
+
+    /** Those of these chunks, which weren't found, that are stored after all. A chunk also isn't found when the server
+     *  doesn't have its block. This fails then, for a caller that would drop what the chunk holds if it were gone. A
+     *  malformed one is left out. */
+    public CompletableFuture<List<RetrievedCapability>> readAgain(List<AbsoluteCapability> notFound, Snapshot version) {
+        return Futures.combineAllInOrder(notFound.stream()
+                .map(cap -> version.withWriter(cap.owner, cap.writer, this).thenCompose(v -> ! hasTree(v, cap.writer) ?
+                        Futures.of(Optional.<RetrievedCapability>empty()) :
+                        tree.get(v.get(cap.writer).props.get(), cap.owner, cap.writer, cap.getMapKey())
+                                .thenCompose(hash -> ! hash.isPresent() ?
+                                        Futures.of(Optional.<RetrievedCapability>empty()) :
+                                        calculateBat(cap, hasher)
+                                                .thenCompose(bat -> dhtClient.get(cap.owner, (Cid) hash.get(), bat))
+                                                .thenApply(block -> {
+                                                    if (block.isEmpty())
+                                                        throw new IllegalStateException("Couldn't read a file or folder, as the server doesn't have block " + hash);
+                                                    return parseNode(block.get(), cap, hash.get())
+                                                            .map(node -> new RetrievedCapability(cap, node));
+                                                }))))
+                .collect(Collectors.toList()))
+                .thenApply(found -> found.stream().flatMap(Optional::stream).collect(Collectors.toList()));
     }
 
     /** Those of the given caps, which have the same writer, that are in its tree, without following it to a successor */
@@ -959,7 +998,10 @@ public class NetworkAccess {
                     + " with " + metadata.toCbor().links().size() + " fragments");
             byte[] metaBlob = metadata.serialize();
             CommittedWriterData version = current.get(writer);
-            return dhtClient.put(owner, writer, metaBlob, hasher, tid)
+            return (metadata.committedHash().isPresent() ?
+                    Futures.of(true) :
+                    prefetchChampPaths(owner, writer.publicKeyHash, version, Collections.singletonList(mapKey)))
+                    .thenCompose(x -> dhtClient.put(owner, writer, metaBlob, hasher, tid))
                     .thenCompose(blobHash -> tree.put(version.props.get(), owner, writer, mapKey,
                             metadata.committedHash(), blobHash, tid)
                             .thenCompose(wd -> committer.commit(owner, writer, wd, version, tid)
@@ -988,6 +1030,106 @@ public class NetworkAccess {
                 .thenCompose(existing -> uploadChunk(current, committer,
                         existing.isPresent() ? metadata.withHash(existing.get()) : metadata,
                         owner, mapKey, writer, tid));
+    }
+
+    /** Write these chunks and remove those map keys in one commit, so a reader sees all of the change or none of it.
+     *  A chunk without a committed hash goes over whatever is at its map key.
+     */
+    public CompletableFuture<Snapshot> uploadChunks(Snapshot current,
+                                                    Committer committer,
+                                                    PublicKeyHash owner,
+                                                    SigningPrivateKeyAndPublicHash writer,
+                                                    List<Pair<byte[], CryptreeNode>> chunks,
+                                                    List<byte[]> toRemove,
+                                                    TransactionId tid) {
+        if (! current.versions.containsKey(writer.publicKeyHash))
+            throw new IllegalStateException("Trying to commit to incorrect writer!");
+        CommittedWriterData version = current.get(writer);
+        CompletableFuture<WriterData> res = prefetchChampPaths(owner, writer.publicKeyHash, version, chunks.stream()
+                .filter(c -> ! c.right.committedHash().isPresent())
+                .map(c -> c.left)
+                .collect(Collectors.toList()))
+                .thenApply(x -> version.props.get());
+        for (Pair<byte[], CryptreeNode> chunk : chunks)
+            res = res.thenCompose(wd -> dhtClient.put(owner, writer, chunk.right.serialize(), hasher, tid)
+                    .thenCompose(blobHash -> (chunk.right.committedHash().isPresent() ?
+                            Futures.of(chunk.right.committedHash()) :
+                            getIfTreePresent(wd, owner, writer.publicKeyHash, chunk.left))
+                            .thenCompose(existing -> tree.put(wd, owner, writer, chunk.left, existing, blobHash, tid))));
+        for (byte[] mapKey : toRemove)
+            res = res.thenCompose(wd -> getIfTreePresent(wd, owner, writer.publicKeyHash, mapKey)
+                    .thenCompose(existing -> existing.isPresent() ?
+                            tree.remove(wd, owner, writer, mapKey, existing, tid) :
+                            Futures.of(wd)));
+        return res.thenCompose(wd -> committer.commit(owner, writer, wd, version, tid))
+                .thenApply(committed -> current.withVersion(writer.publicKeyHash, committed.get(writer)));
+    }
+
+    /** Fetch in one call the champ nodes on the paths to those keys whose nodes aren't held locally, rather than a
+     *  level at a time while writing to them. */
+    private CompletableFuture<Boolean> prefetchChampPaths(PublicKeyHash owner,
+                                                          PublicKeyHash writer,
+                                                          CommittedWriterData version,
+                                                          List<byte[]> mapKeys) {
+        if (mapKeys.isEmpty() || version.props.isEmpty() || version.props.get().tree.isEmpty())
+            return Futures.of(true);
+        Cid root = (Cid) version.props.get().tree.get();
+        BlockCache local = new BlockCache() {
+            @Override
+            public CompletableFuture<Boolean> put(Cid hash, byte[] data) {
+                return Futures.of(true);
+            }
+
+            @Override
+            public CompletableFuture<Optional<byte[]>> get(Cid hash) {
+                return Futures.of(dhtClient.getLocal(hash));
+            }
+
+            @Override
+            public boolean hasBlock(Cid hash) {
+                return dhtClient.getLocal(hash).isPresent();
+            }
+
+            @Override
+            public CompletableFuture<Boolean> clear() {
+                throw new IllegalStateException("Unimplemented!");
+            }
+
+            @Override
+            public long getMaxSize() {
+                return 0;
+            }
+
+            @Override
+            public void setMaxSize(long maxSizeBytes) {}
+        };
+        ContentAddressedStorage localOnly = new LocalOnlyStorage(local,
+                () -> Futures.errored(new IllegalStateException("Block not held locally")), hasher);
+        return Futures.combineAllInOrder(mapKeys.stream()
+                        .map(key -> Futures.asyncExceptionally(
+                                () -> ChampWrapper.create(owner, root, Optional.empty(), x -> Futures.of(x.data), localOnly, hasher,
+                                                c -> (CborObject.CborMerkleLink) c)
+                                        .thenCompose(t -> t.get(key))
+                                        .thenApply(x -> Optional.<byte[]>empty()),
+                                t -> Futures.of(Optional.of(key))))
+                        .collect(Collectors.toList()))
+                .thenCompose(missing -> {
+                    List<ChunkMirrorCap> caps = missing.stream()
+                            .filter(Optional::isPresent)
+                            .map(key -> new ChunkMirrorCap(key.get(), Optional.empty()))
+                            .collect(Collectors.toList());
+                    if (caps.isEmpty())
+                        return Futures.of(true);
+                    List<List<ChunkMirrorCap>> groups = new ArrayList<>();
+                    for (int i = 0; i < caps.size(); i += ContentAddressedStorage.MAX_CHAMP_GETS)
+                        groups.add(caps.subList(i, Math.min(i + ContentAddressedStorage.MAX_CHAMP_GETS, caps.size())));
+                    return getLastCommittedRoot(writer, version)
+                            .thenCompose(committed -> Futures.combineAllInOrder(groups.stream()
+                                    .map(g -> dhtClient.getChampLookup(owner, root, g, committed))
+                                    .collect(Collectors.toList())))
+                            .thenApply(x -> true);
+                })
+                .exceptionally(t -> true);
     }
 
     private CompletableFuture<MaybeMultihash> getIfTreePresent(WriterData wd, PublicKeyHash owner, PublicKeyHash writer, byte[] mapKey) {

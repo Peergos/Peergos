@@ -18,6 +18,7 @@ import peergos.shared.util.*;
 
 import java.nio.file.*;
 import java.util.*;
+import java.util.stream.*;
 
 import static peergos.server.tests.PeergosNetworkUtils.*;
 
@@ -33,6 +34,10 @@ public class RequestCountTests {
     public RequestCountTests() {
         RequestCountingStorage requestCounter = new RequestCountingStorage(service.storage);
         this.storageCounter = requestCounter;
+        this.network = network(requestCounter, 20 * 1024 * 1024);
+    }
+
+    private static NetworkAccess network(RequestCountingStorage requestCounter, int bufferSize) {
         CachingVerifyingStorage dhtClient = new CachingVerifyingStorage(requestCounter, 50 * 1024, 1_000, service.storage.ids().join(), crypto.hasher);
 
         BufferedStorage blockBuffer = new BufferedStorage(dhtClient, hasher);
@@ -41,8 +46,7 @@ public class RequestCountTests {
         WriteSynchronizer synchronizer = new WriteSynchronizer(mutableBuffer, blockBuffer, hasher);
         MutableTree tree = new MutableTreeImpl(mutableBuffer, blockBuffer, hasher, synchronizer);
 
-        int bufferSize = 20 * 1024 * 1024;
-        this.network = new BufferedNetworkAccess(blockBuffer, mutableBuffer, bufferSize, service.coreNode, service.account, service.social,
+        return new BufferedNetworkAccess(blockBuffer, mutableBuffer, bufferSize, service.coreNode, service.account, service.social,
                 unbufferedMutable, service.bats, Optional.empty(), tree, synchronizer, service.controller, service.usage,
                 service.serverMessages, hasher, Arrays.asList("peergos"), false);
     }
@@ -50,6 +54,32 @@ public class RequestCountTests {
     @BeforeClass
     public static void init() {
         service = Main.PKI_INIT.main(args).localApi;
+    }
+
+    /** An upload of many small files spans several commits, and each one after the first still knows the champ nodes
+     *  the ones before it wrote. */
+    @Test
+    public void uploadOverSeveralCommitsRequestCount() {
+        CryptreeNode.setMaxChildLinkPerBlob(500);
+        RequestCountingStorage counter = new RequestCountingStorage(service.storage);
+        NetworkAccess smallBuffer = network(counter, 1024 * 1024);
+        UserContext context = PeergosNetworkUtils.ensureSignedUp(generateUsername(random), "notagoodone", smallBuffer, crypto);
+        int nFiles = 1000;
+        List<FileWrapper.FileUploadProperties> files = new ArrayList<>();
+        for (int i = 0; i < nFiles; i++) {
+            byte[] data = new byte[1024];
+            random.nextBytes(data);
+            files.add(new FileWrapper.FileUploadProperties("file-" + i, () -> AsyncReader.build(data), 0, data.length,
+                    Optional.empty(), Optional.empty(), false, false, x -> {}));
+        }
+        counter.reset();
+        context.getUserRoot().join().uploadSubtree(Stream.of(new FileWrapper.FolderUploadProperties(List.of("many"), files)),
+                context.mirrorBatId(), smallBuffer, crypto, context.getTransactionService(),
+                f -> Futures.of(true), f -> Futures.of(true), () -> true).join();
+        int requests = counter.requestTotal();
+        Assert.assertTrue("uploading " + nFiles + " files over several commits: " + requests, requests <= 20);
+        Assert.assertEquals(nFiles, context.getByPath(PathUtil.get(context.username, "many")).join().get()
+                .getChildren(crypto.hasher, smallBuffer).join().size());
     }
 
     @Test

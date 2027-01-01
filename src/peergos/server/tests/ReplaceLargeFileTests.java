@@ -6,6 +6,7 @@ import peergos.server.util.*;
 import peergos.shared.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
+import peergos.shared.user.fs.cryptree.*;
 import peergos.shared.util.*;
 
 import java.nio.file.*;
@@ -139,6 +140,20 @@ public class ReplaceLargeFileTests {
 
     @Test
     public void cleanUpInAnotherSessionKeepsTheOldFile() throws Exception {
+        cleanUpInAnotherSession();
+    }
+
+    @Test
+    public void cleanUpInAnotherSessionKeepsTheOldFileInTrees() throws Exception {
+        DirTree.setNewDirsAreTrees(true);
+        try {
+            cleanUpInAnotherSession();
+        } finally {
+            DirTree.setNewDirsAreTrees(false);
+        }
+    }
+
+    private static void cleanUpInAnotherSession() throws Exception {
         UserContext context = ensureSignedUp(generateUsername(random), "password", network(), crypto);
         Path folder = home(context);
         byte[] old = randomData(OLD_SIZE), replacement = randomData(NEW_SIZE);

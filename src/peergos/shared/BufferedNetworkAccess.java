@@ -329,14 +329,7 @@ public class BufferedNetworkAccess extends NetworkAccess {
         return WriterData.getWriterData(owner, (Cid) u.left.prevHash.get(), Optional.empty(), blockBuffer)
                 .thenCompose(original -> WriterData.getWriterData(owner, (Cid) u.left.currentHash.get(), Optional.empty(), blockBuffer)
                         .thenCompose(updated -> WriterData.getWriterData(owner, (Cid) actualExisting.get(), Optional.empty(), blockBuffer)
-                                .thenCompose(remote -> ChampUtil.merge(owner, signer,
-                                                MaybeMultihash.of(original.props.get().tree.get()),
-                                                MaybeMultihash.of(updated.props.get().tree.get()),
-                                                MaybeMultihash.of(remote.props.get().tree.get()),
-                                                Optional.empty(), bufferTid, ChampWrapper.BIT_WIDTH,
-                                                ChampWrapper.MAX_HASH_COLLISIONS_PER_LEVEL, y -> Futures.of(y.data),
-                                                c -> (CborObject.CborMerkleLink) c, blockBuffer, hasher)
-                                        .thenApply(p -> remote.props.get().withChamp(p.right)))))
+                                .thenCompose(remote -> mergeWriterData(owner, signer, original, updated, remote, bufferTid, blockBuffer))))
                 .thenCompose(newWD -> blockBuffer.put(owner, signer, newWD.serialize(), hasher, bufferTid)
                         .thenCompose(mergedRoot -> {
                             BufferedPointers.WriterUpdate merged = new BufferedPointers.WriterUpdate(u.left.writer,

@@ -85,6 +85,16 @@ public class CachingVerifyingStorage extends DelegatingStorage {
         target.clearBlockCache();
     }
 
+    @Override
+    public Optional<byte[]> getLocal(Cid hash) {
+        synchronized (cache) {
+            byte[] cached = cache.get(hash);
+            if (cached != null)
+                return Optional.of(cached);
+        }
+        return target.getLocal(hash);
+    }
+
     private boolean cache(Multihash h, byte[] block) {
         if (block.length < maxValueSize) {
             synchronized (cache) {

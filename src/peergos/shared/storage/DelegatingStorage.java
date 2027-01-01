@@ -37,6 +37,11 @@ public abstract class DelegatingStorage implements ContentAddressedStorage {
     }
 
     @Override
+    public Optional<byte[]> getLocal(Cid hash) {
+        return target.getLocal(hash);
+    }
+
+    @Override
     public CompletableFuture<Cid> id() {
         return target.id();
     }

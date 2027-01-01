@@ -6492,6 +6492,8 @@ public class UserContext {
 
     public void logout() {
         entrie = TrieNodeImpl.empty();
+        DirTreeMerge.clear();
+        DirTree.clearNodeCache();
         if (authoriser != null)
             authoriser.revoke().exceptionally(t -> false);
     }

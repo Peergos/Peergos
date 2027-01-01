@@ -35,6 +35,10 @@ public class NamedAbsoluteCapability implements Cborable {
         this(new PathElement(name), cap, isDir, mimetype, created);
     }
 
+    public NamedAbsoluteCapability(String name, AbsoluteCapability cap) {
+        this(new PathElement(name), cap, Optional.empty(), Optional.empty(), Optional.empty());
+    }
+
     @JsMethod
     public boolean isWritable() {
         return cap.isWritable();

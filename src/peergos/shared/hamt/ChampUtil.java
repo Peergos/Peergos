@@ -1,6 +1,7 @@
 package peergos.shared.hamt;
 
 import peergos.shared.MaybeMultihash;
+import peergos.shared.cbor.CborObject;
 import peergos.shared.cbor.Cborable;
 import peergos.shared.crypto.SigningPrivateKeyAndPublicHash;
 import peergos.shared.crypto.hash.Hasher;
@@ -23,6 +24,13 @@ import java.util.stream.Collectors;
 
 public class ChampUtil {
 
+    /** Both sides of a merge changed the same key */
+    public static class ConcurrentModification extends IllegalStateException {
+        public ConcurrentModification() {
+            super("Concurrent modification of a file or directory!");
+        }
+    }
+
     public static <V extends Cborable> CompletableFuture<Pair<Champ<V>, Multihash>> merge(
             PublicKeyHash owner,
             SigningPrivateKeyAndPublicHash writer,
@@ -37,9 +45,10 @@ public class ChampUtil {
             Function<Cborable, V> fromCbor,
             ContentAddressedStorage storage,
             Hasher writeHasher) {
-        Set<ByteArrayWrapper> ourChangedKeys = new HashSet<>();
-        Set<ByteArrayWrapper> remoteChangedKeys = new HashSet<>();
-        List<Triple<ByteArrayWrapper, Optional<V>, Optional<V>>> remoteUpdates = new ArrayList<>();
+        // applyToDiff fetches subtrees in parallel, so its consumer can be called on several threads at once
+        Set<ByteArrayWrapper> ourChangedKeys = Collections.synchronizedSet(new HashSet<>());
+        Set<ByteArrayWrapper> remoteChangedKeys = Collections.synchronizedSet(new HashSet<>());
+        List<Triple<ByteArrayWrapper, Optional<V>, Optional<V>>> remoteUpdates = Collections.synchronizedList(new ArrayList<>());
         return applyToDiff(owner, original, updated, 0, keyHasher, Collections.emptyList(), Collections.emptyList(),
                     t -> ourChangedKeys.add(t.left), bitWidth, storage, fromCbor)
                 .thenCompose(b -> applyToDiff(owner, original, remote, 0, keyHasher, Collections.emptyList(), Collections.emptyList(),
@@ -50,7 +59,7 @@ public class ChampUtil {
                 .thenCompose(x -> {
                     ourChangedKeys.retainAll(remoteChangedKeys);
                     if (! ourChangedKeys.isEmpty())
-                        throw new IllegalStateException("Concurrent modification of a file or directory!");
+                        throw new ConcurrentModification();
                     return updated.map(h -> storage.get(owner, (Cid)h, Optional.empty()))
                             .orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()))
                             .thenApply(rawOpt -> rawOpt.map(y -> Champ.fromCbor(y, fromCbor)))
@@ -62,6 +71,15 @@ public class ChampUtil {
                                                     mirrorBat, keyHasher, tid, storage, writeHasher, p.right)),
                                     (a, b) -> b));
                 });
+    }
+
+    /** A node a champ links to. One the server doesn't have isn't an empty one: a merge would remove all it holds. */
+    private static CompletableFuture<Optional<CborObject>> node(PublicKeyHash owner, Multihash hash, ContentAddressedStorage storage) {
+        return storage.get(owner, (Cid) hash, Optional.empty()).thenApply(node -> {
+            if (node.isEmpty())
+                throw new IllegalStateException("Couldn't merge a concurrent change, as the server doesn't have block " + hash);
+            return node;
+        });
     }
 
     public static <V extends Cborable> CompletableFuture<Boolean> applyToDiff(
@@ -79,9 +97,9 @@ public class ChampUtil {
 
         if (updated.equals(original))
             return CompletableFuture.completedFuture(true);
-        return original.map(h -> storage.get(owner, (Cid)h, Optional.empty())).orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()))
+        return original.map(h -> node(owner, h, storage)).orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()))
                 .thenApply(rawOpt -> rawOpt.map(y -> Champ.fromCbor(y, fromCbor)))
-                .thenCompose(left -> updated.map(h -> storage.get(owner, (Cid)h, Optional.empty())).orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()))
+                .thenCompose(left -> updated.map(h -> node(owner, h, storage)).orElseGet(() -> CompletableFuture.completedFuture(Optional.empty()))
                         .thenApply(rawOpt -> rawOpt.map(y -> Champ.fromCbor(y, fromCbor)))
                         .thenCompose(right -> Champ.hashAndMaskKeys(higherLeftMappings, depth, bitWidth, hasher)
                                 .thenCompose(leftHigherMappingsByBit -> Champ.hashAndMaskKeys(higherRightMappings, depth, bitWidth, hasher)

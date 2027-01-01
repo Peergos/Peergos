@@ -317,6 +317,7 @@ public class CalDavBench {
     static final class DelayProxy {
         final int port;
         final AtomicLong requests = new AtomicLong();
+        volatile boolean log = false;
         private final ServerSocket socket;
 
         DelayProxy(int target, int delayMillis, int listenPort) throws Exception {
@@ -349,6 +350,11 @@ public class CalDavBench {
                         int starts = countRequests(buf, n);
                         if (starts > 0) {
                             requests.addAndGet(starts);
+                            if (log)
+                                for (String line : new String(chunk, StandardCharsets.ISO_8859_1).split("\r\n"))
+                                    if (line.endsWith(" HTTP/1.1"))
+                                        System.out.println("REQ " + System.currentTimeMillis() % 100_000 + " " +
+                                                line.substring(0, Math.min(line.length(), 120)));
                             Thread.sleep(delayMillis);
                             // the server only answers to its own address
                             String text = new String(chunk, StandardCharsets.ISO_8859_1);

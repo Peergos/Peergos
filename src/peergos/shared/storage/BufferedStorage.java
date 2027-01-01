@@ -61,6 +61,13 @@ public class BufferedStorage extends DelegatingStorage {
         }
     }
 
+    @Override
+    public Optional<byte[]> getLocal(Cid hash) {
+        OpLog.BlockWrite b = buffered(hash);
+        byte[] held = b != null ? b.block : recentlyCommitted(hash);
+        return held != null ? Optional.of(held) : target.getLocal(hash);
+    }
+
     /** A block we hold, whether it is still awaiting a commit or already in one that is in flight. */
     private OpLog.BlockWrite buffered(Cid hash) {
         synchronized (storage) {
@@ -165,14 +172,13 @@ public class BufferedStorage extends DelegatingStorage {
 
             @Override
             public CompletableFuture<Optional<byte[]>> get(Cid hash) {
-                return Futures.of(Optional.ofNullable(buffered(hash))
-                        .map(b -> b.block)
+                return Futures.of(getLocal(hash)
                         .or(() -> Optional.ofNullable(localCache.get(hash))));
             }
 
             @Override
             public boolean hasBlock(Cid hash) {
-                return buffered(hash) != null || localCache.containsKey(hash);
+                return getLocal(hash).isPresent() || localCache.containsKey(hash);
             }
 
             @Override
@@ -223,14 +229,13 @@ public class BufferedStorage extends DelegatingStorage {
 
             @Override
             public CompletableFuture<Optional<byte[]>> get(Cid hash) {
-                return Futures.of(Optional.ofNullable(buffered(hash))
-                        .map(b -> b.block)
+                return Futures.of(getLocal(hash)
                         .or(() -> Optional.ofNullable(localCache.get(hash))));
             }
 
             @Override
             public boolean hasBlock(Cid hash) {
-                return buffered(hash) != null || localCache.containsKey(hash);
+                return getLocal(hash).isPresent() || localCache.containsKey(hash);
             }
 
             @Override

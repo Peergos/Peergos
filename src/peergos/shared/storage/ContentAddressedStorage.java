@@ -272,6 +272,11 @@ public interface ContentAddressedStorage {
                                                    List<ChunkMirrorCap> caps,
                                                    Optional<Cid> committedRoot);
 
+    /** The block, if this or a layer below holds it without a network call */
+    default Optional<byte[]> getLocal(Cid hash) {
+        return Optional.empty();
+    }
+
     default CompletableFuture<Cid> getChampRoot(Optional<Cid> committedRoot,
                                                 Cid root,
                                                 PublicKeyHash owner,
