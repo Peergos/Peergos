@@ -6240,7 +6240,8 @@ public class UserContext {
                                                                                        SecretBoxingKey key,
                                                                                        Optional<String> introducedBy,
                                                                                        Function<FollowRequest, CompletableFuture<Boolean>> isValid) {
-        return b.followRequest.decrypt(key, b.dummySource, FollowRequest::fromCbor)
+        return Futures.of(b.followRequest) // a malformed one may throw before there is a future
+                .thenCompose(r -> r.decrypt(key, b.dummySource, FollowRequest::fromCbor))
                 .thenApply(Optional::of)
                 .exceptionally(t -> Optional.empty())
                 .thenCompose(decrypted -> decrypted.isEmpty() ?
