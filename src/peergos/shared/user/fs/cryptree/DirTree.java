@@ -133,6 +133,12 @@ public class DirTree {
             return secret.isPresent();
         }
 
+        public NodeData withEntryList(List<NamedRelativeCapability> newEntries) {
+            if (newEntries.size() != entries.size())
+                throw new IllegalStateException("A directory tree node's entries can only be replaced one for one");
+            return new NodeData(level, newEntries, children, allocated, free, base, levelKey, secret, blocker, unknown);
+        }
+
         public NodeData withSecret(byte[] newSecret) {
             return new NodeData(level, entries, children, allocated, free, base, levelKey, Optional.of(newSecret), blocker, unknown);
         }
@@ -144,7 +150,8 @@ public class DirTree {
             List<NamedRelativeCapability> updated = entries.stream()
                     .map(e -> Optional.ofNullable(byOldLocation.get(new ByteArrayWrapper(e.cap.getMapKey())))
                             .map(r -> new NamedRelativeCapability(e.name, r.cap, r.isDir, r.mimetype, r.created))
-                            .orElseGet(() -> relative(newUs, e.toAbsolute(us))))
+                            // one whose full key we couldn't open stays as it was
+                            .orElseGet(() -> e.cap.hasWrappedFullKey() ? e : relative(newUs, e.toAbsolute(us))))
                     .collect(Collectors.toList());
             return new NodeData(level, updated, children, allocated, free, base, levelKey, secret, Optional.empty(), unknown);
         }
@@ -192,7 +199,8 @@ public class DirTree {
             return CborObject.CborMap.build(state);
         }
 
-        private static final Set<String> KNOWN = Set.of("v", "c", "i", "a", "B", "k", "s", "f", "b", "bb");
+        // "e" is the sealing key of a restricted format directory, which ChildrenLinks keeps
+        private static final Set<String> KNOWN = Set.of("v", "c", "i", "a", "B", "k", "s", "f", "b", "bb", "e");
 
         public static NodeData fromCbor(Cborable cbor) {
             if (! (cbor instanceof CborObject.CborMap))
@@ -339,7 +347,7 @@ public class DirTree {
                     return Futures.of(cached);
             }
         }
-        return node.getLinkedData(cap.owner, cap.rBaseKey, DirTree::parse, network.hasher, network, x -> {})
+        return node.getLinkedData(cap.owner, node.restrictedKey(cap.rBaseKey), DirTree::parse, network.hasher, network, x -> {})
                 .thenApply(links -> {
                     key.ifPresent(k -> {
                         synchronized (decoded) {
@@ -432,7 +440,8 @@ public class DirTree {
                                                                  NetworkAccess network,
                                                                  SafeRandom random,
                                                                  Hasher hasher) {
-        List<NamedAbsoluteCapability> children = new ArrayList<>();
+        // as each chunk's links are, so full keys we can't open are kept as they are
+        List<NamedRelativeCapability> children = new ArrayList<>();
         List<byte[]> oldChunks = new ArrayList<>();
         byte[] secret = random.randomBytes(SECRET_BYTES);
         Set<ByteArrayWrapper> seen = new HashSet<>();
@@ -443,7 +452,7 @@ public class DirTree {
                 return Futures.of(Optional.<Snapshot>empty());
             Pair<byte[], Optional<Bat>> end = endOpt.get();
             Set<String> names = new HashSet<>();
-            for (NamedAbsoluteCapability c : children)
+            for (NamedRelativeCapability c : children)
                 if (! names.add(c.name.name))
                     return Futures.of(Optional.<Snapshot>empty());
             return locationOf(secret, 1, us.bat.isPresent(), hasher).thenCompose(next -> {
@@ -451,11 +460,8 @@ public class DirTree {
                         RelativeCapability.buildSubsequentChunk(next.left, next.right, us.rBaseKey));
                 DirTree t = new DirTree(root, us, NodeData.emptyRoot(defaultBase(), secret, random.randomBytes(SECRET_BYTES),
                         Optional.of(end)), base, network);
-                List<NamedRelativeCapability> links = children.stream()
-                        .map(c -> relative(us, c))
-                        .collect(Collectors.toList());
                 return t.run(tree -> {
-                    for (NamedRelativeCapability c : links)
+                    for (NamedRelativeCapability c : children)
                         tree.put(c.name.name, c);
                     return true;
                 }).thenCompose(p -> {
@@ -464,13 +470,9 @@ public class DirTree {
                     p.right.idsChecked = true;
                     // A client without trees adds a chunk at end when the last one is full, which nothing else here
                     // writes. Writing there too makes the two commits conflict, rather than the chunk being lost.
-                    SymmetricKey parentKey = dir.getParentKey(us.rBaseKey);
-                    return CryptreeNode.createDir(MaybeMultihash.empty(), us.rBaseKey, us.wBaseKey.get(), Optional.empty(),
-                                    FileProperties.EMPTY, dir.getParentBlock(parentKey).parentLink, parentKey,
-                                    RelativeCapability.buildSubsequentChunk(random.randomBytes(RelativeCapability.MAP_KEY_LENGTH),
-                                            Optional.of(Bat.random(random)), us.rBaseKey),
-                                    new CryptreeNode.ChildrenLinks(Collections.emptyList()), end.right, dir.mirrorBatId(),
-                                    random, hasher)
+                    return dir.createLaterChunk(us, RelativeCapability.buildSubsequentChunk(
+                                            random.randomBytes(RelativeCapability.MAP_KEY_LENGTH), Optional.of(Bat.random(random)), us.rBaseKey),
+                                    new CryptreeNode.ChildrenLinks(Collections.emptyList()), end.right, network, random, hasher)
                             .thenCompose(blocker -> t.commit(p.right, base, committer, us, signer,
                                     Collections.singletonList(new Pair<>(end.left, blocker)), oldChunks, random, hasher));
                 }).thenApply(Optional::of);
@@ -486,10 +488,10 @@ public class DirTree {
                                                                                       AbsoluteCapability cap,
                                                                                       Snapshot version,
                                                                                       NetworkAccess network,
-                                                                                      List<NamedAbsoluteCapability> children,
+                                                                                      List<NamedRelativeCapability> children,
                                                                                       List<byte[]> chunks,
                                                                                       Set<ByteArrayWrapper> seen) {
-        return chunk.getDirectChildrenCapabilities(cap, version, network)
+        return chunk.getDirectChildren(cap, version, network)
                 .thenCompose(direct -> {
                     children.addAll(direct);
                     return chunk.getNextChunkLocation(cap.rBaseKey, Optional.empty(), cap.getMapKey(), cap.bat, network.hasher);
@@ -793,18 +795,23 @@ public class DirTree {
                         id == ROOT ? Optional.of(levelKey) : Optional.empty(), id == ROOT ? Optional.of(secret) : Optional.empty(),
                         id == ROOT ? blocker : Optional.empty(),
                         unknownFields.getOrDefault(id, new TreeMap<>()));
-        CryptreeNode.ChildrenLinks links = new CryptreeNode.ChildrenLinks(data);
+        // as a chunk rewrite does, a full key holder links a sealed full key from ours, which is quicker to open
+        CryptreeNode.ChildrenLinks links = new CryptreeNode.ChildrenLinks(data.withEntryList(data.entries.stream()
+                .map(e -> e.cap.sealedFullKey.isPresent() ? opened(e) : e)
+                .collect(Collectors.toList())));
         CryptreeNode existing = raw.get(id);
         if (existing != null)
-            return location(id).thenCompose(loc -> existing.withChildren(us.rBaseKey, links, random, hasher)
+            return location(id).thenCompose(loc -> existing.withChildren(us, links, network, random, hasher)
                     .thenApply(d -> new Pair<>(loc.left, d)));
-        SymmetricKey parentKey = root.getParentKey(us.rBaseKey);
-        Optional<RelativeCapability> parentCap = root.getParentBlock(parentKey).parentLink;
-        return location(id).thenCompose(loc -> location(id + 1).thenCompose(next -> CryptreeNode.createDir(MaybeMultihash.empty(),
-                        us.rBaseKey, us.wBaseKey.get(), Optional.empty(), FileProperties.EMPTY, parentCap, parentKey,
+        return location(id).thenCompose(loc -> location(id + 1).thenCompose(next -> root.createLaterChunk(us,
                         RelativeCapability.buildSubsequentChunk(next.left, next.right, us.rBaseKey), links, loc.right,
-                        root.mirrorBatId(), random, hasher)
+                        network, random, hasher)
                 .thenApply(d -> new Pair<>(loc.left, d))));
+    }
+
+    // a link as our key opens it, which is how CryptreeNode.updatedLink takes it
+    private NamedRelativeCapability opened(NamedRelativeCapability stored) {
+        return root.openChildren(cap.rBaseKey, Collections.singletonList(stored)).get(0);
     }
 
     private boolean isAt(NamedRelativeCapability link, AbsoluteCapability target) {
@@ -1242,8 +1249,7 @@ public class DirTree {
                                     NamedRelativeCapability existing = t.get(name);
                                     if (existing == null || ! isAt(existing, change.left))
                                         throw new IllegalStateException("Child link not present!");
-                                    NamedAbsoluteCapability n = change.right;
-                                    t.put(name, relative(us, new NamedAbsoluteCapability(existing.name, n.cap, n.isDir, n.mimetype, n.created)));
+                                    t.put(name, CryptreeNode.updatedLink(us, opened(existing), existing.name, change.right));
                                 }
                                 return true;
                             }));
@@ -1295,7 +1301,7 @@ public class DirTree {
                     if (existing == null || ! isAt(existing, oldCap))
                         throw new IllegalStateException("Child link not present!");
                     t.remove(oldName);
-                    t.put(newName, relative(us, renamed));
+                    t.put(newName, CryptreeNode.updatedLink(us, opened(existing), renamed.name, renamed));
                     return true;
                 }))
                 .thenCompose(p -> commit(p.right, base, committer, us, signer, random, hasher));
