@@ -88,6 +88,9 @@ public class ServerBulkCommitter implements BulkCommitter {
         // commits that free space
         if (msg != null && msg.replace('+', ' ').contains("Storage quota reached"))
             return false;
+        // so is a lost race, which names the pointer's sequence, and that can be 404
+        if (msg != null && msg.startsWith("PointerCAS:"))
+            return false;
         return Exceptions.isUnimplemented(t) || (msg != null && msg.contains("Cannot bulk commit"));
     }
 

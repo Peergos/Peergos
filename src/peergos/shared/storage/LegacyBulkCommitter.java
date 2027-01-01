@@ -64,7 +64,7 @@ public class LegacyBulkCommitter implements BulkCommitter {
                                         written.addAll(hashes);
                                         return done;
                                     })
-                                    .thenCompose(x -> w.pointer.map(p -> mutable.setPointers(owner, Collections.singletonList(p)))
+                                    .thenCompose(x -> w.pointer.map(p -> setPointers(owner, Collections.singletonList(p)))
                                             .orElse(Futures.of(true))),
                             (x, y) -> x && y)
                     .thenApply(x -> written);
@@ -81,8 +81,17 @@ public class LegacyBulkCommitter implements BulkCommitter {
                             .collect(Collectors.toList());
                     if (pointers.isEmpty())
                         return Futures.of(written);
-                    return mutable.setPointers(owner, pointers).thenApply(b -> written);
+                    return setPointers(owner, pointers).thenApply(b -> written);
                 });
+    }
+
+    /** The server answers false, and sets none of them, if one moved after it checked them */
+    private CompletableFuture<Boolean> setPointers(PublicKeyHash owner, List<SignedPointerUpdate> pointers) {
+        return mutable.setPointers(owner, pointers).thenApply(set -> {
+            if (! set)
+                throw new IllegalStateException("Pointers changed since this commit was checked");
+            return true;
+        });
     }
 
     private CompletableFuture<List<Cid>> writeBlocks(PublicKeyHash owner,
