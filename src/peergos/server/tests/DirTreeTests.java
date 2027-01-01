@@ -939,8 +939,32 @@ public class DirTreeTests {
             return withRoot(r, 0, r.entries, r.children, r.allocated, r.free, r.base, r.levelKey);
         });
         Assert.assertEquals(new TreeSet<>(names), new TreeSet<>(names(signIn(user.username), "low")));
+        Assert.assertEquals(30, dir(signIn(user.username), "low").getChildrenCapabilities(crypto.hasher, network).join().size());
         signIn(user.username).unShareReadAccessWith(PathUtil.get(user.username, "low"), Collections.emptySet()).join();
         check(signIn(user.username), "low", new TreeSet<>(names), new Random(19));
+    }
+
+    /** The children below a node that can't be read aren't shown, but a caller that takes what isn't listed as gone, like
+     *  a sync, gets a failure rather than a short list. */
+    @Test
+    public void unreadableNodeFailsACompleteListing() {
+        DirTree.setBase(2);
+        DirTree.setNewDirsAreTrees(true);
+        UserContext user = newUser();
+        user.getUserRoot().join().mkdir("n", network, false, user.mirrorBatId(), crypto).join();
+        List<String> names = IntStream.range(0, 30).mapToObj(i -> String.format("n%02d", i)).collect(Collectors.toList());
+        upload(user, "n", names);
+        Assert.assertEquals(30, dir(user, "n").getChildrenCapabilities(crypto.hasher, user.network).join().size());
+        rewriteRoot(user, dir(user, "n"), r -> withRoot(r, r.level, r.entries,
+                r.children.stream().map(c -> c == GTree.NONE ? c : 1000 + c).collect(Collectors.toList()), r.allocated, r.free, r.base, r.levelKey));
+        UserContext again = signIn(user.username);
+        Assert.assertTrue(names(again, "n").size() < 30);
+        try {
+            dir(again, "n").getChildrenCapabilities(crypto.hasher, again.network).join();
+            Assert.fail("A short list was taken for all there is");
+        } catch (CompletionException e) {
+            Assert.assertTrue(e.getMessage(), e.getMessage().contains("there may be more in it"));
+        }
     }
 
     /** With another level key in the root, names are at other levels than theirs: the tree is made anew. */

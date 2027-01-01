@@ -404,7 +404,7 @@ public class CryptreeNode implements Cborable {
         CompletableFuture<Optional<RetrievedCapability>> next = nextChunk(version, us, network, hasher, seen, complete);
         return isDirTree(us, network).thenCompose(isTree -> isTree ?
                 DirTree.load(this, us, version, network)
-                        .thenCompose(DirTree::getAll)
+                        .thenCompose(t -> complete ? t.getAllOrFail() : t.getAll())
                         .thenApply(all -> all.stream()
                                 .map(c -> c.toAbsolute(us))
                                 .collect(Collectors.toSet())) :

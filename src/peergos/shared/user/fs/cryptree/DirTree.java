@@ -952,6 +952,8 @@ public class DirTree {
     private static final class Walk {
         final Map<Integer, Integer> parentOf = new HashMap<>();
         boolean sound = true;
+        // whether a node it should have reached is missing, and with it the children below
+        boolean hasGaps = false;
         int entries = 0;
     }
 
@@ -972,6 +974,7 @@ public class DirTree {
                 continue;
             if (c < 1 || c == ROOT || w.parentOf.containsKey(c) || next.containsKey(c)) {
                 w.sound = false;
+                w.hasGaps = true;
                 continue;
             }
             next.put(c, id);
@@ -983,6 +986,7 @@ public class DirTree {
             return Futures.of(w);
         if (depth > MAX_LEVEL) {
             w.sound = false;
+            w.hasGaps = true;
             return Futures.of(w);
         }
         // a count needs only a few nodes of a level, which can be most of the tree
@@ -990,13 +994,14 @@ public class DirTree {
         if (limit < Integer.MAX_VALUE)
             level.keySet().retainAll(level.keySet().stream().limit(COUNT_BATCH).collect(Collectors.toSet()));
         return fetch(level.keySet(), false).thenCompose(x -> {
+            // this level's ids stay in it while its nodes are followed, to catch one of them pointing to another
             Map<Integer, Integer> next = new HashMap<>(frontier);
-            next.keySet().removeAll(level.keySet());
             synchronized (nodes) {
                 for (Map.Entry<Integer, Integer> e : level.entrySet()) {
                     GTree.Node<NamedRelativeCapability> n = nodes.get(e.getKey());
                     if (n == null) {
                         w.sound = false;
+                        w.hasGaps = true;
                         continue;
                     }
                     // a wrong level doesn't hide the children below it, as a node is only visited once
@@ -1007,6 +1012,7 @@ public class DirTree {
                     followChildren(e.getKey(), n, w, next);
                 }
             }
+            next.keySet().removeAll(level.keySet());
             return walkLevel(next, w, limit, level.size() == frontier.size() ? depth + 1 : depth);
         });
     }
@@ -1040,6 +1046,15 @@ public class DirTree {
     /** Every child, a level of nodes at a time. */
     public CompletableFuture<List<NamedRelativeCapability>> getAll() {
         return walk(Integer.MAX_VALUE).thenApply(this::inOrder);
+    }
+
+    /** Like getAll, but fails where a node can't be read, for a caller that takes what isn't listed as gone. */
+    public CompletableFuture<List<NamedRelativeCapability>> getAllOrFail() {
+        return walk(Integer.MAX_VALUE).thenApply(w -> {
+            if (w.hasGaps)
+                throw new IllegalStateException("Couldn't read a node of this folder, so there may be more in it");
+            return inOrder(w);
+        });
     }
 
     /** The children that can be found, for a directory being deleted, which a lost block mustn't prevent. */
