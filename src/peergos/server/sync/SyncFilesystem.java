@@ -54,6 +54,12 @@ public interface SyncFilesystem {
     /** Fails if p is, or is inside, something the scan of this filesystem leaves out, so nothing may be put there */
     default void checkWritable(Path p) throws UnrepresentableNameException {}
 
+    /** Whether what was at p may still be there though the scan of this filesystem didn't find it, as it is behind a
+     *  symlink that leads out of the synced folder, or can't be read, or couldn't be then */
+    default boolean isOutOfReach(Path p) {
+        return false;
+    }
+
     void delete(Path p);
 
     /** Deletes the files in dir that are still as scanned, and returns the names of those that are now gone. Anything
