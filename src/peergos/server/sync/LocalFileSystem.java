@@ -4,6 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import peergos.server.crypto.hash.ScryptJava;
 import peergos.server.simulation.FileAsyncReader;
+import peergos.server.util.Disk;
 import peergos.shared.crypto.hash.Hasher;
 import peergos.shared.crypto.hash.PublicKeyHash;
 import peergos.shared.user.fs.*;
@@ -308,6 +309,8 @@ public class LocalFileSystem extends StagedFileSystem {
         if (Files.exists(local(diff)))
             return diff;
         Files.createDirectories(full.getParent());
+        // a read-only file couldn't be written, and nor could the copy of it
+        local(p).toFile().setWritable(true);
         if (Files.isRegularFile(local(p)) && Files.size(local(p)) > minDiffStagedSize) {
             // the parts the copy changes are written here at their own offsets, leaving the rest unwritten
             Files.newByteChannel(local(diff), Set.of(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE,
@@ -315,18 +318,24 @@ public class LocalFileSystem extends StagedFileSystem {
             return diff;
         }
         Path tmp = full.resolveSibling(full.getFileName() + ".tmp");
-        if (Files.isRegularFile(local(p)))
+        if (Files.isRegularFile(local(p))) {
             Files.copy(local(p), tmp, StandardCopyOption.REPLACE_EXISTING);
-        else
+            // resuming writes only what changed, so after a power cut the rest has to be here
+            Disk.forceContents(tmp);
+        } else
             Files.write(tmp, new byte[0]);
         Files.move(tmp, full, StandardCopyOption.ATOMIC_MOVE);
         return partial;
     }
 
     private void moveIntoPlace(Path p) throws IOException {
-        Path target = local(p);
+        Path partial = local(partialCopyPath(p)), target = local(p);
         Files.createDirectories(target.getParent());
-        Files.move(local(partialCopyPath(p)), target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        // The sync state is kept through a power cut, so a file it says is synced has to be too. One left empty or missing
+        // would be taken for a change or a delete here, and synced to Drive as that.
+        Disk.forceContents(partial);
+        Files.move(partial, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        Disk.forceNames(target.getParent());
     }
 
     @Override
@@ -339,8 +348,12 @@ public class LocalFileSystem extends StagedFileSystem {
         }
         // from here the file is part written, so a stop has to be finished from the parts here, with no network needed
         Path applying = local(withSuffix(partial, ".applying"));
-        if (! Files.exists(applying))
+        if (! Files.exists(applying)) {
+            // the parts are on the disk before what says that they are complete
+            Disk.forceContents(diff);
             Files.createFile(applying);
+            Disk.forceNames(applying.getParent());
+        }
         Path target = local(p);
         try (FileChannel from = FileChannel.open(diff, StandardOpenOption.READ);
              FileChannel to = FileChannel.open(target, StandardOpenOption.WRITE)) {
@@ -358,8 +371,9 @@ public class LocalFileSystem extends StagedFileSystem {
             to.force(true);
         }
         target.toFile().setLastModified(Files.getLastModifiedTime(diff).toMillis());
-        Files.delete(diff);
+        // in this order, as a stop in between would leave a copy to finish from parts that are gone
         Files.delete(applying);
+        Files.delete(diff);
     }
 
     @Override
