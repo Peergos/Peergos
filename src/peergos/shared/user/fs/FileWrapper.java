@@ -465,8 +465,11 @@ public class FileWrapper {
                 .thenCompose(s2 -> ! isDir ?
                         Futures.of(s2) :
                         network.getMetadata(s2.get(cap.writer), cap)
-                                .thenCompose(updated -> updated.get().getChildren(s2, crypto.hasher, network, cap))
-                                .thenCompose(children -> Futures.reduceAll(children, s2,
+                                .thenCompose(updated -> updated.get().getAllChildrenCapabilitiesInSnapshot(s2, cap, crypto.hasher, network))
+                                .thenCompose(caps -> network.retrieveAllMetadata(caps.stream()
+                                        .map(n -> n.cap)
+                                        .collect(Collectors.toList()), s2))
+                                .thenCompose(children -> Futures.reduceAll(children.left, s2,
                                         (s3, child) -> upgradeSubtree(child, signer, s3, c, network, crypto),
                                         (a, b) -> b)));
     }
@@ -3541,7 +3544,7 @@ public class FileWrapper {
         CryptreeNode newRoot = renamed ?
                 root.fileAccess.withParentLinkAndProperties(root.capability.rBaseKey, newParentLink, root.getProperties().withName(newName)) :
                 root.fileAccess.withParentLink(root.capability.rBaseKey, newParentLink);
-        MovedSubtree moved = new MovedSubtree();
+        MovedSubtree moved = new MovedSubtree(parent.pointer.capability);
         return IpfsTransaction.call(owner, tid -> target.getPath(net).thenCompose(newPath -> v.withWriter(owner, from.publicKeyHash, net)
                 .thenCompose(v1 -> v1.withWriter(owner, to.publicKeyHash, net))
                 .thenCompose(v1 -> net.uploadChunkOverwriting(v1, c, newRoot, owner, rootCap.getMapKey(), to, tid))

@@ -48,7 +48,7 @@ public class NamedRelativeCapability implements Cborable {
     }
 
     public NamedRelativeCapability withCap(RelativeCapability newCap) {
-        return new NamedRelativeCapability(name, newCap, isDir, mimetype, created);
+        return new NamedRelativeCapability(name, newCap, isDir, mimetype, created, unknown);
     }
 
     public NamedAbsoluteCapability toAbsolute(AbsoluteCapability source) {
@@ -84,7 +84,7 @@ public class NamedRelativeCapability implements Cborable {
     @Override
     public CborObject toCbor() {
         CborObject.CborMap cbor = cap.toCbor(); // This is to ensure binary compatibility for old code with new data
-        // w, m, a, k, l, f, g are taken
+        // w, m, a, k, l, f, g, h are taken
         addCbor("n", new CborObject.CborString(name.name), cbor);
         isDir.ifPresent(d -> addCbor("d", new CborObject.CborBoolean(d), cbor));
         mimetype.ifPresent(m -> addCbor("t", new CborObject.CborString(m), cbor));
@@ -93,7 +93,7 @@ public class NamedRelativeCapability implements Cborable {
         return cbor;
     }
 
-    private static final Set<String> KNOWN = Set.of("w", "m", "a", "k", "l", "n", "d", "t", "c");
+    private static final Set<String> KNOWN = Set.of("w", "m", "a", "k", "l", "f", "g", "h", "n", "d", "t", "c");
 
     public static NamedRelativeCapability fromCbor(Cborable cbor) {
         if (! (cbor instanceof CborObject.CborMap))

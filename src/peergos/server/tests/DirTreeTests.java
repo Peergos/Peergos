@@ -732,7 +732,7 @@ public class DirTreeTests {
         upload(user, "d", names);
         FileWrapper dir = dir(user, "d");
         WritableAbsoluteCapability cap = dir.writableFilePointer();
-        DirTree.NodeData root = dir.getPointer().fileAccess.getLinkedData(cap.owner, cap.rBaseKey, CryptreeNode.ChildrenLinks::fromCbor,
+        DirTree.NodeData root = dir.getPointer().fileAccess.getLinkedData(cap.owner, dir.getPointer().fileAccess.restrictedKey(cap.rBaseKey), CryptreeNode.ChildrenLinks::fromCbor,
                 crypto.hasher, user.network, x -> {}).join().tree.get();
         java.lang.reflect.Method locationOf = DirTree.class.getDeclaredMethod("locationOf", byte[].class, int.class, boolean.class, Hasher.class);
         locationOf.setAccessible(true);
@@ -820,11 +820,11 @@ public class DirTreeTests {
     private static void rewriteRoot(UserContext user, FileWrapper dir, UnaryOperator<DirTree.NodeData> change) {
         WritableAbsoluteCapability cap = dir.writableFilePointer();
         CryptreeNode node = dir.getPointer().fileAccess;
-        DirTree.NodeData root = node.getLinkedData(cap.owner, cap.rBaseKey, CryptreeNode.ChildrenLinks::fromCbor,
+        DirTree.NodeData root = node.getLinkedData(cap.owner, node.restrictedKey(cap.rBaseKey), CryptreeNode.ChildrenLinks::fromCbor,
                 crypto.hasher, user.network, x -> {}).join().tree.get();
         SigningPrivateKeyAndPublicHash signer = dir.signingPair();
-        CryptreeNode.DirAndChildren changed = node.withChildren(cap.rBaseKey, new CryptreeNode.ChildrenLinks(change.apply(root)),
-                crypto.random, crypto.hasher).join();
+        CryptreeNode.DirAndChildren changed = node.withChildren(cap, new CryptreeNode.ChildrenLinks(change.apply(root)),
+                user.network, crypto.random, crypto.hasher).join();
         user.network.synchronizer.applyComplexUpdate(cap.owner, signer, (v, c) -> IpfsTransaction.call(cap.owner,
                 tid -> changed.commit(v, c, cap, signer, user.network, tid), user.network.dhtClient)).join();
     }

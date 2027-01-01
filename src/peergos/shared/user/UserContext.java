@@ -5213,7 +5213,7 @@ public class UserContext {
     private CompletableFuture<Snapshot> updateLinkWithoutGoneItems(String path, LinkProperties props, Throwable failure,
                                                                    Snapshot in, Committer c) {
         List<LinkMember> items = props.members.isEmpty() ?
-                Collections.singletonList(new LinkMember(path, props.isLinkWritable)) :
+                Collections.singletonList(new LinkMember(path, props.isLinkWritable, false)) :
                 props.members;
         return Futures.combineAllInOrder(items.stream()
                         .map(m -> isGone(PathUtil.getUntrimmed(m.path), m.writable, in))
@@ -5341,7 +5341,7 @@ public class UserContext {
                     CryptreeNode newRoot = file.getPointer().fileAccess
                             .withWriterLink(originalCap.rBaseKey, signerLink)
                             .withParentLink(originalCap.rBaseKey, newParentLink);
-                    FileWrapper.MovedSubtree moved = new FileWrapper.MovedSubtree();
+                    FileWrapper.MovedSubtree moved = new FileWrapper.MovedSubtree(parentCap);
                     return IpfsTransaction.call(owner, tid -> network.uploadChunk(p.left, c, newRoot, owner,
                                             originalCap.getMapKey(), newSigner, tid)
                                     .thenCompose(v -> FileWrapper.copyAllChunks(false, originalCap, newSigner,

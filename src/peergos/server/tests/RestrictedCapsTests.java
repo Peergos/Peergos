@@ -656,7 +656,7 @@ public class RestrictedCapsTests {
         FileWrapper subViaLink = openLink(owner, link).getByPath("/drop/sub").join().get();
         AbsoluteCapability subCap = subViaLink.getPointer().capability;
         Snapshot v = fromLink.network.synchronizer.getValue(subCap.owner, subCap.writer).join();
-        SymmetricLink childLink = subViaLink.getPointer().fileAccess.getDirectChildren(subCap, v, fromLink.network).join().stream()
+        SymmetricLink childLink = storedLinks(subViaLink.getPointer().fileAccess, subCap, v, fromLink.network).stream()
                 .filter(n -> n.name.name.equals("c.txt"))
                 .findFirst().get().cap.fullKeyLink.get();
         rewrite(subViaLink, fromLink, base -> {
@@ -682,6 +682,13 @@ public class RestrictedCapsTests {
             parent = Optional.empty();
         }
         Assert.assertTrue(parent.isEmpty());
+    }
+
+    // a restricted key sees each link as it's stored, in a tree node or the first chunk
+    private static List<NamedRelativeCapability> storedLinks(CryptreeNode dir, AbsoluteCapability cap, Snapshot v, NetworkAccess network) {
+        return dir.isDirTree(cap, network).join() ?
+                DirTree.load(dir, cap, v, network).thenCompose(DirTree::getAll).join() :
+                dir.getDirectChildren(cap, v, network).join();
     }
 
     private static boolean readsParentLink(CryptreeNode node, SymmetricKey key) {
@@ -843,7 +850,8 @@ public class RestrictedCapsTests {
         WritableAbsoluteCapability dropCap = drop.writableFilePointer();
         SigningPrivateKeyAndPublicHash signer = drop.signingPair();
         fromLink.network.synchronizer.applyComplexUpdate(dropCap.owner, signer, (v, c) -> drop.getPointer().fileAccess
-                .removeChildren(v, c, List.of(w, s), dropCap, Optional.empty(), fromLink.network, crypto.random, crypto.hasher)).join();
+                .removeChildren(v, c, List.of(new NamedAbsoluteCapability("wrapped.txt", w), new NamedAbsoluteCapability("sealed.txt", s)),
+                        dropCap, Optional.empty(), fromLink.network, crypto.random, crypto.hasher)).join();
         FileWrapper emptied = fromLink.getByPath("/drop").join().get();
         fromLink.network.synchronizer.applyComplexUpdate(dropCap.owner, signer, (v, c) -> emptied.getPointer().fileAccess
                 .addChildrenAndCommit(v, c, bad, dropCap, signer, Optional.empty(), fromLink.network, crypto)).join();
