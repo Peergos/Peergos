@@ -1,5 +1,6 @@
 package peergos.server.util;
 
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
@@ -14,6 +15,14 @@ public class Disk {
         // opened for writing, as Windows doesn't flush a file that is only open for reading, and Java doesn't say so
         try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
             channel.force(true);
+        }
+    }
+
+    /** In one go, as Windows takes much longer when the file is opened again to force it */
+    public static void writeAndForce(Path file, byte[] contents) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(file.toFile())) {
+            out.write(contents);
+            out.getChannel().force(true);
         }
     }
 

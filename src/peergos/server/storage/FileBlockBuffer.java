@@ -1,6 +1,7 @@
 package peergos.server.storage;
 
 import peergos.server.space.UsageStore;
+import peergos.server.util.Disk;
 import peergos.server.util.Logging;
 import peergos.shared.corenode.CoreNode;
 import peergos.shared.crypto.hash.PublicKeyHash;
@@ -116,8 +117,10 @@ public class FileBlockBuffer implements BlockBuffer {
                 }
             }
             Path tmp = root.resolve(filePath.getFileName().toString() + ".tmp");
-            Files.write(tmp, data, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            // the pointers to a block are kept through a power cut, so the block has to be too
+            Disk.writeAndForce(tmp, data);
             Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+            Disk.forceNames(parent);
             return Futures.of(true);
         } catch (IOException e) {
             throw new RuntimeException(e.getMessage(), e);
