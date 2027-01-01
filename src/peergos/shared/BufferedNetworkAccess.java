@@ -49,6 +49,8 @@ public class BufferedNetworkAccess extends NetworkAccess {
     private CompletableFuture<Boolean> lastCommit = Futures.of(true);
     private Throwable backgroundFailure = null;
     private boolean safeToCommit = true;
+    /** The state each writer's last commit from here left on the server */
+    private final Map<PublicKeyHash, CommittedWriterData> lastLanded = new ConcurrentHashMap<>();
 
     public BufferedNetworkAccess(BufferedStorage blockBuffer,
                                  BufferedPointers mutableBuffer,
@@ -99,7 +101,7 @@ public class BufferedNetworkAccess extends NetworkAccess {
         this.toLocalApp = toLocalApp;
         this.maxHeldBytes = 3L * bufferSize;
         synchronizer.setCommitterBuilder(this::buildCommitter);
-        synchronizer.setFlusher((o, writers, v, w) -> commit(o, w, writers).thenApply(b -> v));
+        synchronizer.setFlusher((o, writers, v, w) -> commit(o, w, writers).thenApply(b -> landed(writers, v)));
         synchronizer.setDiscardBuffered(this::discard);
     }
 
@@ -323,6 +325,8 @@ public class BufferedNetworkAccess extends NetworkAccess {
             return Futures.of(true);
         if (! actualExisting.isPresent()) // the writer has been removed, which leaves nothing to merge with
             return Futures.errored(cas);
+        if (actualExisting.equals(u.left.prevHash)) // already built on that state, so a merge would be refused the same way
+            return Futures.errored(cas);
         SigningPrivateKeyAndPublicHash signer = writers.get(u.left.writer);
         // The merge only writes cbor into the buffer, which doesn't need a real transaction
         TransactionId bufferTid = tid.orElseGet(() -> new TransactionId(Long.toString(System.currentTimeMillis())));
@@ -334,9 +338,23 @@ public class BufferedNetworkAccess extends NetworkAccess {
                         .thenCompose(mergedRoot -> {
                             BufferedPointers.WriterUpdate merged = new BufferedPointers.WriterUpdate(u.left.writer,
                                     actualExisting, MaybeMultihash.of(mergedRoot), cas.sequence.map(s -> s + 1));
-                            return commitWrites(owner, Collections.singletonList(new Pair<>(merged, Optional.empty())),
-                                    writers, tid, false, claimed);
+                            CommittedWriterData state = new CommittedWriterData(merged.currentHash, newWD, merged.currentSequence);
+                            return commitWrites(owner, Collections.singletonList(new Pair<>(merged, Optional.of(state))),
+                                    writers, tid, claimed);
                         }));
+    }
+
+    /** What an update to these writers left on the server. That is ahead of what it proposed if its commit was merged
+     *  with another device's, and the next write must start from there, or it can take their change for a conflict. */
+    private Snapshot landed(Set<PublicKeyHash> writers, Snapshot proposed) {
+        Snapshot res = proposed;
+        for (PublicKeyHash writer : writers) {
+            CommittedWriterData last = lastLanded.get(writer);
+            if (last != null && res.contains(writer) &&
+                    last.sequence.orElse(0L) > res.get(writer).sequence.orElse(0L))
+                res = res.withVersion(writer, last);
+        }
+        return res;
     }
 
     @Override
@@ -487,10 +505,11 @@ public class BufferedNetworkAccess extends NetworkAccess {
         CompletableFuture<BulkCommit> built = tid.thenCompose(t -> buildCommit(owner, writes, writers, t, claims));
         Runnable close = () -> tid.thenAccept(t -> t.ifPresent(id -> blockBuffer.target().closeTransaction(owner, id)
                 .exceptionally(e -> false)));
-        return new OwnerCommit(() -> built.thenCompose(bulk -> send(owner, bulk, writes, writers, true, claimed)),
+        return new OwnerCommit(() -> built.thenCompose(bulk -> send(owner, bulk, writes, writers, claimed)),
                 () -> Futures.reduceAll(writes.stream(), true,
                         (a, u) -> u.right
-                                .map(cwd -> synchronizer.updateWriterState(owner, u.left.writer, new Snapshot(u.left.writer, cwd)))
+                                .map(cwd -> synchronizer.updateWriterState(owner, u.left.writer,
+                                        landed(Collections.singleton(u.left.writer), new Snapshot(u.left.writer, cwd))))
                                 .orElse(Futures.of(true)),
                         (x, y) -> x && y),
                 close);
@@ -507,26 +526,21 @@ public class BufferedNetworkAccess extends NetworkAccess {
                 .collect(Collectors.toList());
     }
 
-    /** Build a single bulk commit covering these writers' buffered blocks and pointer updates, and apply it.
-     *
-     * @param mergeOnCas whether to resolve a CAS conflict by merging, which is only possible for a single writer
-     */
+    /** Build a single bulk commit covering these writers' buffered blocks and pointer updates, and apply it. */
     private CompletableFuture<Boolean> commitWrites(PublicKeyHash owner,
                                                     List<Pair<BufferedPointers.WriterUpdate, Optional<CommittedWriterData>>> writes,
                                                     Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> writers,
                                                     Optional<TransactionId> tid,
-                                                    boolean mergeOnCas,
                                                     Set<Cid> claimed) {
         List<BufferedStorage.Claim> claims = claim(writes, claimed);
         return buildCommit(owner, writes, writers, tid, claims)
-                .thenCompose(bulk -> send(owner, bulk, writes, writers, mergeOnCas, claimed));
+                .thenCompose(bulk -> send(owner, bulk, writes, writers, claimed));
     }
 
     private CompletableFuture<Boolean> send(PublicKeyHash owner,
                                             BulkCommit bulk,
                                             List<Pair<BufferedPointers.WriterUpdate, Optional<CommittedWriterData>>> writes,
                                             Map<PublicKeyHash, SigningPrivateKeyAndPublicHash> writers,
-                                            boolean mergeOnCas,
                                             Set<Cid> claimed) {
         return Futures.asyncExceptionally(
                         () -> bulkCommitter.commit(owner, bulk, new CommitContext(writers, writes.stream()
@@ -544,11 +558,12 @@ public class BufferedNetworkAccess extends NetworkAccess {
                                     pointerBuffer.recordCommitted(writes.stream()
                                             .map(u -> u.left)
                                             .collect(Collectors.toList()));
+                                    writes.forEach(u -> u.right.ifPresent(state -> lastLanded.put(u.left.writer, state)));
                                     return true;
                                 }),
                         t -> {
                             Throwable cause = Exceptions.getRootCause(t);
-                            if (! mergeOnCas || writes.size() > 1 || !(cause instanceof PointerCasException))
+                            if (writes.size() > 1 || !(cause instanceof PointerCasException)) // only a single writer can be merged
                                 return Futures.errored(t);
                             // The server has just rejected exactly this update, so skip
                             // straight to merging rather than proposing it a second time.

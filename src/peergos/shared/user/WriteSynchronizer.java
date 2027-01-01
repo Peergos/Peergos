@@ -281,7 +281,8 @@ public class WriteSynchronizer {
                                                         .thenCompose(s -> updateWriterState(owner, signer.publicKeyHash, s)
                                                                 .thenApply(x -> s)),
                                         owner, written::get, () -> true)))))
-                                .thenCompose(p -> flusher.commit(owner, written.get(), p.left.asWritable(), () -> true).thenApply(x -> p))
+                                .thenCompose(p -> flusher.commit(owner, written.get(), p.left.asWritable(), () -> true)
+                                        .thenApply(v -> new Pair<>(v, p.right)))
                                 .thenApply(p -> {
                                     res.complete(p);
                                     return p.left;
