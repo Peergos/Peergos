@@ -6,16 +6,13 @@ import peergos.server.sync.*;
 import peergos.server.util.*;
 import peergos.shared.*;
 import peergos.shared.storage.*;
-import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
 import peergos.shared.util.*;
 
-import java.io.RandomAccessFile;
 import java.nio.file.*;
-import java.util.stream.*;
 import java.util.*;
-import java.util.function.Function;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Files that aren't on this device any more, without having been deleted by the user */
 public class PeergosSyncMissingLocalFilesTests {
@@ -36,28 +33,56 @@ public class PeergosSyncMissingLocalFilesTests {
         return PeergosNetworkUtils.ensureSignedUp(username, "password", network, crypto);
     }
 
-    private static void sync(LocalFileSystem local, PeergosSyncFS remote, SyncState state) throws Exception {
-        DirectorySync.syncDir(local, remote, true, true, null, null, state, 32, 5,
-                Files.createTempDirectory("peergos-sync"), crypto, () -> false, DirectorySync::log);
-    }
-
-
-    private class Pair2 {
+    private class SyncedFolder {
         final UserContext user = signIn("tru" + Math.abs(random.nextInt() % 1_000_000));
         final Path root = PathUtil.get(user.username, "sync");
         final Path base = Files.createTempDirectory("peergos-sync");
         final LocalFileSystem local = new LocalFileSystem(base, crypto.hasher);
         final SyncState state = new JdbcTreeState(":memory:");
         final String link;
+        final AtomicBoolean stopped = new AtomicBoolean(false);
 
-        Pair2() throws Exception {
+        SyncedFolder() throws Exception {
             user.getUserRoot().join().mkdir("sync", user.network, false, user.mirrorBatId(), crypto).join();
             link = user.createSecretLink(root.toString(), true, Optional.empty(), Optional.<Integer>empty(), "", false).join()
                     .toLinkString(user.signer.publicKeyHash);
         }
 
         void sync() throws Exception {
-            PeergosSyncMissingLocalFilesTests.sync(local, DirectorySync.buildRemote(link, user.network, crypto), state);
+            sync("never", () -> {});
+        }
+
+        /** One pass, in which something happens as it logs a line that starts with step */
+        void sync(String step, Runnable atStep) throws Exception {
+            DirectorySync.syncDir(local, DirectorySync.buildRemote(link, user.network, crypto), true, true, null, null, state, 32, 5,
+                    Files.createTempDirectory("peergos-sync"), crypto, stopped::get, line -> {
+                        DirectorySync.log(line);
+                        if (line.startsWith(step))
+                            atStep.run();
+                    });
+        }
+
+        void addFiles(int count) throws Exception {
+            for (int i = 0; i < count; i++)
+                Files.write(base.resolve("file" + i + ".txt"), ("file " + i).getBytes());
+        }
+
+        void deleteFiles(int count) {
+            for (int i = 0; i < count; i++)
+                base.resolve("file" + i + ".txt").toFile().delete();
+        }
+
+        void assertRefused(String step, Runnable atStep) throws Exception {
+            try {
+                sync(step, atStep);
+            } catch (IllegalStateException refused) {
+                return;
+            }
+            Assert.fail("synced a folder that lost its files");
+        }
+
+        boolean inDrive(String path) {
+            return user.getByPath(root.resolve(path)).join().isPresent();
         }
 
         FileWrapper get(String path) {
@@ -77,22 +102,47 @@ public class PeergosSyncMissingLocalFilesTests {
     /** For example a disk that isn't mounted */
     @Test
     public void anEmptiedFolderDoesntDeleteWhatIsInDrive() throws Exception {
-        Pair2 p = new Pair2();
-        for (int i = 0; i < 13; i++)
-            Files.write(p.base.resolve("file" + i + ".txt"), ("file " + i).getBytes());
+        SyncedFolder p = new SyncedFolder();
+        p.addFiles(13);
         p.sync();
         Assert.assertEquals(13, p.remoteFiles());
-        for (int i = 0; i < 13; i++)
-            Files.delete(p.base.resolve("file" + i + ".txt"));
-        try {
-            p.sync();
-        } catch (IllegalStateException refused) {}
+        // they go while the pass is under way, and are still gone in the next one
+        p.assertRefused("Checking files on this device", () -> p.deleteFiles(13));
+        p.assertRefused("never", () -> {});
         Assert.assertEquals("files left in Drive", 13, p.remoteFiles());
+        // deleting them in Drive says they weren't missing by accident
+        for (int i = 0; i < 13; i++)
+            p.get("file" + i + ".txt").remove(p.get(""), p.root.resolve("file" + i + ".txt"), p.user).join();
+        p.sync();
+        Assert.assertEquals("nothing left to sync", 0, p.state.filesCount());
+    }
+
+    @Test
+    public void anInterruptedDownloadDoesntFillAnEmptiedFolder() throws Exception {
+        SyncedFolder p = new SyncedFolder();
+        p.addFiles(13);
+        p.sync();
+        p.get("").uploadOrReplaceFile("new.txt", AsyncReader.build("new".getBytes()), 3, p.user.network, crypto,
+                () -> false, x -> {}).join();
+        try {
+            p.sync("Sync Local: Copying new.txt", () -> p.stopped.set(true));
+            Assert.fail("not stopped");
+        } catch (RuntimeException stopped) {}
+        p.stopped.set(false);
+        Assert.assertEquals(1, p.state.getInProgressCopies().size());
+        p.deleteFiles(13);
+        p.assertRefused("never", () -> {});
+        Assert.assertEquals("files left in Drive", 14, p.remoteFiles());
+        // and it is finished once they are back
+        p.addFiles(13);
+        p.sync();
+        Assert.assertEquals("new", Files.readString(p.base.resolve("new.txt")));
+        Assert.assertEquals(14, p.remoteFiles());
     }
 
     @Test
     public void replacedWithALinkIsNotDeletedInDrive() throws Exception {
-        Pair2 p = new Pair2();
+        SyncedFolder p = new SyncedFolder();
         Files.createDirectories(p.base.resolve("docs/deep"));
         Files.write(p.base.resolve("file.txt"), "file".getBytes());
         Files.write(p.base.resolve("gone.txt"), "gone".getBytes());
@@ -109,15 +159,15 @@ public class PeergosSyncMissingLocalFilesTests {
             p.sync();
             Assert.assertEquals("file", new String(p.remote("file.txt")));
             Assert.assertEquals("a", new String(p.remote("docs/deep/a.txt")));
-            Assert.assertTrue("a deleted file still is", p.user.getByPath(p.root.resolve("gone.txt")).join().isEmpty());
+            Assert.assertFalse("a deleted file still is", p.inDrive("gone.txt"));
             Assert.assertTrue(Files.isSymbolicLink(p.base.resolve("file.txt")) && Files.isSymbolicLink(p.base.resolve("docs")));
         }
         // and once the links are gone, so are they
         Files.delete(p.base.resolve("file.txt"));
         Files.delete(p.base.resolve("docs"));
         p.sync();
-        Assert.assertTrue(p.user.getByPath(p.root.resolve("file.txt")).join().isEmpty());
-        Assert.assertTrue(p.user.getByPath(p.root.resolve("docs")).join().isEmpty());
+        Assert.assertFalse(p.inDrive("file.txt"));
+        Assert.assertFalse(p.inDrive("docs"));
         Assert.assertEquals("elsewhere", Files.readString(elsewhere.resolve("file.txt")));
         Assert.assertEquals("a", Files.readString(elsewhere.resolve("docs/deep/a.txt")));
     }

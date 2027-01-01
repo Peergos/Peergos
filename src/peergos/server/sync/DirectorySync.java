@@ -60,6 +60,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 public class DirectorySync {
+    /** Fewer files than this may well have all been deleted on purpose */
     private static final int MIN_FILES_TO_DOUBT_EMPTY = 10;
 
     private static final Logger LOG = Logging.LOG();
@@ -506,6 +507,26 @@ public class DirectorySync {
         return goneFromDrive <= leftOut;
     }
 
+    /** Fails if the folder here has none of the many files it had, while Drive still does. That is far more often a disk
+     *  that isn't there than a wish to delete everything, for everyone it is shared with. */
+    private static void checkNotEmptied(SyncFilesystem localFS, SyncFilesystem remoteFS, SyncState syncedVersions) throws IOException {
+        Set<String> synced = syncedVersions.allFilePaths();
+        if (synced.size() >= MIN_FILES_TO_DOUBT_EMPTY &&
+                // finding one of a few is much quicker than walking the folder
+                synced.stream().limit(MIN_FILES_TO_DOUBT_EMPTY).noneMatch(path -> localFS.exists(localFS.resolve(path))) &&
+                ! hasFiles(localFS) &&
+                synced.stream().anyMatch(path -> remoteFS.exists(remoteFS.resolve(path))))
+            throw new IllegalStateException("This folder has no files on this device any more, but had " + synced.size() +
+                    ". Nothing was deleted in Drive. If its disk is missing, connect it. If you copy them back, pause syncing" +
+                    " until all are here. If you don't want them, delete them in Drive too, or stop syncing this folder.");
+    }
+
+    private static boolean hasFiles(SyncFilesystem fs) throws IOException {
+        AtomicBoolean found = new AtomicBoolean(false);
+        fs.applyToSubtree(file -> found.compareAndSet(false, ! isIgnored(file.relPath)), dir -> {}, false);
+        return found.get();
+    }
+
     private static boolean isLinkHere(SyncFilesystem localFS, String path) {
         try {
             localFS.checkWritable(localFS.resolve(path));
@@ -559,6 +580,9 @@ public class DirectorySync {
                                   Supplier<Boolean> isCancelled,
                                   Consumer<String> LOG,
                                   Set<String> unstorable) throws IOException {
+        // before a download is finished into it below
+        if (syncLocalDeletes)
+            checkNotEmptied(localFS, remoteFS, syncedVersions);
         // first complete any failed in progress copy ops
         List<CopyOp> ops = syncedVersions.getInProgressCopies();
         if (! ops.isEmpty())
@@ -695,12 +719,9 @@ public class DirectorySync {
             buildDirState(localFS, localState, syncedVersions, chunkSizesForNewFiles(remoteFS), isCancelled);
             long t2 = System.currentTimeMillis();
             LOG.accept("Found " + localState.filesCount() + " local files in " + (t2-t1)/1_000 + "s");
-            // An empty folder where there was a full one is far more often a disk that isn't there than a wish to
-            // delete everything, for everyone it is shared with
-            if (syncLocalDeletes && localState.filesCount() == 0 && localState.getDirs().isEmpty() &&
-                    syncedVersions.filesCount() >= MIN_FILES_TO_DOUBT_EMPTY)
-                throw new IllegalStateException("The folder on this device is empty, but had " + syncedVersions.filesCount() +
-                        " files. Nothing was deleted. Bring its files back, or delete them in Drive, or stop syncing it here.");
+            // it can have gone since the pass began
+            if (syncLocalDeletes)
+                checkNotEmptied(localFS, remoteFS, syncedVersions);
 
             Snapshot syncedVersion = syncedVersions.getSnapshot(remoteFS.getRoot());
             Snapshot remoteVersion = network == null ?
