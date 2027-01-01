@@ -17,6 +17,8 @@ import peergos.shared.util.*;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.function.*;
 import java.util.stream.*;
 
 /** One session buffers the writes of every update it is running, whichever writer each is for. An update must
@@ -45,6 +47,10 @@ public class ConcurrentWriterAtomicityTests {
     }
 
     private NetworkAccess network(int bufferSize, List<BulkCommit> sent) {
+        return network(bufferSize, sent::add);
+    }
+
+    private NetworkAccess network(int bufferSize, Consumer<BulkCommit> beforeCommit) {
         ContentAddressedStorage recording = new DelegatingStorage(service.storage) {
             @Override
             public ContentAddressedStorage directToOrigin() {
@@ -53,7 +59,7 @@ public class ConcurrentWriterAtomicityTests {
 
             @Override
             public CompletableFuture<List<Cid>> bulkCommit(PublicKeyHash owner, BulkCommit commit) {
-                sent.add(commit);
+                beforeCommit.accept(commit);
                 return super.bulkCommit(owner, commit);
             }
         };
@@ -308,5 +314,154 @@ public class ConcurrentWriterAtomicityTests {
         sent.clear();
         recorded.shareWriteAccessWith(PathUtil.get(username, "modest"), new HashSet<>()).join();
         Assert.assertEquals("granting write access should be a single bulk commit", 1, sent.size());
+    }
+
+    /** Ours of two devices of one account, which runs beforeCommit with the other before each of its commits reaches the server */
+    private UserContext besideAnother(int bufferSize, Consumer<UserContext> beforeCommit) {
+        String username = "td" + Math.abs(random.nextInt() % 1_000_000);
+        UserContext other = PeergosNetworkUtils.ensureSignedUp(username, "password", network(), crypto);
+        for (String dir : Arrays.asList("ours", "theirs"))
+            other.getUserRoot().join().mkdir(dir, other.network, false, other.mirrorBatId(), crypto).join();
+        AtomicBoolean signedIn = new AtomicBoolean();
+        UserContext us = PeergosNetworkUtils.ensureSignedUp(username, "password",
+                network(bufferSize, c -> {
+                    if (signedIn.get())
+                        beforeCommit.accept(other);
+                }), crypto);
+        signedIn.set(true);
+        return us;
+    }
+
+    private static void mkdir(UserContext user, String parent, String name) {
+        user.getByPath(PathUtil.get(user.username, parent)).join().get()
+                .mkdir(name, user.network, false, user.mirrorBatId(), crypto).join();
+    }
+
+    private static void upload(UserContext user, String parent, String name, byte[] data) {
+        user.getByPath(PathUtil.get(user.username, parent)).join().get()
+                .uploadOrReplaceFile(name, AsyncReader.build(data), data.length, user.network, crypto, () -> false, x -> {}).join();
+    }
+
+    private static byte[] read(UserContext user, String parent, String name) {
+        FileWrapper file = user.getByPath(PathUtil.get(user.username, parent, name)).join().get();
+        return Serialize.readFully(file.getInputStream(user.network, crypto, x -> {}).join(), file.getSize()).join();
+    }
+
+    @Test
+    public void aSaveThatLosesSeveralTimesToAnotherDeviceLands() {
+        AtomicInteger theirs = new AtomicInteger();
+        UserContext us = besideAnother(20 * 1024 * 1024, other -> {
+            if (theirs.get() < 3)
+                mkdir(other, "theirs", "dir" + theirs.incrementAndGet());
+        });
+        mkdir(us, "ours", "dir");
+
+        UserContext fresh = PeergosNetworkUtils.ensureSignedUp(us.username, "password", network(), crypto);
+        Assert.assertTrue(fresh.getByPath(PathUtil.get(us.username, "ours", "dir")).join().isPresent());
+        for (int i = 1; i <= 3; i++)
+            Assert.assertTrue(fresh.getByPath(PathUtil.get(us.username, "theirs", "dir" + i)).join().isPresent());
+    }
+
+    @Test
+    public void aFileReadDuringAMergedSaveCanBeSavedAfterIt() {
+        byte[] theirs = new byte[] {1, 2, 3}, ours = new byte[] {4, 5, 6, 7};
+        AtomicReference<UserContext> us = new AtomicReference<>();
+        AtomicReference<FileWrapper> file = new AtomicReference<>();
+        us.set(besideAnother(20 * 1024 * 1024, other -> {
+            if (file.get() != null)
+                return;
+            upload(other, "theirs", "note.txt", theirs);
+            file.set(us.get().getByPath(PathUtil.get(other.username, "theirs", "note.txt")).join().get());
+        }));
+        mkdir(us.get(), "ours", "dir");
+        file.get().overwriteFile(AsyncReader.build(ours), ours.length, us.get().network, crypto, x -> {}).join();
+
+        UserContext fresh = PeergosNetworkUtils.ensureSignedUp(us.get().username, "password", network(), crypto);
+        Assert.assertTrue(fresh.getByPath(PathUtil.get(fresh.username, "ours", "dir")).join().isPresent());
+        Assert.assertArrayEquals(ours, read(fresh, "theirs", "note.txt"));
+    }
+
+    @Test
+    public void aSaveInSeveralPartsLandsBesideAnotherDevice() {
+        byte[] data = new byte[12 * 1024 * 1024];
+        random.nextBytes(data);
+        AtomicInteger commits = new AtomicInteger(), theirs = new AtomicInteger();
+        UserContext us = besideAnother(5 * 1024 * 1024, other -> {
+            if (commits.getAndIncrement() % 3 < 2) // each part of ours loses twice
+                mkdir(other, "theirs", "dir" + theirs.incrementAndGet());
+        });
+        upload(us, "ours", "big", data);
+
+        UserContext fresh = PeergosNetworkUtils.ensureSignedUp(us.username, "password", network(), crypto);
+        Assert.assertTrue(theirs.get() > 4);
+        Assert.assertArrayEquals(data, read(fresh, "ours", "big"));
+        for (int i = 1; i <= theirs.get(); i++)
+            Assert.assertTrue(fresh.getByPath(PathUtil.get(us.username, "theirs", "dir" + i)).join().isPresent());
+    }
+
+    /** What the other device removed in a first merge isn't a change of ours in the next */
+    @Test
+    public void aSaveLandsBesideAFileCutAndGrownAgain() {
+        byte[] data = new byte[6 * 1024 * 1024];
+        random.nextBytes(data);
+        AtomicInteger commits = new AtomicInteger();
+        UserContext us = besideAnother(20 * 1024 * 1024, other -> {
+            int commit = commits.incrementAndGet();
+            if (commit == 1 || commit == 3)
+                upload(other, "theirs", "big", data);
+            if (commit == 2)
+                other.getByPath(PathUtil.get(other.username, "theirs", "big")).join().get()
+                        .truncate(1024 * 1024, other.network, crypto).join();
+        });
+        mkdir(us, "ours", "dir");
+
+        UserContext fresh = PeergosNetworkUtils.ensureSignedUp(us.username, "password", network(), crypto);
+        Assert.assertTrue(fresh.getByPath(PathUtil.get(us.username, "ours", "dir")).join().isPresent());
+        Assert.assertArrayEquals(data, read(fresh, "theirs", "big"));
+    }
+
+    /** An update can write to another writer than the one it holds the lock of */
+    @Test
+    public void aFileReadDuringAMergedSaveOfAnotherWriterCanBeSavedAfterIt() {
+        byte[] theirs = new byte[] {1, 2, 3}, ours = new byte[] {4, 5, 6, 7};
+        AtomicBoolean saving = new AtomicBoolean();
+        AtomicReference<FileWrapper> note = new AtomicReference<>();
+        UserContext us = besideAnother(20 * 1024 * 1024, other -> {
+            if (! saving.getAndSet(false))
+                return;
+            upload(other, "ours", "note.txt", theirs);
+            note.set(other.getByPath(PathUtil.get(other.username, "ours", "note.txt")).join().get());
+        });
+        us.shareWriteAccessWith(PathUtil.get(us.username, "ours"), new HashSet<>()).join();
+        upload(us, "ours", "file", new byte[3000]);
+        FileWrapper home = us.getUserRoot().join();
+        FileWrapper file = us.getByPath(PathUtil.get(us.username, "ours", "file")).join().get();
+        Assert.assertNotEquals("the file needs its own writer", home.writer(), file.writer());
+        saving.set(true);
+        us.network.synchronizer.applyComplexUpdate(home.owner(), home.signingPair(),
+                (s, c) -> s.withWriter(file.owner(), file.writer(), us.network)
+                        .thenCompose(v -> file.truncate(v, c, 1000, us.network, crypto))).join();
+        note.get().overwriteFile(AsyncReader.build(ours), ours.length, us.network, crypto, x -> {}).join();
+
+        UserContext fresh = PeergosNetworkUtils.ensureSignedUp(us.username, "password", network(), crypto);
+        Assert.assertEquals(1000, fresh.getByPath(PathUtil.get(us.username, "ours", "file")).join().get().getSize());
+        Assert.assertArrayEquals(ours, read(fresh, "ours", "note.txt"));
+    }
+
+    @Test
+    public void aCommitRefusedWithTheStateItWasBuiltOnIsNotMerged() {
+        AtomicInteger commits = new AtomicInteger();
+        UserContext us = besideAnother(20 * 1024 * 1024, other -> {
+            if (commits.incrementAndGet() > 3)
+                return;
+            FileWrapper home = other.getUserRoot().join();
+            PointerUpdate now = service.mutable.getPointerTarget(home.owner(), home.writer(), service.storage).join();
+            throw new PointerCasException(now.updated, now.sequence, now.updated);
+        });
+        try {
+            mkdir(us, "ours", "dir");
+            Assert.fail("the save should have failed");
+        } catch (CompletionException expected) {}
+        Assert.assertEquals(1, commits.get());
     }
 }

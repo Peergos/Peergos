@@ -141,9 +141,12 @@ public class ChampUtil {
                                                             rightShard.orElse(MaybeMultihash.empty()), depth + 1, hasher,
                                                             leftMappings, rightMappings, consumer, bitWidth, storage, fromCbor));
                                                 } else {
+                                                    // a merge removes a key by leaving it without a value, which is the same as absent
                                                     Map<ByteArrayWrapper, Optional<V>> leftMap = leftMappings.stream()
+                                                            .filter(e -> e.valueHash.isPresent())
                                                             .collect(Collectors.toMap(e -> e.key, e -> e.valueHash));
                                                     Map<ByteArrayWrapper, Optional<V>> rightMap = rightMappings.stream()
+                                                            .filter(e -> e.valueHash.isPresent())
                                                             .collect(Collectors.toMap(e -> e.key, e -> e.valueHash));
 
                                                     HashSet<ByteArrayWrapper> both = new HashSet<>(leftMap.keySet());

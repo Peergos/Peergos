@@ -271,7 +271,8 @@ public class BulkCommitTests {
         List<String> notMissingEndpoints = Arrays.asList(
                 "Storage quota reached for this shared folder! \nUsed 380052 out of 215404 bytes. Rejecting write of size 10542.",
                 "Storage quota reached! \nUsed 404 out of 1000 bytes. Rejecting write of size 700.",
-                "Invalid block 4040");
+                "Invalid block 4040",
+                "PointerCAS:EMPTY,404,EMPTY");
 
         for (String message : notMissingEndpoints) {
             PublicKeyHash writer = randomWriter();
@@ -288,6 +289,43 @@ public class BulkCommitTests {
                 Assert.assertEquals("fell back for: " + message, message,
                         peergos.shared.util.Exceptions.getRootCause(e).getMessage());
             }
+        }
+    }
+
+    /** The server answers false when a pointer moves between its check and its update. */
+    @Test
+    public void aFallbackCommitWhosePointersWereNotSetFails() {
+        PublicKeyHash writer = randomWriter();
+        BulkCommit commit = new BulkCommit(Optional.empty(), Arrays.asList(new WriterCommit(writer,
+                Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
+                Optional.of(new SignedPointerUpdate(writer, random(64))), Optional.empty())));
+        MutablePointers moved = new MutablePointers() {
+            @Override
+            public CompletableFuture<Boolean> setPointer(PublicKeyHash owner, PublicKeyHash w, byte[] signed) {
+                return Futures.of(false);
+            }
+
+            @Override
+            public CompletableFuture<Boolean> setPointers(PublicKeyHash owner, List<SignedPointerUpdate> updates) {
+                return Futures.of(false);
+            }
+
+            @Override
+            public CompletableFuture<Optional<byte[]>> getPointer(PublicKeyHash owner, PublicKeyHash w) {
+                return Futures.of(Optional.empty());
+            }
+
+            @Override
+            public MutablePointers clearCache() {
+                return this;
+            }
+        };
+        for (Set<PublicKeyHash> newWriters : Arrays.asList(Collections.<PublicKeyHash>emptySet(), Collections.singleton(writer))) {
+            CommitContext context = new CommitContext(Collections.emptyMap(), newWriters,
+                    Collections.emptyMap(), Collections.emptyMap());
+            CompletableFuture<List<Cid>> res = new LegacyBulkCommitter(new RecordingStorage(), moved, crypto.hasher)
+                    .commit(writer, commit, context);
+            Assert.assertTrue("a commit that set nothing was reported as landed", res.isCompletedExceptionally());
         }
     }
 
