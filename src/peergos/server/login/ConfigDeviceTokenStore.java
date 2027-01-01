@@ -1,5 +1,6 @@
 package peergos.server.login;
 
+import peergos.server.util.Disk;
 import peergos.server.util.Logging;
 import peergos.shared.login.*;
 
@@ -59,7 +60,7 @@ public class ConfigDeviceTokenStore implements DeviceTokenStore {
                 Files.createDirectories(parent);
                 // written whole and then moved, so another process never reads half a config
                 Path tmp = Files.createTempFile(parent, "config", ".tmp");
-                Files.write(tmp, String.join("\n", lines).getBytes());
+                Disk.writeAndForce(tmp, String.join("\n", lines).getBytes());
                 Files.move(tmp, config, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (IOException e) {
                 // the login has still succeeded, this device just won't be recognised next time
