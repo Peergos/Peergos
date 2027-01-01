@@ -54,7 +54,7 @@ public class FollowRequestPayloadTests {
 
         // no cipher text at all
         PublicBoxingKey dummySource = target.getFollowRequests().join().get(0).dummySource;
-        BlindFollowRequest junk = new BlindFollowRequest(dummySource, new PaddedAsymmetricCipherText(new AsymmetricCipherText(new byte[] {-1})));
+        BlindFollowRequest junk = new BlindFollowRequest(dummySource, new PaddedAsymmetricCipherText(new AsymmetricCipherText(new byte[] {-1})), Optional.empty());
         Assert.assertTrue(network.social.sendFollowRequest(target.signer.publicKeyHash, junk.serialize()).join());
 
         friend.sendInitialFollowRequest(target.username).join();
