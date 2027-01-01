@@ -16,6 +16,7 @@ import peergos.shared.util.Triple;
 import java.io.*;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.channels.FileChannel;
 import java.nio.file.StandardCopyOption;
@@ -129,6 +130,28 @@ public class LocalFileSystem extends StagedFileSystem {
     public void checkWritable(Path p) throws UnrepresentableNameException {
         if (throughSymlink(contained(p)))
             throw new UnrepresentableNameException("there is a symlink at or above it in the sync folder");
+    }
+
+    @Override
+    public boolean isOutOfReach(Path p) {
+        Path full = contained(p), f = base;
+        try {
+            for (Path name : base.relativize(full)) {
+                f = f.resolve(name);
+                BasicFileAttributes attrs = Files.readAttributes(f, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                // what a symlink within the synced folder leads to is found there
+                if (attrs.isSymbolicLink())
+                    return ! Files.exists(f) || ! f.toRealPath().startsWith(base.toRealPath());
+                if (! attrs.isDirectory())
+                    // or it can be read again. Windows and macOS also find a file whose path differs in case only.
+                    return f.equals(full) && attrs.isRegularFile() && f.toRealPath().toString().endsWith(p.toString());
+            }
+            return false;
+        } catch (NoSuchFileException e) {
+            return false;
+        } catch (IOException e) {
+            return true;
+        }
     }
 
     @Override

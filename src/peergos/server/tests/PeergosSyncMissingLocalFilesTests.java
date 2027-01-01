@@ -140,6 +140,47 @@ public class PeergosSyncMissingLocalFilesTests {
         Assert.assertEquals(14, p.remoteFiles());
     }
 
+    /** For example a folder from another computer, after the connection to it dropped */
+    @Test
+    public void whatCantBeReadIsNotDeletedInDrive() throws Exception {
+        Assume.assumeTrue(FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
+        SyncedFolder p = new SyncedFolder();
+        p.addFiles(1);
+        Path docs = Files.createDirectory(p.base.resolve("docs"));
+        Files.createDirectory(docs.resolve("empty"));
+        Files.write(docs.resolve("a.txt"), "a".getBytes());
+        p.sync();
+        docs.toFile().setExecutable(false);
+        // root can still read it
+        Assume.assumeFalse(Files.exists(docs.resolve("a.txt")));
+        // nor is it where a new file with the same contents was moved from
+        Files.write(p.base.resolve("copy.txt"), "a".getBytes());
+        p.sync();
+        Assert.assertEquals("a", new String(p.remote("docs/a.txt")));
+        Assert.assertEquals("a", new String(p.remote("copy.txt")));
+        Assert.assertTrue(p.inDrive("docs/empty"));
+        // it can be read again once the scan is done
+        p.sync("Found", () -> docs.toFile().setExecutable(true));
+        Assert.assertEquals("a", new String(p.remote("docs/a.txt")));
+        Files.delete(docs.resolve("a.txt"));
+        p.sync();
+        Assert.assertFalse("a deleted file still is", p.inDrive("docs/a.txt"));
+    }
+
+    @Test
+    public void aMoveThatLeavesALinkBehindIsSynced() throws Exception {
+        SyncedFolder p = new SyncedFolder();
+        Path docs = Files.createDirectory(p.base.resolve("docs"));
+        Files.write(docs.resolve("a.txt"), "a".getBytes());
+        p.sync();
+        Files.move(docs, p.base.resolve("archive"));
+        Files.createSymbolicLink(docs, p.base.resolve("archive"));
+        for (int i = 0; i < 2; i++)
+            p.sync();
+        Assert.assertEquals("a", new String(p.remote("archive/a.txt")));
+        Assert.assertFalse(p.inDrive("docs"));
+    }
+
     @Test
     public void replacedWithALinkIsNotDeletedInDrive() throws Exception {
         SyncedFolder p = new SyncedFolder();

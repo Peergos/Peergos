@@ -527,15 +527,6 @@ public class DirectorySync {
         return found.get();
     }
 
-    private static boolean isLinkHere(SyncFilesystem localFS, String path) {
-        try {
-            localFS.checkWritable(localFS.resolve(path));
-            return false;
-        } catch (UnrepresentableNameException e) {
-            return true;
-        }
-    }
-
     /** What a folder says about the files it skipped because this device can't store their names, written
      *  printable */
     static String unstorableNames(Set<String> relPaths) {
@@ -853,14 +844,15 @@ public class DirectorySync {
                     allChangedPaths.remove(path);
                 }
             }
-            // The scan leaves out symlinks, so a synced file or folder that was replaced with one would read as deleted here
-            Set<String> replacedWithLink = new HashSet<>();
-            for (String path : new ArrayList<>(allChangedPaths))
-                if (localState.byPath(path) == null && syncedVersions.byPath(path) != null && isLinkHere(localFS, path)) {
-                    LOG.accept("Sync: leaving " + path + " in Drive, as there is a symlink in its place here");
-                    allChangedPaths.remove(path);
-                    replacedWithLink.add(path);
-                }
+            // the scan of this device doesn't find these either, but they weren't deleted
+            Set<String> outOfReach = new HashSet<>();
+            for (String path : allChangedPaths)
+                if (syncLocalDeletes && syncedFiles.containsKey(path) && ! localFiles.containsKey(path) &&
+                        localFS.isOutOfReach(localFS.resolve(path)))
+                    outOfReach.add(path);
+            allChangedPaths.removeAll(outOfReach);
+            if (! outOfReach.isEmpty())
+                LOG.accept("Sync: leaving " + outOfReach.size() + " files as they are in Drive, as they are behind a symlink or can't be read here");
             Set<String> doneFiles = Collections.synchronizedSet(new HashSet<>());
             // what was synced before this pass changed it, as a moved file's new path can't be one of these
             Set<String> syncedBefore = syncedVersions.allFilePaths();
@@ -1148,13 +1140,6 @@ public class DirectorySync {
             Set<String> holdingUnstorable = new HashSet<>();
             for (String file : unstorable)
                 holdingUnstorable.addAll(ancestors(file));
-            for (String file : replacedWithLink)
-                holdingUnstorable.addAll(ancestors(file));
-            for (String dir : syncedVersions.getDirs())
-                if (! localState.hasDir(dir) && isLinkHere(localFS, dir)) {
-                    holdingUnstorable.add(dir);
-                    holdingUnstorable.addAll(ancestors(dir));
-                }
             for (String dirPath : allDirs) {
                 if (holdingSkipped.contains(dirPath))
                     continue;
@@ -1182,7 +1167,8 @@ public class DirectorySync {
                     }
                 } else {
                     if (hasSynced) { // delete
-                        if (syncLocalDeletes && ! holdingUnstorable.contains(dirPath)) {
+                        if (syncLocalDeletes && ! holdingUnstorable.contains(dirPath) &&
+                                ! localFS.isOutOfReach(localFS.resolve(dirPath))) {
                             LOG.accept("Sync Remote: delete dir " + dirPath + " " + progress);
                             deleteDir(remoteFS, remoteFS.resolve(dirPath), LOG);
                             syncedVersions.removeDir(dirPath);
@@ -1374,9 +1360,10 @@ public class DirectorySync {
                         Optional.ofNullable(localTree.byPath(extraRemote.get(index).relPath)) :
                         Optional.empty();
 
-                // the scan can't know of a copy this pass has made there since
+                // the scan can't know of a copy this pass has made there since, or of a file out of its reach
                 if (extraRemote.size() == extraLocal.size() && localAtHashedPath.isEmpty() &&
-                        ! isFile(localFs, localFs.resolve(extraRemote.get(index).relPath))) {// rename
+                        ! isFile(localFs, localFs.resolve(extraRemote.get(index).relPath)) &&
+                        ! localFs.isOutOfReach(localFs.resolve(extraRemote.get(index).relPath))) {// rename
                     FileState toMove = extraRemote.get(index);
                     LOG.accept("Sync Remote: Moving " + toMove.relPath + " ==> " + local.relPath + " " + progress);
                     move(remoteFs, remoteFs.resolve(toMove.relPath), Paths.get(local.relPath));
