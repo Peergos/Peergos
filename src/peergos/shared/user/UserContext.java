@@ -1602,11 +1602,12 @@ public class UserContext {
         RelativeCapability nextChunk = RelativeCapability.buildSubsequentChunk(
                 crypto.random.randomBytes(RelativeCapability.MAP_KEY_LENGTH), Optional.of(Bat.random(crypto.random)), oldCap.rBaseKey);
         return CryptreeNode.createDir(MaybeMultihash.empty(), oldCap.rBaseKey, oldCap.wBaseKey.get(), Optional.empty(),
-                props.asLink(), toParent, parentKey, nextChunk,
+                props.asLink(), toParent, Optional.empty(), parentKey, nextChunk,
                 new CryptreeNode.ChildrenLinks(Collections.singletonList(new NamedRelativeCapability(new PathElement(props.name), toTarget,
                         Optional.of(props.isDirectory), Optional.of(props.mimeType), Optional.of(props.created)))),
                 // caps to a node from before BATs have none to read this with
-                old.bats.isEmpty() ? Optional.empty() : oldCap.bat, mirrorBatId(), crypto.random, crypto.hasher);
+                old.bats.isEmpty() ? Optional.empty() : oldCap.bat, mirrorBatId(), old.keepsPrePathlessLinksFormat(oldCap.rBaseKey),
+                crypto.random, crypto.hasher);
     }
 
     /** Point the holder of a nested space, in its own space's new writer, at the nested space's new cap */
@@ -4723,7 +4724,8 @@ public class UserContext {
                                     WritableAbsoluteCapability linkCap = new WritableAbsoluteCapability(owner,
                                             parentCap.writer, linkMapKey, linkBat, linkRBase, linkWBase);
                                     return CryptreeNode.createAndCommitLink(parent, rotated.right,
-                                            file.getFileProperties(), linkCap, linkParent,
+                                            file.getFileProperties(), file.getPointer().fileAccess.keepsPrePathlessLinksFormat(originalCap.rBaseKey),
+                                            linkCap, linkParent,
                                             mirrorBatId(), crypto, network, rotated.left, c)
                                             .thenApply(newSnapshot -> new Pair<>(newSnapshot, linkCap));
                                 } else
@@ -5348,7 +5350,8 @@ public class UserContext {
                                             tid, crypto.hasher, network, moved, v, c))
                                     .thenCompose(v -> reparentNestedWritingSpaces(moved.nestedWritingSpaces, owner,
                                             originalSigner, newSigner, tid, v, c))
-                                    .thenCompose(v -> CryptreeNode.createAndCommitLink(parent, newCap, props, linkCap,
+                                    .thenCompose(v -> CryptreeNode.createAndCommitLink(parent, newCap, props,
+                                            file.getPointer().fileAccess.keepsPrePathlessLinksFormat(originalCap.rBaseKey), linkCap,
                                             linkParentKey, mirrorBatId(), crypto, network, v, c))
                                     .thenCompose(v -> parent.getPointer().fileAccess.updateChildLink(v, c, parentCap,
                                             parentSigner, originalChildLink,

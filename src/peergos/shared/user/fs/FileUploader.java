@@ -41,6 +41,7 @@ public class FileUploader implements AutoCloseable {
     private final Supplier<Boolean> isCancelled;
     // uploading through the parent's restricted key, which can't link to the parent
     private final boolean pendingParent;
+    private final boolean prePathlessLinks;
     private HashTreeBuilder hashBuilder;
 
     public FileUploader(String name, AsyncReader fileData,
@@ -55,25 +56,9 @@ public class FileUploader implements AutoCloseable {
                         Optional<HashTree> hash,
                         byte[] firstLocation,
                         Optional<Bat> firstBat,
-                        Supplier<Boolean> isCancelled) {
-        this(name, fileData, offsetHi, offsetLow, lengthHi, lengthLow, baseKey, dataKey, parentLocation, parentBat,
-                parentparentKey, monitor, fileProperties, hash, firstLocation, firstBat, isCancelled, false);
-    }
-
-    public FileUploader(String name, AsyncReader fileData,
-                        int offsetHi, int offsetLow, int lengthHi, int lengthLow,
-                        SymmetricKey baseKey,
-                        SymmetricKey dataKey,
-                        Location parentLocation,
-                        Optional<Bat> parentBat,
-                        SymmetricKey parentparentKey,
-                        ProgressConsumer<Long> monitor,
-                        FileProperties fileProperties,
-                        Optional<HashTree> hash,
-                        byte[] firstLocation,
-                        Optional<Bat> firstBat,
                         Supplier<Boolean> isCancelled,
-                        boolean pendingParent) {
+                        boolean pendingParent,
+                        boolean prePathlessLinks) {
         long length = (lengthLow & 0xFFFFFFFFL) + ((lengthHi & 0xFFFFFFFFL) << 32);
         this.props = fileProperties;
         this.hash = hash;
@@ -98,25 +83,18 @@ public class FileUploader implements AutoCloseable {
         this.firstBat = firstBat;
         this.isCancelled = isCancelled;
         this.pendingParent = pendingParent;
+        this.prePathlessLinks = prePathlessLinks;
         this.hashBuilder = hash.isEmpty() ? new HashTreeBuilder(length, fileProperties.dataChunkSize()) : null;
     }
 
     public FileUploader(String name, AsyncReader fileData, long offset, long length,
                         SymmetricKey baseKey, SymmetricKey dataKey, Location parentLocation, Optional<Bat> parentBat,
                         SymmetricKey parentparentKey, ProgressConsumer<Long> monitor, FileProperties fileProperties,
-                        Optional<HashTree> hash, byte[] firstLocation, Optional<Bat> firstBat, Supplier<Boolean> isCancelled) {
-        this(name, fileData, offset, length, baseKey, dataKey, parentLocation, parentBat, parentparentKey, monitor,
-                fileProperties, hash, firstLocation, firstBat, isCancelled, false);
-    }
-
-    public FileUploader(String name, AsyncReader fileData, long offset, long length,
-                        SymmetricKey baseKey, SymmetricKey dataKey, Location parentLocation, Optional<Bat> parentBat,
-                        SymmetricKey parentparentKey, ProgressConsumer<Long> monitor, FileProperties fileProperties,
                         Optional<HashTree> hash, byte[] firstLocation, Optional<Bat> firstBat, Supplier<Boolean> isCancelled,
-                        boolean pendingParent) {
+                        boolean pendingParent, boolean prePathlessLinks) {
         this(name, fileData, (int)(offset >> 32), (int) offset, (int) (length >> 32), (int) length,
                 baseKey, dataKey, parentLocation, parentBat, parentparentKey, monitor, fileProperties, hash, firstLocation, firstBat,
-                isCancelled, pendingParent);
+                isCancelled, pendingParent, prePathlessLinks);
     }
 
     private static class AsyncUploadQueue {
@@ -273,7 +251,7 @@ public class FileUploader implements AutoCloseable {
                                                     chunk.chunk.key(), chunkIndex % 1024 == 0 ?
                                                             props.withHash(hash.map(t -> t.branch(chunkIndex))) :
                                                             props, chunk.chunk.data(), parentLocation, parentBat, parentparentKey, pendingParent, nextChunk,
-                                                    chunk.bat, mirrorBat, random, hasher, isJS)
+                                                    chunk.bat, mirrorBat, prePathlessLinks, random, hasher, isJS)
                                             .thenApply(p -> new ChunkUpload(chunk, p.left, p.right));
                                 });
                     });
@@ -322,6 +300,7 @@ public class FileUploader implements AutoCloseable {
                                                           Optional<Bat> nextChunkBat,
                                                           Optional<SymmetricLinkToSigner> writerLink,
                                                           Optional<BatId> mirrorBat,
+                                                          boolean prePathlessLinks,
                                                           SafeRandom random,
                                                           Hasher hasher,
                                                           NetworkAccess network,
@@ -332,7 +311,7 @@ public class FileUploader implements AutoCloseable {
         RelativeCapability nextChunk = RelativeCapability.buildSubsequentChunk(nextChunkLocation.getMapKey(), nextChunkBat, baseKey);
         return CryptreeNode.createFile(chunk.existingHash, chunk.location.writer, baseKey,
                 chunk.chunk.key(), props, chunk.chunk.data(), parentLocation, parentBat, parentparentKey, false, nextChunk,
-                chunk.bat, mirrorBat, random, hasher, network.isJavascript())
+                chunk.bat, mirrorBat, prePathlessLinks, random, hasher, network.isJavascript())
                 .thenCompose(file -> uploadChunk(current, committer, new ChunkUpload(chunk, file.left.withWriterLink(baseKey, writerLink), file.right),
                         writer, network, progress));
     }

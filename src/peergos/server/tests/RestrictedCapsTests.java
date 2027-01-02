@@ -8,6 +8,7 @@ import peergos.shared.cbor.*;
 import peergos.shared.crypto.*;
 import peergos.shared.crypto.symmetric.*;
 import peergos.shared.storage.*;
+import peergos.shared.storage.auth.*;
 import peergos.shared.user.*;
 import peergos.shared.user.fs.*;
 import peergos.shared.user.fs.cryptree.*;
@@ -15,6 +16,8 @@ import peergos.shared.util.*;
 
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 import java.util.function.*;
 import java.util.stream.*;
 
@@ -29,9 +32,14 @@ public class RestrictedCapsTests {
         service = Main.PKI_INIT.main(args).localApi;
     }
 
-    @After
+    @Before
     public void writeNewFormat() {
-        CryptreeNode.setWriteLegacyFormat(false);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
+    }
+
+    @After
+    public void writePrePathlessLinksFormat() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
     }
 
     private NetworkAccess network() {
@@ -166,14 +174,14 @@ public class RestrictedCapsTests {
 
     @Test
     public void legacyDataStillWorks() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext user = signIn(username("rl"));
         Path home = PathUtil.get(user.username);
-        CryptreeNode.setWriteLegacyFormat(true);
         mkdir(user, home, "old");
         mkdir(user, home.resolve("old"), "older");
         byte[] data = randomData(Chunk.LEGACY_SIZE + 5000);
         upload(user, home.resolve("old/older"), "file.bin", data);
-        CryptreeNode.setWriteLegacyFormat(false);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
 
         UserContext fresh = signIn(user.username);
         FileWrapper old = fresh.getByPath(home.resolve("old")).join().get();
@@ -212,6 +220,203 @@ public class RestrictedCapsTests {
         PeergosNetworkUtils.checkFileContents(replaced, finalFile, last);
         Assert.assertEquals("/" + user.username + "/old/renamed/newdir/file.bin", finalFile.getPath(last.network).join());
         Assert.assertEquals(Set.of("new.bin", "renamed"), children(last.getByPath(home.resolve("old")).join().get(), last.network).keySet());
+    }
+
+    /** What a file or folder is written in, for all of a file's chunks. */
+    private Set<Boolean> formats(UserContext user, Path path) {
+        FileWrapper f = user.getByPath(path).join().get();
+        Set<Boolean> res = new HashSet<>(Set.of(isRestrictedFormat(f)));
+        FileProperties props = f.getFileProperties();
+        AbsoluteCapability cap = f.getPointer().capability;
+        for (long i = 1; ! f.isDirectory() && i < props.chunkCount(); i++) {
+            Pair<byte[], Optional<Bat>> at = FileProperties.calculateMapKey(props.streamSecret.get(), cap.getMapKey(), cap.bat,
+                    i * props.dataChunkSize(), props.dataChunkSize(), crypto.hasher).join();
+            res.add(user.network.getMetadata(f.version.get(cap.writer), cap.withMapKey(at.left, at.right)).join().get()
+                    .isRestrictedFormat(cap.rBaseKey));
+        }
+        return res;
+    }
+
+    @Test
+    public void prePathlessLinksFormatIsWrittenUntilALinkHidesThePath() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
+        UserContext owner = signIn(username("df"));
+        Path home = PathUtil.get(owner.username);
+        mkdir(owner, home, "plain");
+        mkdir(owner, home.resolve("plain"), "sub");
+        byte[] data = randomData(Chunk.LEGACY_SIZE + 1000);
+        upload(owner, home.resolve("plain"), "a.bin", data);
+        mkdir(owner, home, "hidden");
+        upload(owner, home.resolve("hidden"), "before.bin", data);
+        for (String path : List.of("", "plain", "plain/sub", "plain/a.bin", "hidden", "hidden/before.bin"))
+            Assert.assertEquals(path, Set.of(false), formats(owner, home.resolve(path)));
+
+        String path = home.resolve("hidden").toString();
+        LinkProperties link = owner.createSecretLink(List.of(path), List.of(), List.of(path),
+                Optional.empty(), Optional.empty(), "", false).join();
+
+        // everything the owner adds or changes there stays readable through the link
+        UserContext fresh = signIn(owner.username);
+        upload(fresh, home.resolve("hidden"), "after.bin", data);
+        mkdir(fresh, home.resolve("hidden"), "sub");
+        upload(fresh, home.resolve("hidden/sub"), "deep.bin", data);
+        byte[] changed = randomData(Chunk.LEGACY_SIZE * 2 + 1000);
+        upload(fresh, home.resolve("hidden"), "before.bin", changed);
+        for (String p : List.of("hidden", "hidden/before.bin", "hidden/after.bin", "hidden/sub", "hidden/sub/deep.bin"))
+            Assert.assertEquals(p, Set.of(true), formats(fresh, home.resolve(p)));
+        UserContext fromLink = openLink(owner, link);
+        Assert.assertEquals(Set.of("before.bin", "after.bin", "sub"), children(fromLink.getByPath("/hidden").join().get(), fromLink.network).keySet());
+        PeergosNetworkUtils.checkFileContents(changed, fromLink.getByPath("/hidden/before.bin").join().get(), fromLink);
+        PeergosNetworkUtils.checkFileContents(data, fromLink.getByPath("/hidden/after.bin").join().get(), fromLink);
+        PeergosNetworkUtils.checkFileContents(data, fromLink.getByPath("/hidden/sub/deep.bin").join().get(), fromLink);
+
+        // and nothing else changes
+        upload(fresh, home.resolve("plain"), "b.bin", data);
+        upload(fresh, home.resolve("plain"), "a.bin", changed);
+        for (String p : List.of("", "plain", "plain/sub", "plain/a.bin", "plain/b.bin"))
+            Assert.assertEquals(p, Set.of(false), formats(fresh, home.resolve(p)));
+    }
+
+    @Test
+    public void rewritingAFileKeepsItsFormat() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
+        UserContext user = signIn(username("kf"));
+        Path home = PathUtil.get(user.username);
+        int chunk = Chunk.LEGACY_SIZE;
+        for (boolean prePathlessLinks : List.of(false, true)) {
+            String name = prePathlessLinks ? "legacy.bin" : "restricted.bin";
+            CryptreeNode.setWritePrePathlessLinksFormat(prePathlessLinks);
+            upload(user, home, name, randomData(chunk + 1000));
+            CryptreeNode.setWritePrePathlessLinksFormat(true);
+            Path path = home.resolve(name);
+            Assert.assertEquals(Set.of(! prePathlessLinks), formats(user, path));
+
+            byte[] longer = randomData(3 * chunk + 1000);
+            user.getByPath(path).join().get().overwriteFile(AsyncReader.build(longer), longer.length, user.network, crypto, x -> {}).join();
+            Assert.assertEquals(name + " grown", Set.of(! prePathlessLinks), formats(user, path));
+            byte[] part = randomData(2000);
+            user.getByPath(path).join().get().overwriteSectionJS(AsyncReader.build(part), 0, chunk - 1000, 0, chunk + 1000,
+                    Optional.empty(), user.network, crypto, x -> {}).join();
+            System.arraycopy(part, 0, longer, chunk - 1000, part.length);
+            user.getByPath(path).join().get().truncate(2L * chunk + 10, user.network, crypto).join();
+            Assert.assertEquals(name + " cut", Set.of(! prePathlessLinks), formats(user, path));
+            PeergosNetworkUtils.checkFileContents(Arrays.copyOf(longer, 2 * chunk + 10), user.getByPath(path).join().get(), user);
+        }
+    }
+
+    @Test
+    public void rotatingKeysKeepsEachFormat() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
+        UserContext owner = signIn(username("kr"));
+        UserContext friend = signIn(username("ks"));
+        PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(friend));
+        Path home = PathUtil.get(owner.username);
+        Path dir = home.resolve("dir");
+        byte[] data = randomData(Chunk.LEGACY_SIZE + 1000);
+        mkdir(owner, home, "dir");
+        upload(owner, dir, "legacy.bin", data);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
+        mkdir(owner, dir, "restricted");
+        upload(owner, dir, "restricted.bin", data);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
+
+        owner.shareReadAccessWith(dir, Set.of(friend.username)).join();
+        SymmetricKey before = owner.getByPath(dir).join().get().getPointer().capability.rBaseKey;
+        owner.unShareReadAccessWith(dir, Set.of(friend.username)).join();
+        UserContext fresh = signIn(owner.username);
+        Assert.assertNotEquals(before, fresh.getByPath(dir).join().get().getPointer().capability.rBaseKey);
+        for (String name : List.of("legacy.bin", "restricted.bin", "restricted"))
+            Assert.assertEquals(name, Set.of(name.startsWith("restricted")), formats(fresh, dir.resolve(name)));
+        Assert.assertEquals(Set.of(false), formats(fresh, dir));
+        PeergosNetworkUtils.checkFileContents(data, fresh.getByPath(dir.resolve("restricted.bin")).join().get(), fresh);
+
+        // the first change after that puts a file's data under a new key
+        for (String name : List.of("legacy.bin", "restricted.bin")) {
+            Assert.assertTrue(name, fresh.getByPath(dir.resolve(name)).join().get().isDirty());
+            upload(fresh, dir, name, randomData(Chunk.LEGACY_SIZE + 1000));
+            Assert.assertEquals(name + " cleaned", Set.of(name.startsWith("restricted")), formats(fresh, dir.resolve(name)));
+        }
+    }
+
+    @Test
+    public void aFullFolderBehindAHiddenLinkGrowsInItsFormat() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
+        UserContext owner = signIn(username("gf"));
+        Path home = PathUtil.get(owner.username);
+        mkdir(owner, home, "big");
+        String path = home.resolve("big").toString();
+        LinkProperties link = owner.createSecretLink(List.of(path), List.of(), List.of(path),
+                Optional.empty(), Optional.empty(), "", false).join();
+        int max = CryptreeNode.getMaxChildLinksPerBlob();
+        CryptreeNode.setMaxChildLinkPerBlob(3);
+        try {
+            Set<String> expected = IntStream.range(0, 8).mapToObj(i -> "f" + i).collect(Collectors.toSet());
+            UserContext fresh = signIn(owner.username);
+            for (String name : expected)
+                upload(fresh, home.resolve("big"), name, randomData(10));
+            UserContext fromLink = openLink(owner, link);
+            Assert.assertEquals(expected, children(fromLink.getByPath("/big").join().get(), fromLink.network).keySet());
+        } finally {
+            CryptreeNode.setMaxChildLinkPerBlob(max);
+        }
+    }
+
+    @Test(timeout = 120_000)
+    public void aHiddenLinkSurvivesItsFoldersNewKeys() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
+        UserContext owner = signIn(username("nk"));
+        UserContext friend = signIn(username("nf"));
+        PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(friend));
+        Path drop = PathUtil.get(owner.username, "drop");
+        mkdir(owner, drop.getParent(), "drop");
+        List<String> path = List.of(drop.toString());
+        owner.createSecretLink(path, List.of(), path, Optional.empty(), Optional.empty(), "", false).join();
+
+        // both of these put a new link node in front of the folder, which a writable link goes through
+        signIn(owner.username).shareWriteAccessWith(drop, Set.of(friend.username)).join();
+        UserContext fresh = signIn(owner.username);
+        LinkProperties link = fresh.setSecretLinkMembers(path, path, path, fresh.getAllSecretLinks().join().get(0).props).join();
+        upload(openLink(owner, link), PathUtil.get("/drop"), "shared.txt", randomData(100));
+        signIn(owner.username).unShareWriteAccessWith(drop, Set.of(friend.username)).join();
+        upload(openLink(owner, link), PathUtil.get("/drop"), "unshared.txt", randomData(100));
+        UserContext last = signIn(owner.username);
+        Assert.assertEquals(Set.of("shared.txt", "unshared.txt"), children(last.getByPath(drop).join().get(), last.network).keySet());
+    }
+
+    private void uploadIntoBox(UserContext user, byte[] data, ProgressConsumer<Long> monitor) {
+        FileWrapper.FileUploadProperties file = new FileWrapper.FileUploadProperties("big.bin", () -> AsyncReader.build(data),
+                0, data.length, Optional.empty(), Optional.empty(), false, true, monitor);
+        user.getByPath(PathUtil.get(user.username)).join().get()
+                .uploadSubtree(Stream.of(new FileWrapper.FolderUploadProperties(List.of("box"), List.of(file))),
+                        user.mirrorBatId(), user.network, crypto, user.getTransactionService(),
+                        x -> Futures.of(true), x -> Futures.of(true), () -> true).join();
+    }
+
+    @Test(timeout = 120_000)
+    public void anUploadResumedAfterItsFolderIsHidden() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
+        UserContext owner = signIn(username("ru"));
+        Path box = PathUtil.get(owner.username, "box");
+        mkdir(owner, box.getParent(), "box");
+        int chunk = FileProperties.chunkSizeForNewFiles();
+        byte[] data = randomData(6 * chunk);
+        AtomicLong sent = new AtomicLong();
+        try {
+            uploadIntoBox(owner, data, x -> {
+                if (sent.addAndGet(x) > 5L * chunk)
+                    throw new IllegalStateException("Stopped");
+            });
+            Assert.fail("The upload wasn't stopped");
+        } catch (CompletionException e) {}
+        List<String> path = List.of(box.toString());
+        LinkProperties link = signIn(owner.username).createSecretLink(path, List.of(), path, Optional.empty(), Optional.empty(), "", false).join();
+
+        UserContext fresh = signIn(owner.username);
+        AtomicLong resumed = new AtomicLong();
+        uploadIntoBox(fresh, data, x -> resumed.compareAndSet(0, x));
+        Assert.assertTrue("resumed from " + resumed, resumed.get() >= chunk);
+        Assert.assertEquals(Set.of(true), formats(fresh, box.resolve("big.bin")));
+        PeergosNetworkUtils.checkFileContents(data, openLink(owner, link).getByPath("/box/big.bin").join().get(), fresh);
     }
 
     @Test
@@ -270,9 +475,9 @@ public class RestrictedCapsTests {
 
     @Test
     public void hiddenLinkUpgradesLegacyData() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("hu"));
         Path home = PathUtil.get(owner.username);
-        CryptreeNode.setWriteLegacyFormat(true);
         mkdir(owner, home, "old");
         mkdir(owner, home.resolve("old"), "shared");
         mkdir(owner, home.resolve("old/shared"), "inner");
@@ -280,7 +485,7 @@ public class RestrictedCapsTests {
         byte[] b = randomData(100);
         upload(owner, home.resolve("old/shared"), "a.bin", a);
         upload(owner, home.resolve("old/shared/inner"), "b.bin", b);
-        CryptreeNode.setWriteLegacyFormat(false);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
 
         String path = home.resolve("old/shared").toString();
         LinkProperties link = owner.createSecretLink(List.of(path), List.of(), List.of(path),
@@ -304,16 +509,16 @@ public class RestrictedCapsTests {
 
     @Test(timeout = 120_000)
     public void writableHiddenLinkToLegacyDirectory() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("wl"));
         Path home = PathUtil.get(owner.username);
-        CryptreeNode.setWriteLegacyFormat(true);
         mkdir(owner, home, "old");
         mkdir(owner, home.resolve("old"), "drop");
         mkdir(owner, home.resolve("old/drop"), "inner");
         byte[] a = randomData(Chunk.LEGACY_SIZE + 100);
         upload(owner, home.resolve("old/drop"), "a.bin", a);
         upload(owner, home.resolve("old/drop/inner"), "b.bin", randomData(100));
-        CryptreeNode.setWriteLegacyFormat(false);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
 
         String path = home.resolve("old/drop").toString();
         LinkProperties link = owner.createSecretLink(List.of(path), List.of(path), List.of(path),
@@ -796,14 +1001,14 @@ public class RestrictedCapsTests {
 
     @Test(timeout = 120_000)
     public void legacyDataMovedIntoAHiddenLinkIsUpgraded() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("lm"));
         Path home = PathUtil.get(owner.username);
-        CryptreeNode.setWriteLegacyFormat(true);
         mkdir(owner, home, "old");
         mkdir(owner, home.resolve("old"), "inner");
         byte[] data = randomData(200);
         upload(owner, home.resolve("old/inner"), "file.bin", data);
-        CryptreeNode.setWriteLegacyFormat(false);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
         mkdir(owner, home, "work");
         mkdir(owner, home.resolve("work"), "drop");
         mkdir(owner, home.resolve("work/drop"), "sub");
@@ -819,6 +1024,52 @@ public class RestrictedCapsTests {
         UserContext fresh = signIn(owner.username);
         Assert.assertEquals("/" + unix(home) + "/work/drop/sub/inner/file.bin",
                 fresh.getByPath(home.resolve("work/drop/sub/inner/file.bin")).join().get().getPath(fresh.network).join());
+    }
+
+    @Test(timeout = 120_000)
+    public void othersMoveThingsIntoAHiddenFolder() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
+        UserContext owner = signIn(username("fo"));
+        UserContext friend = signIn(username("fm"));
+        PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(friend));
+        Path home = PathUtil.get(owner.username);
+        Path work = home.resolve("work");
+        mkdir(owner, home, "work");
+        mkdir(owner, work, "drop");
+        mkdir(owner, work, "folder");
+        byte[] data = randomData(200);
+        upload(owner, work.resolve("folder"), "inner.bin", data);
+        upload(owner, work, "file.bin", data);
+        upload(owner, work, "late.bin", data);
+        owner.shareWriteAccessWith(work, Set.of(friend.username)).join();
+        LinkProperties visible = owner.createSecretLink(List.of(work.toString()), List.of(work.toString()), List.of(),
+                Optional.empty(), Optional.empty(), "", false).join();
+
+        // the friend has the folder open from before a link hid it
+        UserContext mover = signIn(friend.username);
+        FileWrapper drop = mover.getByPath(work.resolve("drop")).join().get();
+        String path = work.resolve("drop").toString();
+        LinkProperties link = signIn(owner.username).createSecretLink(List.of(path), List.of(), List.of(path),
+                Optional.empty(), Optional.empty(), "", false).join();
+        Path folder = work.resolve("folder");
+        mover.getByPath(folder).join().get()
+                .moveTo(drop, mover.getByPath(work).join().get(), folder, mover, () -> Futures.of(true)).join();
+        move(openLink(owner, visible), "/" + unix(work.resolve("file.bin")), "/" + unix(work.resolve("drop")));
+
+        // and from before it got another name
+        UserContext renamer = signIn(owner.username);
+        renamer.getByPath(work.resolve("drop")).join().get()
+                .rename("inbox", renamer.getByPath(work).join().get(), work.resolve("drop"), renamer).join();
+        Path late = work.resolve("late.bin");
+        mover.getByPath(late).join().get()
+                .moveTo(drop, mover.getByPath(work).join().get(), late, mover, () -> Futures.of(true)).join();
+
+        UserContext fromLink = openLink(owner, link);
+        FileWrapper inbox = fromLink.getByPath("/inbox").join().get();
+        Assert.assertEquals(Set.of("folder", "file.bin", "late.bin"), children(inbox, fromLink.network).keySet());
+        PeergosNetworkUtils.checkFileContents(data, fromLink.getByPath("/inbox/folder/inner.bin").join().get(), fromLink);
+        for (String name : List.of("file.bin", "late.bin"))
+            PeergosNetworkUtils.checkFileContents(data, fromLink.getByPath("/inbox/" + name).join().get(), fromLink);
     }
 
     @Test(timeout = 120_000)

@@ -55,7 +55,7 @@ public class LinkChainTests {
                 SymmetricKey.random(), SymmetricKey.random());
         FileProperties props = teamDir.getFileProperties().withName("chain");
         user.network.synchronizer.applyComplexUpdate(homeCap.owner, home.signingPair(), (s, c) ->
-                CryptreeNode.createAndCommitLink(home, firstLink, props, secondLink, SymmetricKey.random(),
+                CryptreeNode.createAndCommitLink(home, firstLink, props, true, secondLink, SymmetricKey.random(),
                                 user.mirrorBatId(), crypto, user.network, s, c)
                         .thenCompose(v -> home.getPointer().fileAccess.addChildrenAndCommit(v, c,
                                 List.of(new NamedRelativeCapability(new PathElement("chain"), homeCap.relativise(secondLink),
