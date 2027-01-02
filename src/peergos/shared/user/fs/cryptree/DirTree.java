@@ -385,14 +385,15 @@ public class DirTree {
                                                                                 SymmetricKey parentKey,
                                                                                 Optional<Bat> inlineBat,
                                                                                 Optional<BatId> mirrorBat,
+                                                                                boolean legacy,
                                                                                 SafeRandom random,
                                                                                 Hasher hasher) {
         byte[] secret = random.randomBytes(SECRET_BYTES);
         return locationOf(secret, 1, inlineBat.isPresent(), hasher)
                 .thenCompose(next -> CryptreeNode.createDir(MaybeMultihash.empty(), rBaseKey, wBaseKey, signingPair, props,
-                        parentCap, parentKey, RelativeCapability.buildSubsequentChunk(next.left, next.right, rBaseKey),
+                        parentCap, Optional.empty(), parentKey, RelativeCapability.buildSubsequentChunk(next.left, next.right, rBaseKey),
                         new CryptreeNode.ChildrenLinks(NodeData.emptyRoot(defaultBase(), secret, random.randomBytes(SECRET_BYTES), Optional.empty())),
-                        inlineBat, mirrorBat, random, hasher));
+                        inlineBat, mirrorBat, legacy, random, hasher));
     }
 
     static CompletableFuture<Pair<byte[], Optional<Bat>>> locationOf(byte[] secret, int id, boolean withBat, Hasher hasher) {
