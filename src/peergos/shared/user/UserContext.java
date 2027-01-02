@@ -1606,7 +1606,7 @@ public class UserContext {
                 new CryptreeNode.ChildrenLinks(Collections.singletonList(new NamedRelativeCapability(new PathElement(props.name), toTarget,
                         Optional.of(props.isDirectory), Optional.of(props.mimeType), Optional.of(props.created)))),
                 // caps to a node from before BATs have none to read this with
-                old.bats.isEmpty() ? Optional.empty() : oldCap.bat, mirrorBatId(), old.keepsLegacyFormat(oldCap.rBaseKey),
+                old.bats.isEmpty() ? Optional.empty() : oldCap.bat, mirrorBatId(), old.keepsPrePathlessLinksFormat(oldCap.rBaseKey),
                 crypto.random, crypto.hasher);
     }
 
@@ -4724,7 +4724,7 @@ public class UserContext {
                                     WritableAbsoluteCapability linkCap = new WritableAbsoluteCapability(owner,
                                             parentCap.writer, linkMapKey, linkBat, linkRBase, linkWBase);
                                     return CryptreeNode.createAndCommitLink(parent, rotated.right,
-                                            file.getFileProperties(), file.getPointer().fileAccess.keepsLegacyFormat(originalCap.rBaseKey),
+                                            file.getFileProperties(), file.getPointer().fileAccess.keepsPrePathlessLinksFormat(originalCap.rBaseKey),
                                             linkCap, linkParent,
                                             mirrorBatId(), crypto, network, rotated.left, c)
                                             .thenApply(newSnapshot -> new Pair<>(newSnapshot, linkCap));
@@ -5351,7 +5351,7 @@ public class UserContext {
                                     .thenCompose(v -> reparentNestedWritingSpaces(moved.nestedWritingSpaces, owner,
                                             originalSigner, newSigner, tid, v, c))
                                     .thenCompose(v -> CryptreeNode.createAndCommitLink(parent, newCap, props,
-                                            file.getPointer().fileAccess.keepsLegacyFormat(originalCap.rBaseKey), linkCap,
+                                            file.getPointer().fileAccess.keepsPrePathlessLinksFormat(originalCap.rBaseKey), linkCap,
                                             linkParentKey, mirrorBatId(), crypto, network, v, c))
                                     .thenCompose(v -> parent.getPointer().fileAccess.updateChildLink(v, c, parentCap,
                                             parentSigner, originalChildLink,

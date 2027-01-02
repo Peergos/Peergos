@@ -945,15 +945,15 @@ public class FileWrapper {
                 .thenCompose(hash -> findFirstAbsentChunkIndex(txn.streamSecret(), txn.getFirstLocation(), txn.firstBat, totalChunks, s, network, crypto)
                         .thenCompose(startChunkIndex -> {
                             monitor.accept(Math.min(startChunkIndex * props.dataChunkSize(), txn.size()));
-                            boolean legacy = pointer.fileAccess.keepsLegacyFormat(pointer.capability.rBaseKey);
+                            boolean prePathlessLinks = pointer.fileAccess.keepsPrePathlessLinksFormat(pointer.capability.rBaseKey);
                             FileUploader uploader = new FileUploader(txn.targetFilename(), data, startChunkIndex*(long)props.dataChunkSize(),
                                     txn.size(), txn.baseKey, txn.dataKey, getLocation(), getPointer().capability.bat, getParentKey(),
                                     monitor, props, hash, txn.getFirstLocation().getMapKey(), txn.firstBat, isCancelled, isRestrictedKey(),
-                                    legacy);
+                                    prePathlessLinks);
                             return uploader.uploadFrom(s, c, network, startChunkIndex.intValue(), txn.getFirstLocation().owner,
                                     signingPair(), mirrorBatId(), crypto.random, crypto.hasher)
                                     // chunks stored before a link hid this folder can't be read through the link
-                                    .thenCompose(v -> legacy || startChunkIndex == 0 ? Futures.of(v) :
+                                    .thenCompose(v -> prePathlessLinks || startChunkIndex == 0 ? Futures.of(v) :
                                             upgradeChunks(txn.writeCap(), signingPair(), Optional.of(txn.streamSecret()), v, c, network, crypto));
                         })).thenApply(v -> new Pair<>(v, Optional.of(new NamedRelativeCapability(txn.targetFilename(), fromParent,
                         Optional.of(props.isDirectory), Optional.of(props.mimeType), Optional.of(props.created)))));
@@ -1916,7 +1916,7 @@ public class FileWrapper {
                                         new Chunk(raw, dataKey, at.left, dataKey.createNonce())),
                                 getLocation().withMapKey(next.left), next.right,
                                 index == 0 ? first.getWriterLink(baseKey) : Optional.empty(),
-                                mirrorBatId(), first.keepsLegacyFormat(baseKey), crypto.random, crypto.hasher, network, monitor)
+                                mirrorBatId(), first.keepsPrePathlessLinksFormat(baseKey), crypto.random, crypto.hasher, network, monitor)
                                 .thenApply(written -> new Pair<>(written, next))));
     }
 
@@ -2242,7 +2242,7 @@ public class FileWrapper {
                                                         FileUploader.uploadChunk(version, committer, us.signingPair(),
                                                                 newProps, parentLocation, parentBat, parentParentKey, baseKey, located,
                                                                 nextChunkLocation, nextChunkBat, writerLink, mirrorBat,
-                                                                fileAccess.keepsLegacyFormat(baseKey), crypto.random, crypto.hasher, network, monitor);
+                                                                fileAccess.keepsPrePathlessLinksFormat(baseKey), crypto.random, crypto.hasher, network, monitor);
 
                                                 return chunkUploaded.thenCompose(updatedBase -> {
                                                     if (updatedLength > filesSize.get()) {
@@ -2701,7 +2701,7 @@ public class FileWrapper {
                     FileUploader chunks = new FileUploader(filename, resetReader,
                             startIndex, endIndex, fileKey, dataKey, parentLocation, parentBat,
                             dirParentKey, monitor, fileProps, fitting, firstChunkMapKey, firstBat, isCancelled, isRestrictedKey(),
-                            pointer.fileAccess.keepsLegacyFormat(pointer.capability.rBaseKey));
+                            pointer.fileAccess.keepsPrePathlessLinksFormat(pointer.capability.rBaseKey));
 
                     SigningPrivateKeyAndPublicHash signer = signingPair();
                     WritableAbsoluteCapability fileWriteCap = new
@@ -3429,7 +3429,7 @@ public class FileWrapper {
                             Futures.of(true) :
                             target.getUpdated(s, net).thenCompose(to ->
                                     // others can't look up the owner's links, but while the old format is written only those make a folder restricted
-                                    (CryptreeNode.writeLegacyFormat() && to.pointer.fileAccess.isRestrictedFormat(to.pointer.capability.rBaseKey) ?
+                                    (CryptreeNode.writePrePathlessLinksFormat() && to.pointer.fileAccess.isRestrictedFormat(to.pointer.capability.rBaseKey) ?
                                             Futures.of(true) :
                                             target.getPath(net).thenCompose(path -> context.isInHiddenLink(PathUtil.get(path))))
                                     .thenCompose(hidden -> ! hidden ?

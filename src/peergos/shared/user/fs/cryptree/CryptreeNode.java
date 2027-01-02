@@ -60,17 +60,17 @@ public class CryptreeNode implements Cborable {
         return MAX_CHILD_LINKS_PER_BLOB;
     }
 
-    // clients from before the restricted format can't read it, so it is only written where it is already used, or where a
-    // link hides the path, until they have had a release or more to update
-    private static boolean WRITE_LEGACY_FORMAT = true;
+    // clients from before pathless links can't read the restricted format those need, so it is only written where it is
+    // already used, or where a link hides the path, until they have had a release or more to update
+    private static boolean WRITE_PRE_PATHLESS_LINKS_FORMAT = true;
 
     /** Only for tests. */
-    public static synchronized void setWriteLegacyFormat(boolean legacy) {
-        WRITE_LEGACY_FORMAT = legacy;
+    public static synchronized void setWritePrePathlessLinksFormat(boolean prePathlessLinks) {
+        WRITE_PRE_PATHLESS_LINKS_FORMAT = prePathlessLinks;
     }
 
-    public static synchronized boolean writeLegacyFormat() {
-        return WRITE_LEGACY_FORMAT;
+    public static synchronized boolean writePrePathlessLinksFormat() {
+        return WRITE_PRE_PATHLESS_LINKS_FORMAT;
     }
 
     private transient final MaybeMultihash lastCommittedHash;
@@ -266,9 +266,9 @@ public class CryptreeNode implements Cborable {
         return a == Access.FULL || a == Access.RESTRICTED;
     }
 
-    /** Whether to write what replaces this node, or is added to it, in the format from before restricted keys. */
-    public boolean keepsLegacyFormat(SymmetricKey baseKey) {
-        return writeLegacyFormat() && ! isRestrictedFormat(baseKey);
+    /** Whether to write what replaces this node, or is added to it, in the format from before pathless links. */
+    public boolean keepsPrePathlessLinksFormat(SymmetricKey baseKey) {
+        return writePrePathlessLinksFormat() && ! isRestrictedFormat(baseKey);
     }
 
     /** The key the base block is under, which is the restricted key for a restricted format node. */
@@ -1473,7 +1473,7 @@ public class CryptreeNode implements Cborable {
                                                             .thenApply(d -> new ChildrenLinks(isFirstChunk ? d.withSecret(tree.get().left) : d));
                                             return newLinks.thenCompose(links -> createDir(MaybeMultihash.empty(), newUs.cap.rBaseKey,
                                                     newUs.cap.wBaseKey.get(), signer, props, newParentCap, Optional.empty(), newParentKey,
-                                                    nextChunkRel, links, newUs.cap.bat, mirrorBat, keepsLegacyFormat(us.cap.rBaseKey), crypto.random, crypto.hasher))
+                                                    nextChunkRel, links, newUs.cap.bat, mirrorBat, keepsPrePathlessLinksFormat(us.cap.rBaseKey), crypto.random, crypto.hasher))
                                                     .thenCompose(newUsDir ->
                                                             IpfsTransaction.call(us.cap.owner, tid -> newUsDir.commit(newChildCaps.left,
                                                                     committer, newUs.cap, newUs.signer, network, tid), network.dhtClient));
@@ -1489,7 +1489,7 @@ public class CryptreeNode implements Cborable {
                                         streamSecret.map(props::withNewStreamSecret).orElse(props),
                                         this.childrenOrData, newParentCap, Optional.empty(), RelativeCapability.buildSubsequentChunk(
                                                 nextChunk.right.getMapKey(), nextChunk.right.bat, nextChunk.right.rBaseKey),
-                                        newUs.cap.bat, mirrorBat, keepsLegacyFormat(us.cap.rBaseKey), crypto.random);
+                                        newUs.cap.bat, mirrorBat, keepsPrePathlessLinksFormat(us.cap.rBaseKey), crypto.random);
                                 return IpfsTransaction.call(us.cap.owner, tid -> newFileChunk.commit(nextChunk.left,
                                         committer, newUs.cap, newUs.signer, network, tid), network.dhtClient);
                             }
@@ -1594,7 +1594,7 @@ public class CryptreeNode implements Cborable {
                                                                 return FileUploader.uploadChunk(current, committer, writer, updatedFileProperties, parentLocation,
                                                                         parentBat, parentParentKey, cap.rBaseKey, locatedChunk,
                                                                         newNextCap.getLocation(), newNextCap.bat,
-                                                                        getWriterLink(cap.rBaseKey), mirrorBatId(), keepsLegacyFormat(cap.rBaseKey),
+                                                                        getWriterLink(cap.rBaseKey), mirrorBatId(), keepsPrePathlessLinksFormat(cap.rBaseKey),
                                                                         crypto.random, crypto.hasher, network, x -> {});
                                                             });
                                                 }).thenCompose(updated -> network.getMetadata(updated.get(nextCap.writer), nextCap)
@@ -1684,7 +1684,7 @@ public class CryptreeNode implements Cborable {
                                                     CryptreeNode.createDir(MaybeMultihash.empty(), nextSubfoldersKey,
                                                     null, Optional.empty(), FileProperties.EMPTY, parentCap, Optional.empty(),
                                                     ourParentKey, nextChunk, new ChildrenLinks(addToNextChunk), nextMapKeyAndBat.right, mirrorBat,
-                                                    keepsLegacyFormat(us.rBaseKey), crypto.random, crypto.hasher))
+                                                    keepsPrePathlessLinksFormat(us.rBaseKey), crypto.random, crypto.hasher))
                                                     .thenCompose(next -> {
                                                         WritableAbsoluteCapability nextPointer = new WritableAbsoluteCapability(us.owner,
                                                                 us.writer, nextMapKeyAndBat.left, nextMapKeyAndBat.right, nextSubfoldersKey, us.wBaseKey.get());
@@ -1771,10 +1771,10 @@ public class CryptreeNode implements Cborable {
                         dirBat, mirrorBat, crypto.random, crypto.hasher) :
                 DirTree.newDirsAreTrees() ?
                 DirTree.createEmptyRoot(dirReadKey, dirWriteKey, Optional.empty(), props, Optional.of(ourCap),
-                        SymmetricKey.random(), dirBat, mirrorBat, keepsLegacyFormat(us.rBaseKey), crypto.random, crypto.hasher) :
+                        SymmetricKey.random(), dirBat, mirrorBat, keepsPrePathlessLinksFormat(us.rBaseKey), crypto.random, crypto.hasher) :
                 CryptreeNode.createDir(MaybeMultihash.empty(), dirReadKey, dirWriteKey, Optional.empty(), props, Optional.of(ourCap),
                         Optional.empty(), SymmetricKey.random(), nextChunk, ChildrenLinks.empty(), dirBat, mirrorBat,
-                        keepsLegacyFormat(us.rBaseKey), crypto.random, crypto.hasher))
+                        keepsPrePathlessLinksFormat(us.rBaseKey), crypto.random, crypto.hasher))
                 .thenCompose(child -> {
 
                     SymmetricLink toChildWriteKey = SymmetricLink.fromPair(us.wBaseKey.get(), dirWriteKey);
@@ -2048,7 +2048,7 @@ public class CryptreeNode implements Cborable {
             RelativeCapability nextChunk,
             Optional<Bat> inlineBat,
             Optional<BatId> mirrorBat,
-            boolean legacy,
+            boolean prePathlessLinks,
             SafeRandom random,
             Hasher hasher,
             boolean allowArrayCache) {
@@ -2064,7 +2064,7 @@ public class CryptreeNode implements Cborable {
                     CryptreeNode cryptree = createFile(existingHash, Optional.empty(), parentKey, dataKey, props,
                             linksAndData.left, Optional.of(toParent),
                             pendingParent ? Optional.of(pendingParentLink(random)) : Optional.empty(),
-                            nextChunk, inlineBat, mirrorBat, legacy, random);
+                            nextChunk, inlineBat, mirrorBat, prePathlessLinks, random);
                     return new Pair<>(cryptree, linksAndData.right);
                 });
     }
@@ -2081,7 +2081,7 @@ public class CryptreeNode implements Cborable {
                                           Optional<BatId> mirrorBat,
                                           SafeRandom random) {
         return createFile(existingHash, signerLink, parentKey, dataKey, props, data, Optional.of(toParentDir),
-                Optional.empty(), nextChunk, inlineBat, mirrorBat, writeLegacyFormat(), random);
+                Optional.empty(), nextChunk, inlineBat, mirrorBat, writePrePathlessLinksFormat(), random);
     }
 
     /** The parent link of a restricted format node, which a restricted writer copies without reading it. */
@@ -2141,7 +2141,7 @@ public class CryptreeNode implements Cborable {
                                                          Optional<BatId> mirrorBat,
                                                          SafeRandom random) {
         return createFile(existingHash, signerLink, parentKey, dataKey, props, data, Optional.empty(), Optional.empty(),
-                nextChunk, inlineBat, mirrorBat, writeLegacyFormat(), random);
+                nextChunk, inlineBat, mirrorBat, writePrePathlessLinksFormat(), random);
     }
 
     private static CryptreeNode createFile(MaybeMultihash existingHash,
@@ -2155,14 +2155,14 @@ public class CryptreeNode implements Cborable {
                                            RelativeCapability nextChunk,
                                            Optional<Bat> inlineBat,
                                            Optional<BatId> mirrorBat,
-                                           boolean legacy,
+                                           boolean prePathlessLinks,
                                            SafeRandom random) {
         if (parentKey.equals(dataKey))
             throw new IllegalStateException("A file's base key and data key must be different!");
         List<BatId> bats = inlineBat.isEmpty() ?
                 Collections.emptyList() :
                 Stream.concat(inlineBat.stream().map(BatId::inline), mirrorBat.stream()).collect(Collectors.toList());
-        if (legacy)
+        if (prePathlessLinks)
             return new CryptreeNode(existingHash, false, bats,
                     PaddedCipherText.build(parentKey, new FromBase(dataKey, signerLink, nextChunk, Optional.empty()), BASE_BLOCK_PADDING_BLOCKSIZE),
                     data,
@@ -2183,7 +2183,7 @@ public class CryptreeNode implements Cborable {
     public static CompletableFuture<Snapshot> createAndCommitLink(FileWrapper parent,
                                                                   WritableAbsoluteCapability target,
                                                                   FileProperties targetProps,
-                                                                  boolean legacyTarget,
+                                                                  boolean prePathlessLinksTarget,
                                                                   WritableAbsoluteCapability linkCap,
                                                                   SymmetricKey parentKey,
                                                                   Optional<BatId> mirrorBat,
@@ -2191,7 +2191,7 @@ public class CryptreeNode implements Cborable {
                                                                   NetworkAccess network,
                                                                   Snapshot startVersion,
                                                                   Committer committer) {
-        return createLink(parent, linkCap, target, targetProps, legacyTarget, parentKey, mirrorBat, crypto)
+        return createLink(parent, linkCap, target, targetProps, prePathlessLinksTarget, parentKey, mirrorBat, crypto)
                 .thenCompose(link -> IpfsTransaction.call(parent.owner(), tid -> link.commit(startVersion, committer,
                         linkCap, parent.signingPair(), network, tid), network.dhtClient));
     }
@@ -2200,7 +2200,7 @@ public class CryptreeNode implements Cborable {
                                                                WritableAbsoluteCapability linkCap,
                                                                WritableAbsoluteCapability target,
                                                                FileProperties targetProps,
-                                                               boolean legacyTarget,
+                                                               boolean prePathlessLinksTarget,
                                                                SymmetricKey parentKey,
                                                                Optional<BatId> mirrorBat,
                                                                Crypto crypto) {
@@ -2218,7 +2218,7 @@ public class CryptreeNode implements Cborable {
                 new ChildrenLinks(Collections.singletonList(new NamedRelativeCapability(new PathElement(targetProps.name), toTarget,
                         Optional.of(targetProps.isDirectory), Optional.of(targetProps.mimeType), Optional.of(targetProps.created)))),
                 // a link that hides where the target is reads this through its restricted key, so it is in the target's format
-                linkCap.bat, mirrorBat, legacyTarget, crypto.random, crypto.hasher);
+                linkCap.bat, mirrorBat, prePathlessLinksTarget, crypto.random, crypto.hasher);
     }
 
     public static CompletableFuture<DirAndChildren> createEmptyDir(
@@ -2253,7 +2253,7 @@ public class CryptreeNode implements Cborable {
             SafeRandom random,
             Hasher hasher) {
         return createDir(lastCommittedHash, rBaseKey, wBaseKey, signingPair, props, parentCap, Optional.empty(), parentKey,
-                nextChunk, children, inlineBat, mirrorBat, writeLegacyFormat(), random, hasher);
+                nextChunk, children, inlineBat, mirrorBat, writePrePathlessLinksFormat(), random, hasher);
     }
 
     /** A further chunk of a directory, made through its restricted key. */
@@ -2326,7 +2326,7 @@ public class CryptreeNode implements Cborable {
             ChildrenLinks children,
             Optional<Bat> inlineBat,
             Optional<BatId> mirrorBat,
-            boolean legacy,
+            boolean prePathlessLinks,
             SafeRandom random,
             Hasher hasher) {
         if (rBaseKey.equals(parentKey))
@@ -2336,7 +2336,7 @@ public class CryptreeNode implements Cborable {
         List<BatId> bats = inlineBat.isEmpty() ?
                 Collections.emptyList() :
                 Stream.concat(inlineBat.stream().map(BatId::inline), mirrorBat.stream()).collect(Collectors.toList());
-        if (legacy)
+        if (prePathlessLinks)
             return FragmentedPaddedCipherText.build(rBaseKey, children, MIN_FRAGMENT_SIZE, Fragment.MAX_LENGTH, mirrorBat, random, hasher, false)
                     .thenApply(linksAndData -> new DirAndChildren(new CryptreeNode(lastCommittedHash, true, bats,
                             PaddedCipherText.build(rBaseKey, new FromBase(parentKey, writerLink, nextChunk, Optional.empty()), BASE_BLOCK_PADDING_BLOCKSIZE),

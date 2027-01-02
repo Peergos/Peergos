@@ -34,12 +34,12 @@ public class RestrictedCapsTests {
 
     @Before
     public void writeNewFormat() {
-        CryptreeNode.setWriteLegacyFormat(false);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
     }
 
     @After
-    public void writeLegacyFormat() {
-        CryptreeNode.setWriteLegacyFormat(true);
+    public void writePrePathlessLinksFormat() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
     }
 
     private NetworkAccess network() {
@@ -174,14 +174,14 @@ public class RestrictedCapsTests {
 
     @Test
     public void legacyDataStillWorks() {
-        CryptreeNode.setWriteLegacyFormat(true);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext user = signIn(username("rl"));
         Path home = PathUtil.get(user.username);
         mkdir(user, home, "old");
         mkdir(user, home.resolve("old"), "older");
         byte[] data = randomData(Chunk.LEGACY_SIZE + 5000);
         upload(user, home.resolve("old/older"), "file.bin", data);
-        CryptreeNode.setWriteLegacyFormat(false);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
 
         UserContext fresh = signIn(user.username);
         FileWrapper old = fresh.getByPath(home.resolve("old")).join().get();
@@ -238,8 +238,8 @@ public class RestrictedCapsTests {
     }
 
     @Test
-    public void legacyIsWrittenUntilALinkHidesThePath() {
-        CryptreeNode.setWriteLegacyFormat(true);
+    public void prePathlessLinksFormatIsWrittenUntilALinkHidesThePath() {
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("df"));
         Path home = PathUtil.get(owner.username);
         mkdir(owner, home, "plain");
@@ -279,34 +279,34 @@ public class RestrictedCapsTests {
 
     @Test
     public void rewritingAFileKeepsItsFormat() {
-        CryptreeNode.setWriteLegacyFormat(true);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext user = signIn(username("kf"));
         Path home = PathUtil.get(user.username);
         int chunk = Chunk.LEGACY_SIZE;
-        for (boolean legacy : List.of(false, true)) {
-            String name = legacy ? "legacy.bin" : "restricted.bin";
-            CryptreeNode.setWriteLegacyFormat(legacy);
+        for (boolean prePathlessLinks : List.of(false, true)) {
+            String name = prePathlessLinks ? "legacy.bin" : "restricted.bin";
+            CryptreeNode.setWritePrePathlessLinksFormat(prePathlessLinks);
             upload(user, home, name, randomData(chunk + 1000));
-            CryptreeNode.setWriteLegacyFormat(true);
+            CryptreeNode.setWritePrePathlessLinksFormat(true);
             Path path = home.resolve(name);
-            Assert.assertEquals(Set.of(! legacy), formats(user, path));
+            Assert.assertEquals(Set.of(! prePathlessLinks), formats(user, path));
 
             byte[] longer = randomData(3 * chunk + 1000);
             user.getByPath(path).join().get().overwriteFile(AsyncReader.build(longer), longer.length, user.network, crypto, x -> {}).join();
-            Assert.assertEquals(name + " grown", Set.of(! legacy), formats(user, path));
+            Assert.assertEquals(name + " grown", Set.of(! prePathlessLinks), formats(user, path));
             byte[] part = randomData(2000);
             user.getByPath(path).join().get().overwriteSectionJS(AsyncReader.build(part), 0, chunk - 1000, 0, chunk + 1000,
                     Optional.empty(), user.network, crypto, x -> {}).join();
             System.arraycopy(part, 0, longer, chunk - 1000, part.length);
             user.getByPath(path).join().get().truncate(2L * chunk + 10, user.network, crypto).join();
-            Assert.assertEquals(name + " cut", Set.of(! legacy), formats(user, path));
+            Assert.assertEquals(name + " cut", Set.of(! prePathlessLinks), formats(user, path));
             PeergosNetworkUtils.checkFileContents(Arrays.copyOf(longer, 2 * chunk + 10), user.getByPath(path).join().get(), user);
         }
     }
 
     @Test
     public void rotatingKeysKeepsEachFormat() {
-        CryptreeNode.setWriteLegacyFormat(true);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("kr"));
         UserContext friend = signIn(username("ks"));
         PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(friend));
@@ -315,10 +315,10 @@ public class RestrictedCapsTests {
         byte[] data = randomData(Chunk.LEGACY_SIZE + 1000);
         mkdir(owner, home, "dir");
         upload(owner, dir, "legacy.bin", data);
-        CryptreeNode.setWriteLegacyFormat(false);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
         mkdir(owner, dir, "restricted");
         upload(owner, dir, "restricted.bin", data);
-        CryptreeNode.setWriteLegacyFormat(true);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
 
         owner.shareReadAccessWith(dir, Set.of(friend.username)).join();
         SymmetricKey before = owner.getByPath(dir).join().get().getPointer().capability.rBaseKey;
@@ -340,7 +340,7 @@ public class RestrictedCapsTests {
 
     @Test
     public void aFullFolderBehindAHiddenLinkGrowsInItsFormat() {
-        CryptreeNode.setWriteLegacyFormat(true);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("gf"));
         Path home = PathUtil.get(owner.username);
         mkdir(owner, home, "big");
@@ -363,7 +363,7 @@ public class RestrictedCapsTests {
 
     @Test(timeout = 120_000)
     public void aHiddenLinkSurvivesItsFoldersNewKeys() {
-        CryptreeNode.setWriteLegacyFormat(true);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("nk"));
         UserContext friend = signIn(username("nf"));
         PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(friend));
@@ -394,7 +394,7 @@ public class RestrictedCapsTests {
 
     @Test(timeout = 120_000)
     public void anUploadResumedAfterItsFolderIsHidden() {
-        CryptreeNode.setWriteLegacyFormat(true);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("ru"));
         Path box = PathUtil.get(owner.username, "box");
         mkdir(owner, box.getParent(), "box");
@@ -475,7 +475,7 @@ public class RestrictedCapsTests {
 
     @Test
     public void hiddenLinkUpgradesLegacyData() {
-        CryptreeNode.setWriteLegacyFormat(true);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("hu"));
         Path home = PathUtil.get(owner.username);
         mkdir(owner, home, "old");
@@ -485,7 +485,7 @@ public class RestrictedCapsTests {
         byte[] b = randomData(100);
         upload(owner, home.resolve("old/shared"), "a.bin", a);
         upload(owner, home.resolve("old/shared/inner"), "b.bin", b);
-        CryptreeNode.setWriteLegacyFormat(false);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
 
         String path = home.resolve("old/shared").toString();
         LinkProperties link = owner.createSecretLink(List.of(path), List.of(), List.of(path),
@@ -509,7 +509,7 @@ public class RestrictedCapsTests {
 
     @Test(timeout = 120_000)
     public void writableHiddenLinkToLegacyDirectory() {
-        CryptreeNode.setWriteLegacyFormat(true);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("wl"));
         Path home = PathUtil.get(owner.username);
         mkdir(owner, home, "old");
@@ -518,7 +518,7 @@ public class RestrictedCapsTests {
         byte[] a = randomData(Chunk.LEGACY_SIZE + 100);
         upload(owner, home.resolve("old/drop"), "a.bin", a);
         upload(owner, home.resolve("old/drop/inner"), "b.bin", randomData(100));
-        CryptreeNode.setWriteLegacyFormat(false);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
 
         String path = home.resolve("old/drop").toString();
         LinkProperties link = owner.createSecretLink(List.of(path), List.of(path), List.of(path),
@@ -1001,14 +1001,14 @@ public class RestrictedCapsTests {
 
     @Test(timeout = 120_000)
     public void legacyDataMovedIntoAHiddenLinkIsUpgraded() {
-        CryptreeNode.setWriteLegacyFormat(true);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("lm"));
         Path home = PathUtil.get(owner.username);
         mkdir(owner, home, "old");
         mkdir(owner, home.resolve("old"), "inner");
         byte[] data = randomData(200);
         upload(owner, home.resolve("old/inner"), "file.bin", data);
-        CryptreeNode.setWriteLegacyFormat(false);
+        CryptreeNode.setWritePrePathlessLinksFormat(false);
         mkdir(owner, home, "work");
         mkdir(owner, home.resolve("work"), "drop");
         mkdir(owner, home.resolve("work/drop"), "sub");
@@ -1028,7 +1028,7 @@ public class RestrictedCapsTests {
 
     @Test(timeout = 120_000)
     public void othersMoveThingsIntoAHiddenFolder() {
-        CryptreeNode.setWriteLegacyFormat(true);
+        CryptreeNode.setWritePrePathlessLinksFormat(true);
         UserContext owner = signIn(username("fo"));
         UserContext friend = signIn(username("fm"));
         PeergosNetworkUtils.friendBetweenGroups(List.of(owner), List.of(friend));
