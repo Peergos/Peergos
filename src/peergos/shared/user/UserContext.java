@@ -2586,8 +2586,12 @@ public class UserContext {
                     LOG.log(Level.WARNING, "Couldn't remove orphaned writers: " + t.getMessage(), t);
                     return 0;
                 })
-                .thenCompose(removed -> Futures.reduceAll(needWritingSpace, (Snapshot) null,
-                        (s, path) -> splitIntoOwnWritingSpace(PathUtil.get(path), s), (a, b) -> b))
+                .thenCompose(removed -> writeSynchronizer.getValue(signer.publicKeyHash, signer.publicKeyHash))
+                .thenCompose(v -> currentLinkHash(props.label, v))
+                .thenCompose(current -> current.equals(props.existing) ?
+                        Futures.reduceAll(needWritingSpace, (Snapshot) null,
+                                (s, path) -> splitIntoOwnWritingSpace(PathUtil.get(path), s), (a, b) -> b) :
+                        Futures.errored(new CasException(current, props.existing)))
                 .thenCompose(afterSplits -> getWriterQuotas(signer.publicKeyHash)
                         .thenCompose(quotas -> commitMembers(paths, writable, props, rotatedSigners, afterSplits)
                                 .thenCompose(x -> carryOverWriterQuotas(quotas, rotatedSigners).thenApply(b -> x.right))));
@@ -2600,6 +2604,8 @@ public class UserContext {
      * those splits returned - as the single file version used to - saves a read but pins a view that
      * anything else writing in the meantime makes stale, and the commit then fails its compare and
      * swap. Reading under the write lock instead gives a current identity key, but only that one.
+     *
+     * A split also sends this link again, so what we replace is what is there now, not what props were made from.
      */
     private CompletableFuture<Pair<Snapshot, LinkProperties>> commitMembers(List<String> paths,
                                                                             Set<String> writable,
@@ -2610,7 +2616,9 @@ public class UserContext {
                 Collections.emptySet() :
                 afterSplits.versions.keySet();
         return writeSynchronizer.applyComplexComputation(signer.publicKeyHash, signer,
-                (v, c) -> updateSecretLinkAndRevoke(paths, writable, props, rotatedSigners, readAfresh(v, split), c));
+                (v, c) -> currentLinkHash(props.label, v)
+                        .thenCompose(existing -> updateSecretLinkAndRevoke(paths, writable, props.withExisting(existing),
+                                rotatedSigners, readAfresh(v, split), c)));
     }
 
     /**
