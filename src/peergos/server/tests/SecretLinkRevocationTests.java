@@ -12,6 +12,7 @@ import peergos.shared.util.*;
 
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.*;
 
 import static peergos.server.tests.PeergosNetworkUtils.*;
 
@@ -114,6 +115,40 @@ public class SecretLinkRevocationTests {
         Assert.assertTrue(later.getByPath(path + "/before.txt").join().isPresent());
         Assert.assertTrue(later.getByPath(path + "/guest.txt").join().isPresent());
         Assert.assertTrue(uploadTo(later, path, "owner.txt"));
+    }
+
+    @Test
+    public void aReadOnlyLinkCanBeMadeWritable() throws Exception {
+        String username = generateUsername(random);
+        UserContext context = ensureSignedUp(username, "test", network, crypto);
+        List<String> paths = Arrays.asList(username + "/edited", username + "/read");
+        for (String path : paths)
+            context.getUserRoot().join().mkdir(PathUtil.get(path).getFileName().toString(), context.network, false, context.mirrorBatId(), crypto).join();
+        LinkProperties link = context.createSecretLink(paths, Collections.emptyList(), Optional.empty(), Optional.empty(), "", false).join();
+
+        List<String> edited = paths.subList(0, 1);
+        LinkProperties writable = context.setSecretLinkMembers(paths, edited, link).join();
+        UserContext guest = UserContext.fromSecretLinkV2(link.toLinkString(context.signer.publicKeyHash), () -> Futures.of(""), network.clear(), crypto).join();
+        Assert.assertTrue(uploadTo(guest, paths.get(0), "added.txt"));
+        Assert.assertFalse(guest.getByPath(paths.get(1)).join().get().isWritable());
+
+        // what another device changed or deleted in the meantime stays so
+        UserContext other = ensureSignedUp(username, "test", network.clear(), crypto);
+        LinkProperties changed = other.setSecretLinkMembers(paths, edited, writable.with("a password", "", Optional.empty(), false)).join();
+        assertOutOfDate(() -> context.setSecretLinkMembers(paths, paths, writable).join());
+        other.deleteSecretLinkFrom(link.label, paths).join();
+        assertOutOfDate(() -> context.setSecretLinkMembers(paths, paths, changed).join());
+        Assert.assertTrue(ensureSignedUp(username, "test", network.clear(), crypto).getAllSecretLinks().join().isEmpty());
+    }
+
+    private static void assertOutOfDate(Runnable update) {
+        try {
+            update.run();
+        } catch (CompletionException e) {
+            Assert.assertTrue("" + e, e.getCause() instanceof CasException);
+            return;
+        }
+        Assert.fail("An update of an old version of the link was accepted");
     }
 
     @Test
